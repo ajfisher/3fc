@@ -32,6 +32,10 @@ if [ "$SURFACE" = api ]; then
     -H "origin: ${APP_ORIGIN}" -H 'content-type: application/json' \
     -d '{}' "${API_ORIGIN}/v1/auth/magic/resend-player-claim")"
   test "$CODE" = 400
+  CODE="$(curl --max-time 20 -sS -o /dev/null -w '%{http_code}' -X DELETE \
+    -H "origin: ${APP_ORIGIN}" -H 'idempotency-key: unsigned-player-removal-smoke' \
+    "${API_ORIGIN}/v1/games/smoke-game/players/smoke-player")"
+  test "$CODE" = 401
 elif [ "$SURFACE" = site ]; then
   for ROUTE in /link-player /link-player/; do
     PAGE="$(curl --max-time 20 -fsS "${APP_ORIGIN}${ROUTE}")"
