@@ -1640,6 +1640,7 @@
       const status = segment.finishedAt ? "finished" : segment.startedAt ? "running" : "not_started";
       return {
         third,
+        holds: segment.holds,
         startedAt: segment.startedAt ?? null,
         finishedAt: segment.finishedAt ?? null,
         status,
@@ -1664,14 +1665,20 @@
     };
   }
 
-  function elapsedSeconds(startedAt, finishedAt = null) {
-    const started = new Date(startedAt);
-    const finished = finishedAt ? new Date(finishedAt) : new Date();
-    if (Number.isNaN(started.getTime()) || Number.isNaN(finished.getTime())) {
-      return 0;
-    }
+  function clockVersion(segment) {
+    const holds = segment?.holds ?? [];
+    return 2 * holds.length - Number(holds.at(-1)?.resumedAt === null);
+  }
 
-    return Math.max(0, Math.floor((finished.getTime() - started.getTime()) / 1000));
+  function elapsedSeconds(segment) {
+    const last = segment.holds?.at(-1);
+    const stop = segment.finishedAt ? Date.parse(segment.finishedAt)
+      : last?.resumedAt === null ? Date.parse(last.pausedAt) : Math.max(Date.now(), Date.parse(last?.resumedAt) || 0);
+    let elapsed = stop - Date.parse(segment.startedAt);
+    for (const hold of segment.holds ?? []) {
+      elapsed -= Math.max(0, Math.min(stop, hold.resumedAt ? Date.parse(hold.resumedAt) : stop) - Date.parse(hold.pausedAt));
+    }
+    return Number.isFinite(elapsed) ? Math.max(0, Math.floor(elapsed / 1000)) : 0;
   }
 
   function formatTimerDisplay(totalSeconds, thirdLengthMinutes) {
@@ -3334,6 +3341,7 @@
     const timerDisplayElement = document.getElementById("timer-display");
     const thirdStatusList = document.getElementById("third-status-list");
     const startThirdButton = root.querySelector('[data-action="start-active-third"]');
+    const holdClock = root.querySelector('[data-action="hold-clock"]');
     const finishThirdButton = root.querySelector('[data-action="finish-active-third"]');
     const finishGameButton = root.querySelector('[data-action="finish-game"]');
     const gameResultSummaryElement = document.getElementById("game-result-summary");
@@ -3366,6 +3374,7 @@
       !(saveButton instanceof HTMLButtonElement) ||
       !(deleteButton instanceof HTMLButtonElement) ||
       !(startThirdButton instanceof HTMLButtonElement) ||
+      !(holdClock instanceof HTMLButtonElement) ||
       !(finishThirdButton instanceof HTMLButtonElement) ||
       !(finishGameButton instanceof HTMLButtonElement) ||
       !(gameResultSummaryElement instanceof HTMLElement)
@@ -3505,7 +3514,7 @@
     }
 
     function canEditGame() {
-      return !refreshAccountLocked && !refreshWriteLocked && !existingPlayerAttempt?.uncertain && Boolean(currentGame) && currentLeagueRole === "admin" && !isGameFinished();
+      return !clockOperation && !timerMutationPending && !refreshAccountLocked && !refreshWriteLocked && !existingPlayerAttempt?.uncertain && Boolean(currentGame) && currentLeagueRole === "admin" && !isGameFinished();
     }
 
     function syncGameCapabilities() {
@@ -3732,7 +3741,7 @@
         setGameMode(gameModeFromHash() ?? (isGameFinished() ? "final" : "structure"), { history: "replace", focusPanel: true });
       }
       restoreRosterTask();
-      if (gameModeFromHash() === "run" && !goalPanel.hidden && !goalOperation && !goalMutationInFlight) {
+      if (gameModeFromHash() === "run" && !goalPanel.hidden && !goalOperation && !goalMutationInFlight && !clockOperation && !timerMutationPending) {
         const state = window.history.state;
         if (state?.goalTask !== goalTask) {
           resetGoalForm();
@@ -3819,9 +3828,10 @@
       const activeSegment = timer.thirds.find((third) => third.status === "running") ?? null;
       const gameFinished = isGameFinished();
       const allThirdsFinished = timer.status === "complete";
+      const paused = clockVersion(activeSegment) % 2 === 1;
       const display = segment?.startedAt
         ? formatTimerDisplay(
-            elapsedSeconds(segment.startedAt, segment.finishedAt),
+            elapsedSeconds(segment),
             timer.thirdLengthMinutes,
           )
         : { displayTime: "00:00", phase: "regulation" };
@@ -3866,16 +3876,18 @@
         timerDisplayValue.textContent = display.displayTime;
       }
       if (timerPhaseLabel) {
-        timerPhaseLabel.textContent =
+        const phase = clockOperation?.uncertain ? "Unconfirmed" : paused ? "Paused" :
           timer.status === "running" && display.phase === "stoppage"
             ? "Stoppage"
             : humanTimerStatus(timer.status);
+        if (timerPhaseLabel.textContent !== phase) timerPhaseLabel.textContent = phase;
       }
+
       if (timerThirdLength) {
         timerThirdLength.textContent = `${timer.thirdLengthMinutes} minutes`;
       }
       if (timerStatus) {
-        timerStatus.textContent = humanTimerStatus(timer.status);
+        timerStatus.textContent = paused ? "Paused" : humanTimerStatus(timer.status);
       }
       if (timerActiveThird) {
         timerActiveThird.textContent = timer.activeThird ? `Third ${timer.activeThird}` : "-";
@@ -3883,7 +3895,7 @@
       if (thirdStatusList) {
         thirdStatusList.innerHTML = timer.thirds
           .map((third) => {
-            const status = humanTimerStatus(third.status);
+            const status = clockVersion(third) % 2 ? "Paused" : humanTimerStatus(third.status);
             const detail = third.finishedAt
               ? `Finished ${formatLocalTimestamp(third.finishedAt)}`
               : third.startedAt
@@ -3898,7 +3910,14 @@
           .join("");
       }
 
-      const clockBlocked = !goalPanel.hidden || timerMutationPending || goalMutationInFlight || goalOperation !== null;
+      const busy = timerMutationPending || goalMutationInFlight || goalOperation !== null;
+      const clockBlocked = !goalPanel.hidden || busy;
+      const retryHold = clockOperation?.uncertain && clockOperation.hold;
+      holdClock.hidden = !canScoreGame() || gameFinished || !activeSegment;
+      holdClock.disabled = holdClock.hidden || gameMetadataPending || busy || Boolean(clockOperation && !retryHold);
+      holdClock.textContent = retryHold ? (clockOperation.kind === "resume" ? "Retry resume" : "Retry pause")
+        : paused ? "Resume" : "Pause";
+      holdClock.dataset.variant = paused ? "primary" : "secondary";
       startThirdButton.disabled = clockBlocked || clockOperation !== null || !canScoreGame() || gameFinished || nextThird === null;
       finishThirdButton.disabled = clockBlocked || clockOperation !== null || !canScoreGame() || gameFinished || !activeSegment;
       finishGameButton.disabled = clockBlocked || (clockOperation !== null && clockOperation.kind !== "finish-game") || !canScoreGame() || gameFinished || !allThirdsFinished;
@@ -3931,7 +3950,7 @@
 
       window.clearInterval(timerTickInterval);
       timerTickInterval = 0;
-      if (activeSegment && !gameFinished && refreshVisible()) {
+      if (activeSegment && !paused && !gameFinished && refreshVisible()) {
         timerTickInterval = window.setInterval(renderTimer, 1000);
       }
       renderGameResult();
@@ -4576,7 +4595,8 @@
         `<button type="button" data-ui="button" data-variant="secondary" ${playerIdentityAttribute(option.value)} aria-pressed="${selected === option.value}"${goalScorerInput.disabled || option.disabled ? " disabled" : ""}>${escapeHtml(option.textContent)}</button>`
       ).join("") || (selectedGoalTeam(goalConcedingTeamInput) ? '<p>No players on this team.</p>' : ""));
       const assists = selectedAssistPlayerIds().length;
-      chooseAssists.disabled = !selected && !goalAssistsDropdown.open;
+      chooseAssists.disabled = timerMutationPending || Boolean(clockOperation) || goalMutationInFlight || Boolean(goalOperation) ||
+        (!selected && !goalAssistsDropdown.open);
       chooseAssists.textContent = goalAssistsDropdown.open ? "Back" : assists ? `Assists (${assists})` : "Assists";
       chooseAssists.setAttribute("aria-expanded", String(goalAssistsDropdown.open));
       goalAssistsSummaryElement.hidden = !assists;
@@ -5200,10 +5220,15 @@
       });
     }
 
+    function activeClock() {
+      return currentGame && buildTimerState(currentGame).thirds.find(third => third.status === "running");
+    }
+
     function goalDraftConflict() {
       if (draftThird && (isGameFinished() || draftThird !== activeThirdNumber())) {
         return `Third ${draftThird} ended. Cancel this goal and check the match log before continuing.`;
       }
+      if (!editingGoalId && clockVersion(activeClock()) % 2) return "Resume the clock before saving a goal.";
       if (editingGoalChanged) return "This goal changed in another session. Cancel this edit and open the latest goal.";
       if (!draftRosterChanged) return null;
       const scorer = goalScorerInput.value;
@@ -5222,8 +5247,8 @@
     }
 
     function populateGoalForm(goal) {
-      displayEditor(true);
       editingGoalId = goal.eventId;
+      displayEditor(true);
       editingGoalSnapshot = JSON.stringify(goal);
       editingGoalChanged = false;
       draftRosterChanged = false;
@@ -5340,7 +5365,9 @@
       if (!path) return null;
       const method = kind === "delete" ? "DELETE" : kind === "edit" ? "PATCH" : "POST";
       const prefix = kind === "edit" ? "update-goal" : `${kind}-goal`;
-      const requestPayload = kind === "undo" ? { expectedEventId: eventId } : payload;
+      const segment = kind === "create" && !isGameFinished() ? activeClock() : null;
+      const requestPayload = kind === "undo" ? { expectedEventId: eventId }
+        : segment ? { ...payload, clock: { third: segment.third, version: clockVersion(segment) } } : payload;
       const draft = currentGoalDraft();
       return {
         kind, eventId, path, editingGoalId,
@@ -5983,9 +6010,14 @@
     }
 
     async function loadGame() {
+      const revision = refreshEpoch;
       const game = await requestJsonOrThrow(`/v1/games/${encodeURIComponent(gameId)}`, {
         method: "GET",
       });
+      if (revision !== refreshEpoch) {
+        requestFullRefresh();
+        return;
+      }
       applyGameView(game, true);
     }
 
@@ -6430,6 +6462,7 @@
       setFieldMessage("game-edit-kickoff");
 
       gameMetadataPending = true;
+      renderTimer();
       const saveNavigation = gameNavigationRevision;
       const finishSaveFocus = trackInteractionFocus(gameEditRegion);
       saveButton.disabled = true;
@@ -6520,9 +6553,12 @@
     });
 
     function newClockOperation(kind, third = null) {
+      const hold = kind === "pause" || kind === "resume";
+      const version = clockVersion(activeClock());
+      const query = hold || (kind === "finish" && version) ? "?expectedVersion=" + version : "";
       return {
-        kind, third, uncertain: false,
-        path: "/v1/games/" + encodeURIComponent(gameId) + (kind === "finish-game" ? "/finish" : "/thirds/" + encodeURIComponent(third) + "/" + kind),
+        kind, third, version, hold, uncertain: false,
+        path: "/v1/games/" + encodeURIComponent(gameId) + (kind === "finish-game" ? "/finish" : "/thirds/" + encodeURIComponent(third) + "/" + kind + query),
         request: Object.freeze({ method: "POST", ...(kind === "finish-game" ? {
           headers: Object.freeze({ "Idempotency-Key": createIdempotencyKey("finish-game", gameId) }),
         } : {}) }),
@@ -6533,6 +6569,7 @@
       if (isGameFinished()) return true;
       if (operation.kind === "finish-game") return false;
       const third = buildTimerState(currentGame).thirds.find((segment) => segment.third === Number(operation.third));
+      if (operation.hold) return Boolean(third?.finishedAt) || clockVersion(third) > operation.version;
       return operation.kind === "start" ? Boolean(third?.startedAt) : Boolean(third?.finishedAt);
     }
 
@@ -6541,6 +6578,7 @@
       try {
         const game = await requestJsonOrThrow("/v1/games/" + encodeURIComponent(gameId), { method: "GET", cache: "no-store" });
         if (refreshAccountLocked || refreshWriteLocked) return false;
+        if ((operation.hold || operation.version > 0) && !refreshGameValid(game)) return false;
         currentGame = game;
         if (clockOutcomeObserved(operation)) {
           clockOperation = null;
@@ -6584,7 +6622,19 @@
         }
       }
       if (!metadataDirty) statusInput.value = currentGame.status;
-      const success = operation.kind === "finish-game" ? (root.dataset.awards === "true" ? "Game finished. Achievements update automatically." : "Game finished.") : "Third " + operation.third + (operation.kind === "start" ? " started." : " finished.");
+      let success;
+      if (operation.kind === "finish-game") {
+        success = root.dataset.awards === "true" ? "Game finished. Achievements update automatically." : "Game finished.";
+      } else if (isGameFinished()) {
+        success = draftThird ? "Game finished. Your goal wasn’t saved. Check Results." : "Game finished. See Results.";
+      } else if (operation.hold) {
+        const active = activeClock();
+        if (active?.third !== operation.third) success = "Third " + operation.third + " ended. Check the match log.";
+        else if (clockVersion(active) % 2) success = "Clock paused.";
+        else success = draftThird ? "Clock running. Check the goal before saving." : "Clock running.";
+      } else {
+        success = "Third " + operation.third + (operation.kind === "start" ? " started." : " finished.");
+      }
       if (!resultAvailable) showError("Game finished. The latest result could not be loaded. Reload to try again.", { includesOutcome: true });
       else if (!accessAvailable) showError("Game finished. Player details could not be refreshed. Reload to try again.", { includesOutcome: true });
       else { finishGameFeedback(success, feedback); }
@@ -6596,7 +6646,11 @@
       const navigationRevision = gameNavigationRevision;
       timerMutationPending = true;
       clearError();
-      const feedback = beginGameFeedback(readOnly ? "Checking clock…" : operation.kind === "finish-game" ? "Finishing game…" : (operation.kind === "start" ? "Starting third " : "Finishing third ") + operation.third + "…");
+      const progress = {
+        pause: "Pausing…", resume: "Resuming…", "finish-game": "Finishing game…",
+        start: `Starting third ${operation.third}…`, finish: `Finishing third ${operation.third}…`,
+      };
+      const feedback = beginGameFeedback(readOnly ? "Checking clock…" : progress[operation.kind]);
       renderTimer();
       renderLiveScoring();
       let confirmed = false;
@@ -6605,18 +6659,30 @@
           confirmed = await reconcileClockOperation(operation);
         } else {
           try {
-            currentGame = await requestJsonOrThrow(operation.path, operation.request);
+            const updated = await requestJsonOrThrow(operation.path, operation.request);
+            if (operation.hold && !refreshGameValid(updated)) throw new Error("Clock update unavailable.");
+            currentGame = updated;
+            if (operation.hold && !clockOutcomeObserved(operation)) throw new Error("Check the clock.");
             clockOperation = null;
             confirmed = true;
           } catch (error) {
-            if (!operation.uncertain && isDefinitiveScoringRejection(error, operation.kind)) {
+            if (!operation.uncertain && error.statusCode === 409 && ["timer_state_changed", "pause_limit"].includes(error.responseCode)) {
+              confirmed = await reconcileClockOperation(operation);
+              if (!confirmed) {
+                clockOperation = null;
+                showError(error.message);
+                setStatus("Check the clock before trying again.", "error");
+                return;
+              }
+            } else if (!operation.uncertain && isDefinitiveScoringRejection(error, operation.kind)) {
               clockOperation = null;
               showError(error instanceof Error ? error.message : "The clock change was rejected.");
-              setStatus(operation.kind === "finish-game" ? "Game finish failed." : operation.kind === "start" ? "Third start failed." : "Third finish failed.", "error");
+              setStatus(operation.hold ? "Clock change failed." : operation.kind === "finish-game" ? "Game finish failed." : operation.kind === "start" ? "Third start failed." : "Third finish failed.", "error");
               return;
+            } else {
+              operation.uncertain = true;
+              confirmed = await reconcileClockOperation(operation);
             }
-            operation.uncertain = true;
-            confirmed = await reconcileClockOperation(operation);
           }
         }
         if (confirmed) await acceptClockOutcome(operation, feedback);
@@ -6637,13 +6703,14 @@
           // must not switch modes and hide their new recovery/navigation target.
           if (ownsFocus && refreshRetry instanceof HTMLButtonElement && !refreshRetry.disabled && refreshRetry.isConnected && actionElementVisible(refreshRetry)) refreshRetry.focus();
         } else if (confirmed && navigationRevision === gameNavigationRevision) {
-          if (isGameFinished()) setGameMode("final", { focusPanel: ownsFocus, finishedHere: true });
-          else if (operation.kind === "start") {
+          if (isGameFinished()) {
+            if (operation.kind === "finish-game") setGameMode("final", { focusPanel: ownsFocus, finishedHere: true });
+          } else if (operation.kind === "start") {
             setGameMode("run");
             if (ownsFocus) focusNextGoal();
           } else if (ownsFocus) {
-            const next = !startThirdButton.disabled ? startThirdButton : !finishGameButton.disabled ? finishGameButton : null;
-            next?.focus();
+            const next = !holdClock.disabled ? holdClock : !startThirdButton.disabled ? startThirdButton : !finishGameButton.disabled ? finishGameButton : null;
+            next?.focus({ preventScroll: next === holdClock });
           }
         } else if (ownsFocus) {
           if (operation.uncertain && refreshGameStateButton instanceof HTMLButtonElement && !refreshGameStateButton.disabled) refreshGameStateButton.focus();
@@ -6660,11 +6727,19 @@
       void performClockOperation(clockOperation, startThirdButton);
     });
 
+    holdClock.addEventListener("click", () => {
+      const segment = activeClock();
+      if (holdClock.disabled || !segment || !canScoreGame() || isGameFinished() || (clockOperation && !clockOperation.hold)) return;
+      clockOperation ??= newClockOperation(clockVersion(segment) % 2 ? "resume" : "pause", segment.third);
+      void performClockOperation(clockOperation, holdClock);
+    });
+
     finishThirdButton.addEventListener("click", () => {
       if (!goalPanel.hidden || finishThirdButton.disabled || clockOperation || goalOperation || goalMutationInFlight || timerMutationPending || !canScoreGame() || isGameFinished()) return;
       const third = finishThirdButton.getAttribute("data-third");
       if (!third) return;
       if (!window.confirm(`End third ${third}?`)) return;
+      finishThirdButton.focus({ preventScroll: true });
       clockOperation = newClockOperation("finish", third);
       void performClockOperation(clockOperation, finishThirdButton);
     });
@@ -7383,6 +7458,19 @@
         if (!segment || ![1, 2, 3].includes(segment.third) ||
           ![segment.startedAt, segment.finishedAt].every((value) => value === null || (typeof value === "string" && Number.isFinite(Date.parse(value)))) ||
           (segment.finishedAt && (!segment.startedAt || Date.parse(segment.finishedAt) < Date.parse(segment.startedAt)))) return false;
+        if (segment.holds !== undefined) {
+          if (!Array.isArray(segment.holds) || segment.holds.length > 100) return false;
+          let prior = Date.parse(segment.startedAt);
+          for (const hold of segment.holds) {
+            if (!(Date.parse(hold?.pausedAt) >= prior)) return false;
+            if (hold.resumedAt === null) {
+              if (segment.finishedAt || hold !== segment.holds.at(-1)) return false;
+            } else {
+              prior = Date.parse(hold.resumedAt);
+              if (!(prior >= Date.parse(hold.pausedAt)) || prior > Date.parse(segment.finishedAt)) return false;
+            }
+          }
+        }
         if (game.timer && segment.status !== (segment.finishedAt ? "finished" : segment.startedAt ? "running" : "not_started")) return false;
       }
       const sorted = [...segments].sort((left, right) => left.third - right.third);

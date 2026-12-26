@@ -10,7 +10,7 @@ const ROUTES = {
   createGamePlayer: /^\/v1\/games\/([^/]+)\/players$/,
   assignRosterPlayer: /^\/v1\/games\/([^/]+)\/roster\/([^/]+)$/,
   startGameThird: /^\/v1\/games\/([^/]+)\/thirds\/([^/]*)\/start$/,
-  finishGameThird: /^\/v1\/games\/([^/]+)\/thirds\/([^/]*)\/finish$/,
+  runningThird: /^\/v1\/games\/([^/]+)\/thirds\/([^/]*)\/(finish|pause|resume)$/,
   finishGame: /^\/v1\/games\/([^/]+)\/finish$/,
   createGoal: /^\/v1\/games\/([^/]+)\/goals$/,
   updateGoal: /^\/v1\/games\/([^/]+)\/goals\/([^/]+)$/,
@@ -33,6 +33,8 @@ export type ProtectedMutationOperation =
   | "assignRosterPlayer"
   | "startGameThird"
   | "finishGameThird"
+  | "pauseGameThird"
+  | "resumeGameThird"
   | "finishGame"
   | "createGoal"
   | "updateGoal"
@@ -158,11 +160,12 @@ export function resolveProtectedMutationRoute(
     };
   }
 
-  const finishGameThirdMatch = upperMethod === "POST" ? route.match(ROUTES.finishGameThird) : null;
-  if (finishGameThirdMatch) {
+  const runningThirdMatch = upperMethod === "POST" ? route.match(ROUTES.runningThird) : null;
+  if (runningThirdMatch) {
     return {
-      operation: "finishGameThird",
-      gameId: decodeRouteParam(finishGameThirdMatch[1]),
+      operation: runningThirdMatch[3] === "pause" ? "pauseGameThird"
+        : runningThirdMatch[3] === "resume" ? "resumeGameThird" : "finishGameThird",
+      gameId: decodeRouteParam(runningThirdMatch[1]),
     };
   }
 

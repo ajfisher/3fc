@@ -39,6 +39,10 @@ import {
 } from "../auth/player-proof.js";
 import {
   createDefaultThirdTimerSegments,
+  activeSeconds,
+  clockVersion,
+  validClockHolds,
+  MAX_CLOCK_HOLDS,
   DEFAULT_THIRD_LENGTH_MINUTES,
   formatThirdDisplayTime,
   isThirdLengthMinutes,
@@ -231,6 +235,19 @@ export class GoalCreationError extends Error {
   }
 }
 
+export function checkGoalClock(game: Pick<GameRecord, "thirds" | "status">, clock: CreateGoalInput["clock"]) {
+  const active = game.thirds.find(third => third.startedAt && !third.finishedAt);
+  const version = active ? clockVersion(active) : 0;
+  const stale = clock ? game.status === "finished" || clock.third !== active?.third || clock.version !== version : version !== 0;
+  if (stale || version % 2 === 1) {
+    throw new GoalCreationError("game_state_changed", 409, "The clock changed. Check the third and score before saving.");
+  }
+  if (game.status !== "finished" && !active) {
+    throw new GoalCreationError("no_active_third", 409, "A goal can only be created while a third is running.");
+  }
+  return active;
+}
+
 export class GoalCorrectionError extends Error {
   constructor(
     readonly code: string,
@@ -410,8 +427,12 @@ function normalizeThirdTimerSegments(value: unknown): ThirdTimerSegment[] {
         (segment as { third?: unknown }).third === third,
     );
 
+    if (matchingSegment?.holds !== undefined && !validClockHolds(matchingSegment as ThirdTimerSegment)) {
+      throw new GameTimerTransitionError("timer_state_changed", "Invalid clock history. Check the match before continuing.");
+    }
     return {
       third,
+      ...(matchingSegment?.holds ? { holds: matchingSegment.holds } : {}),
       startedAt: typeof matchingSegment?.startedAt === "string" ? matchingSegment.startedAt : null,
       finishedAt: typeof matchingSegment?.finishedAt === "string" ? matchingSegment.finishedAt : null,
     };
@@ -849,7 +870,7 @@ function historyResultSignature(value: unknown): string {
 function historyThirdsSignature(value: unknown): string {
   if (!Array.isArray(value)) return JSON.stringify(null);
   return JSON.stringify(value.map((segment) => ({
-    third: segment?.third, startedAt: segment?.startedAt, finishedAt: segment?.finishedAt,
+    third: segment?.third, startedAt: segment?.startedAt, finishedAt: segment?.finishedAt, holds: segment?.holds,
   })).sort((left, right) => String(left.third).localeCompare(String(right.third))));
 }
 
@@ -2954,6 +2975,10 @@ export class ThreeFcRepository {
   }
 
   async finishGameThird(input: ThirdTransitionInput): Promise<GameRecord | null> {
+    return this.changeRunningThird(input, "finish");
+  }
+
+  async changeRunningThird(input: ThirdTransitionInput, action: "pause" | "resume" | "finish"): Promise<GameRecord | null> {
     requireNonEmpty("gameId", input.gameId);
     requireThirdNumber(input.third);
 
@@ -2966,7 +2991,7 @@ export class ThreeFcRepository {
     if (existing.status === "finished") {
       throw new GameTimerTransitionError(
         "game_finished",
-        "Cannot finish a third after the game is finished.",
+        `Cannot ${action} a third after the game is finished.`,
       );
     }
 
@@ -2979,7 +3004,7 @@ export class ThreeFcRepository {
     if (!target.startedAt) {
       throw new GameTimerTransitionError(
         "third_not_started",
-        `Third ${input.third} cannot be finished before it is started.`,
+        `Third ${input.third} cannot be ${action === "finish" ? "finished" : action === "pause" ? "paused" : "resumed"} before it is started.`,
       );
     }
 
@@ -2990,34 +3015,43 @@ export class ThreeFcRepository {
       );
     }
 
-    const now = this.clock.now();
-    target.finishedAt = now;
-    const updatedPayload = {
-      ...existing,
-      status: existing.status === "scheduled" ? ("live" as const) : existing.status,
-      thirds,
-    };
-
-    const transitionApplied = await this.putEntityWithTimestampsIfUnchanged(
-      gamePk(existing.gameId),
-      metadataSk(),
-      ENTITY_TYPE.game,
-      updatedPayload,
-      gameItem.createdAt,
-      now,
-      {
-        updatedAt: gameItem.updatedAt,
-        rawData: gameItem.rawData,
-      },
-    );
-    if (!transitionApplied) {
-      throw new GameTimerTransitionError(
-        "timer_state_changed",
-        "Timer state changed while applying this transition. Reload the game and try again.",
-      );
+    const version = clockVersion(target);
+    const held = version % 2 === 1;
+    const conflict = () => new GameTimerTransitionError("timer_state_changed",
+      "Timer state changed while applying this transition. Check the clock and try again.");
+    if ((input.expectedVersion ?? (action === "finish" ? 0 : -1)) !== version ||
+        (action === "pause" && held) || (action === "resume" && !held)) throw conflict();
+    if (action === "pause" && version >= MAX_CLOCK_HOLDS * 2) {
+      throw new GameTimerTransitionError("pause_limit", "This third has reached its pause limit.");
     }
-
-    return withTimestamps(updatedPayload, gameItem.createdAt, now);
+    // A goal may land between sampling the time and committing the boundary.
+    // Fence its revision as well as the exact game snapshot in both directions.
+    const goals = await this.getGoalState(input.gameId, { consistentRead: true });
+    const now = this.clock.now();
+    const previous = target.holds?.at(-1);
+    if (Date.parse(now) < Math.max(Date.parse(previous?.resumedAt ?? previous?.pausedAt ?? target.startedAt),
+        goals ? Date.parse(goals.state.updatedAt) : 0)) throw conflict();
+    if (action === "pause") (target.holds ??= []).push({ pausedAt: now, resumedAt: null });
+    if (held && previous) previous.resumedAt = now;
+    if (action === "finish") target.finishedAt = now;
+    const updated = { ...existing, status: "live" as const, thirds };
+    try {
+      await sendHistoryTransaction(this.client, new TransactWriteItemsCommand({ TransactItems: [
+        this.buildGamePutTransactionItem({ game: updated, stored: gameItem, now }),
+        { ConditionCheck: {
+          TableName: this.tableName, Key: { pk: { S: gamePk(existing.gameId) }, sk: { S: goalStateSk() } },
+          ...(goals ? {
+            ConditionExpression: "#data = :goals",
+            ExpressionAttributeNames: { "#data": "data" },
+            ExpressionAttributeValues: { ":goals": { S: goals.rawData } },
+          } : { ConditionExpression: "attribute_not_exists(pk)" }),
+        } },
+      ] }), { retryTransactionConflicts: true });
+    } catch (error) {
+      if (isConditionalWriteFailure(error)) throw conflict();
+      throw error;
+    }
+    return withTimestamps(updated, gameItem.createdAt, now);
   }
 
   async finishGame(input: FinishGameInput): Promise<GameRecord | null> {
@@ -5741,7 +5775,7 @@ export class ThreeFcRepository {
       );
     }
 
-    const gameItem = await this.getEntity(gamePk(input.gameId), metadataSk());
+    const gameItem = await this.getEntity(gamePk(input.gameId), metadataSk(), { consistentRead: true });
     if (!gameItem || gameItem.entityType !== ENTITY_TYPE.game) {
       return null;
     }
@@ -5756,7 +5790,7 @@ export class ThreeFcRepository {
       );
     }
 
-    const activeThird = game.thirds.find((third) => third.startedAt && !third.finishedAt);
+    const activeThird = checkGoalClock(game, input.clock);
     const sortedThirds = [...game.thirds].sort((left, right) => left.third - right.third);
     const finishedCorrectionThird = allowFinished
       ? sortedThirds.filter((third) => third.finishedAt).at(-1) ?? sortedThirds.at(-1)
@@ -5844,13 +5878,10 @@ export class ThreeFcRepository {
     }
 
     const now = this.clock.now();
-    const startedAtMs = activeThird?.startedAt ? Date.parse(activeThird.startedAt) : NaN;
-    const nowMs = Date.parse(now);
-    const elapsedSeconds = allowFinished
-      ? game.thirdLengthMinutes * 60
-      : Number.isFinite(startedAtMs) && Number.isFinite(nowMs)
-        ? Math.max(0, Math.floor((nowMs - startedAtMs) / 1000))
-        : 0;
+    if (activeThird?.holds?.length && Date.parse(now) < Date.parse(activeThird.holds.at(-1)!.resumedAt!)) {
+      throw new GoalCreationError("game_state_changed", 409, "Check the clock before saving.");
+    }
+    const elapsedSeconds = allowFinished ? game.thirdLengthMinutes * 60 : activeSeconds(goalThird, now);
     const display = formatThirdDisplayTime(elapsedSeconds, game.thirdLengthMinutes);
     const thirdMinute = allowFinished
       ? game.thirdLengthMinutes
@@ -6009,6 +6040,7 @@ export class ThreeFcRepository {
             this.buildGoalAuditPut(audit),
           ]),
         }),
+        { retryTransactionConflicts: true },
       );
     } catch (error) {
       if (!isConditionalWriteFailure(error)) {
@@ -6016,8 +6048,8 @@ export class ThreeFcRepository {
       }
 
       const [existingGoal, existingGoalEventId] = await Promise.all([
-        this.getEntity(gamePk(input.gameId), goalSortKey),
-        this.getEntity(gamePk(input.gameId), goalEventIdKey),
+        this.getEntity(gamePk(input.gameId), goalSortKey, { consistentRead: true }),
+        this.getEntity(gamePk(input.gameId), goalEventIdKey, { consistentRead: true }),
       ]);
       if (
         existingGoal?.entityType === ENTITY_TYPE.goal ||
@@ -6030,6 +6062,10 @@ export class ThreeFcRepository {
         );
       }
 
+      // The first item of a live goal transaction checks the game snapshot.
+      if (activeThird && isConditionalCancellationCode(transactionCancellationReasons(error)[0]?.Code)) {
+        throw new GoalCreationError("game_state_changed", 409, "The clock or game changed. Check the score before saving.");
+      }
       throw new GoalCreationError(
         "scoreboard_state_changed",
         409,
