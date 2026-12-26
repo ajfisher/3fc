@@ -2171,13 +2171,19 @@ paths:
     post:
       summary: Preview a private player link without consuming it
       operationId: previewPlayerProof
-      description: Requires a session. Returns the exact player, league and signed-in account together with an opaque session-bound confirmation. Never grants ownership. Responses are no-store and no-referrer; secrets and confirmations must never be logged.
+      description: Requires a session. A proof ID without its share secret is accepted only from the exact session created by that invitation's email. Returns the exact player, league and account with a session-bound confirmation. Never grants ownership. Responses are no-store and no-referrer.
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/PlayerProofCredential"
+              oneOf:
+                - $ref: "#/components/schemas/PlayerProofCredential"
+                - type: object
+                  additionalProperties: false
+                  required: [proofId]
+                  properties:
+                    proofId: { type: string, pattern: "^[A-Za-z0-9_-]{20,64}$" }
       responses:
         "200":
           description: Account-bound preview, including same-owner consumed receipt recovery
@@ -3837,10 +3843,10 @@ components:
         proof:
           type: object
           additionalProperties: false
-          required: [proofId, secret, confirmation]
+          required: [proofId, confirmation]
           properties:
             proofId: { type: string, pattern: "^[A-Za-z0-9_-]{20,64}$" }
-            secret: { type: string, pattern: "^[A-Za-z0-9_-]{43}$" }
+            secret: { type: string, pattern: "^[A-Za-z0-9_-]{43}$", description: Required unless the session carries the exact email invitation. }
             confirmation: { type: string, maxLength: 100 }
     PlayerProofCreation:
       type: object

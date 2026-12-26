@@ -11,7 +11,7 @@ import { PlayerIdentityPlanner, PlayerIdentityError, identityItem, boundedIdenti
 import { PlayerIdentityMigration, type IdentityMigrationManifest } from "../data/player-identity-migration.js";
 import { playerClaimSk } from "../data/keys.js";
 import { createLambdaCoreHandler } from "../lambda-core.js";
-import { handleLocalPlayerProofRoute, handleLocalPlayerDirectoryRoute } from "../server.js";
+import { handleGetAuthSession, handleLocalPlayerProofRoute, handleLocalPlayerDirectoryRoute } from "../server.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 import {
@@ -1778,24 +1778,35 @@ test("player proof: local and Lambda routes pair account display with confirmati
     const sessions = Object.fromEntries(["A", "B"].map((id) => [id, {
       sessionId: id, subject: `account-${id}`, email: `${id}@private.example`,
       createdAt: "2026-09-10T00:00:00Z", expiresAt: "2026-09-18T00:00:00Z",
-    }]));
+    }])) as Record<string, import("../auth/magic-link.js").AuthSessionRecord>;
     sessions.organiser = { ...sessions.A, sessionId: "organiser", subject: "organiser" };
+    const playerClaim = await repository.validatePlayerClaimMail(proof, "account-A");
+    sessions.continued = { ...sessions.A, sessionId: "continued", playerClaim };
+    const mailRecipients: string[] = [];
     const handler = () => createLambdaCoreHandler({ repository: activeRepository,
       magicLinkService: {
         async getSession(id) { return sessions[id] ?? null; }, async revokeSession() {},
-        async start() { throw new Error("No email in proof route tests"); },
+        async readPlayerClaimMail(token) {
+          assert.equal(token, "previous-mail-token");
+          return { email: "player@example.com", playerClaim };
+        },
+        async start(email, options) {
+          assert.deepEqual(options?.playerClaim, playerClaim);
+          mailRecipients.push(email);
+          return { email, expiresAt: playerClaim.expiresAt, messageId: null };
+        },
         async complete() { throw new Error("No auth completion in proof route tests"); },
       }, magicLinkRateLimiter: { async consumeMagicLinkStart() { return { allowed: true }; } },
       sessionCookieName: "threefc_session", sessionCookieSecure: true,
       corsAllowedOrigins: ["https://qa.3fc.football"], appBaseUrl: "https://qa.3fc.football",
     });
-    async function request(path: string, body: object, account = "A", method = "POST") {
+    async function request(path: string, body: object, account = "A", method = "POST", origin = "https://qa.3fc.football") {
       const separator = path.indexOf("?");
       const rawQueryString = separator < 0 ? "" : path.slice(separator + 1);
       const route = separator < 0 ? path : path.slice(0, separator);
       if (adapter === "lambda") {
         const result = await handler()({ rawPath: route, rawQueryString, body: JSON.stringify(body),
-          headers: { cookie: `threefc_session=${account}`, origin: "https://qa.3fc.football" },
+          headers: { cookie: `threefc_session=${account}`, ...(origin ? { origin } : {}) },
           requestContext: { requestId: "proof-test", http: { method, path: route } },
         });
         return { status: result.statusCode, body: JSON.parse(result.body), headers: result.headers };
@@ -1805,11 +1816,35 @@ test("player proof: local and Lambda routes pair account display with confirmati
         end(value: string) { result.body = JSON.parse(value); } } as unknown as ServerResponse;
       const incoming = { headers: { origin: "https://qa.3fc.football" },
         async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify(body)); } } as unknown as IncomingMessage;
-      await handleLocalPlayerProofRoute({ request: incoming, response, method, route, rawQueryString,
+      if (route === "/v1/auth/session") await handleGetAuthSession(incoming, response, sessions[account]);
+      else await handleLocalPlayerProofRoute({ request: incoming, response, method, route, rawQueryString,
         session: sessions[account] ?? null, playerRepository: activeRepository });
       return result;
     }
     const credentials = { proofId: proof.proofId, secret: proof.secret };
+    const reference = { proofId: proof.proofId };
+    if (adapter === "lambda") {
+      const resend = "/v1/auth/magic/resend-player-claim";
+      assert.equal((await request(resend, { token: "previous-mail-token" }, "missing", "POST", "")).status, 403);
+      assert.equal((await request(resend, { token: "previous-mail-token", email: "elsewhere@example.com" }, "missing")).status, 400);
+      assert.deepEqual(mailRecipients, []);
+      const sent = await request(resend, { token: "previous-mail-token" }, "missing");
+      assert.equal(sent.status, 202);
+      assert.deepEqual(sent.body, { status: "sent" });
+      assert.deepEqual(mailRecipients, ["player@example.com"]);
+    }
+    const sessionResponse = await request("/v1/auth/session", {}, "continued", "GET");
+    assert.equal(sessionResponse.status, 200);
+    assert.equal(sessionResponse.body.session.subject, "account-A");
+    assert.equal("playerClaim" in sessionResponse.body.session, false);
+    assert.equal((await request("/v1/player-proofs/preview", reference)).status, 403);
+    assert.equal((await request("/v1/player-proofs/preview", { ...reference, verifier: proof.verifier }, "continued")).status, 400);
+    const continued = await request("/v1/player-proofs/preview", reference, "continued");
+    assert.equal(continued.status, 200);
+    assert.equal(continued.body.preview.player.playerId, "self");
+    const continuationClaim = { proof: { ...reference, confirmation: continued.body.preview.confirmation } };
+    assert.equal((await request("/v1/player-proofs/claim?playerId=self", continuationClaim, "B")).status, 403);
+    assert.equal((await request("/v1/player-proofs/claim?playerId=self", continuationClaim, "A")).status, 403);
     for (const invalid of ["%ZZ", "%E0%A4"]) {
       for (const [gameId, playerId] of [[invalid, "self"], [game.gameId, invalid]]) {
         const path = `/v1/games/${gameId}/players/${playerId}/profile-invitation`;
@@ -1824,6 +1859,7 @@ test("player proof: local and Lambda routes pair account display with confirmati
     assert.equal((await request("/v1/player-proofs/preview", credentials, "missing")).status, 401);
     const unknown = newClaimProof();
     assert.equal((await request("/v1/player-proofs/preview", { proofId: unknown.proofId, secret: unknown.secret })).status, 404);
+    assert.equal((await request("/v1/player-proofs/preview", { proofId: unknown.proofId }, "continued")).status, 403);
     assert.equal((await request("/v1/player-proofs/preview", { ...credentials, secret: unknown.secret })).status, 404);
     const preview = await request("/v1/player-proofs/preview", credentials);
     assert.equal(preview.status, 200);
@@ -1851,8 +1887,9 @@ test("player proof: local and Lambda routes pair account display with confirmati
     assert.equal(missingContext.body.error, "not_found");
     assert.equal((await request("/v1/players/self/claim", body, "B")).status, 409);
     assert.equal((await repository.getPlayer("self"))?.claimedByUserId, null);
-    const accepted = await request("/v1/players/self/claim", body);
+    const accepted = await request("/v1/player-proofs/claim?playerId=self", continuationClaim, "continued");
     assert.equal(accepted.status, 200);
+    assert.equal((await request("/v1/players/self/claim", body)).status, 200);
     assert.ok(!JSON.stringify(accepted.body).includes("private.example"));
     assert.ok(!JSON.stringify(preview.body).includes(proof.secret));
     assert.equal((await repository.getPlayer("self"))?.claimedByUserId, "account-A");

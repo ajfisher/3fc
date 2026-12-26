@@ -961,10 +961,19 @@ export function renderPlayerLinkPage(apiBaseUrl: string): string {
           <p>Link to <strong id="player-link-account"></strong></p>
         </div>
         <p id="player-link-status" role="status" aria-live="polite" hidden></p>
+        <form data-ui="auth-form" id="player-link-email-form" hidden>
+          <div data-ui="field">
+            <label for="player-link-email">Email address</label>
+            <input data-ui="input" id="player-link-email" type="email" autocomplete="email" maxlength="254" required />
+          </div>
+          <button data-ui="button-primary" type="submit">Email me a sign-in link</button>
+          <button data-ui="button-ghost" id="player-link-keep-account" type="button" hidden>Back to current account</button>
+        </form>
         <div data-ui="button-row">
           <button type="button" data-ui="button-primary" id="player-link-confirm" hidden>Link this player to my account</button>
           <button type="button" data-ui="button-secondary" id="player-link-retry" hidden>Check link again</button>
           <a data-ui="button-primary" id="player-link-signin" href="/sign-in" hidden>Sign in to continue</a>
+          <button type="button" data-ui="button-secondary" id="player-link-switch-account" hidden>Use a different account</button>
         </div>
       </section>
     </main>

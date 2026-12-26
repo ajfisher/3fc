@@ -336,10 +336,39 @@ test("private player proof can hand off from the sign-in tab without any secret 
   t.after(() => { target.proof.clear(); target.dom.window.close(); });
   await settle();
   assert.ok(target.storage.get("threefc.player-proof.v1")?.includes(record.secret));
-  const signIn = target.document.getElementById("player-link-signin") as HTMLAnchorElement;
-  assert.equal(signIn.hidden, false);
-  assert.ok(!signIn.href.includes(record.secret));
-  assert.ok(signIn.href.includes(record.proofId));
+  assert.equal(target.document.getElementById("player-link-email-form")?.hidden, false);
+  assert.equal(target.document.getElementById("player-link-signin")?.hidden, true);
+});
+
+test("a copied invitation emails sign-in and resumes with fresh browser storage", async (t) => {
+  const invite = page({ url: `${origin}/link-player#${proofId}.${secret}`, fetch: (path, body) => {
+    if (path.endsWith("/preview")) return response(401, {});
+    assert.equal(path, "/v1/auth/magic/start");
+    assert.deepEqual(body, { email: "player@example.com", playerProof: { proofId, secret } });
+    return response(202, { status: "sent", playerClaim: true });
+  } });
+  t.after(() => invite.dom.window.close());
+  await settle();
+  const form = invite.document.getElementById("player-link-email-form") as HTMLFormElement;
+  assert.equal(form.hidden, false);
+  (invite.document.getElementById("player-link-email") as HTMLInputElement).value = "player@example.com";
+  form.dispatchEvent(new invite.dom.window.Event("submit", { cancelable: true }));
+  await settle();
+  assert.match(invite.document.getElementById("player-link-status")?.textContent ?? "", /Check player@example.com/);
+  const seen: unknown[] = [];
+  const fresh = page({ url: `${origin}/link-player?proofId=${proofId}&from=claim-email`, fetch: (path, body) => {
+    seen.push(body);
+    return path.endsWith("/preview") ? previewResponse()
+      : response(200, { player: { playerId: "xavier" }, claim: { claimedByCurrentUser: true } });
+  } });
+  t.after(() => fresh.dom.window.close());
+  await settle();
+  assert.deepEqual(seen, [{ proofId }]);
+  (fresh.document.getElementById("player-link-confirm") as HTMLButtonElement).click();
+  await settle();
+  assert.deepEqual(seen[1], { proof: { proofId, confirmation: "bound-confirmation" } });
+  assert.deepEqual(fresh.navigations, ["/player?leagueId=league%2Bid&playerId=xavier"]);
+  assert.equal(fresh.storage.size, 0);
 });
 
 test("private player binding reaches original holders and cannot be downgraded by handoff", async (t) => {

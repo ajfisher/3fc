@@ -10,6 +10,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2";
 import { handlePlayerProofRoute, isPlayerProofRoute, type PlayerProofRepository } from "./player-proof-routes.js";
+import { CLAIM_AUTH_HEADERS, claimMailError, playerClaimStartOptions, publicAuthSession, readClaimCookie, resendPlayerClaim,
+  RESEND_PLAYER_CLAIM, validateCompletedClaim } from "./player-claim-auth.js";
 import { handlePlayerDirectoryRoute, isPlayerDirectoryRoute, type PlayerDirectoryRepository } from "./player-directory-routes.js";
 import { handlePlayerConsolidationRoute, isPlayerConsolidationRoute, type PlayerConsolidationRepository } from "./player-consolidation-routes.js";
 import { handleOwnedPlayerJoinRoute, isOwnedPlayerJoinRoute, type OwnedPlayerJoinRepository } from "./owned-player-join-routes.js";
@@ -41,6 +43,8 @@ import {
   MagicLinkService,
   normalizeMagicLinkEmail,
   normalizeMagicLinkTimeZone,
+  type AuthSessionRecord,
+  type MagicLinkCompleteOptions,
   type MagicLinkStartOptions,
 } from "./auth/magic-link.js";
 import {
@@ -134,14 +138,6 @@ interface RequestDetails {
   method: string;
 }
 
-type AuthSessionRecord = {
-  sessionId: string;
-  email: string;
-  subject?: string;
-  createdAt: string;
-  expiresAt: string;
-};
-
 interface SessionLookup {
   getSession(sessionId: string): Promise<AuthSessionRecord | null>;
 }
@@ -153,14 +149,8 @@ interface MagicLinkServiceContract extends SessionLookup {
     expiresAt: string;
     messageId: string | null;
   }>;
-  complete(token: string): Promise<{
-    sessionId: string;
-    email: string;
-    subject?: string;
-    createdAt: string;
-    expiresAt: string;
-    maxAgeSeconds: number;
-  }>;
+  complete(token: string, options?: MagicLinkCompleteOptions): Promise<AuthSessionRecord & { maxAgeSeconds: number }>;
+  readPlayerClaimMail?: MagicLinkService["readPlayerClaimMail"];
 }
 
 function sessionSubject(session: AuthSessionRecord): string {
@@ -197,7 +187,7 @@ interface RepositoryGameRecord {
   updatedAt: string;
 }
 
-interface RepositoryContract extends Omit<PlayerProofRepository, "getPlayer" | "claimPlayer">, PlayerDirectoryRepository, PlayerConsolidationRepository, OwnedPlayerJoinRepository, PlayerProfileRepository, OwnerPlayerProfileRepository, PlayerPortraitRepository,
+interface RepositoryContract extends Omit<PlayerProofRepository, "getPlayer" | "claimPlayer">, Partial<Pick<ThreeFcRepository, "validatePlayerClaimMail">>, PlayerDirectoryRepository, PlayerConsolidationRepository, OwnedPlayerJoinRepository, PlayerProfileRepository, OwnerPlayerProfileRepository, PlayerPortraitRepository,
   Pick<ThreeFcRepository, "getPlayerView" | "getPlayerViews"> {
   listHomeLeagues?(input: { userIds: readonly string[]; cursor?: string }): Promise<HomeLeaguePage | null>;
   listLeaguesForUser(userId: string): Promise<
@@ -799,7 +789,7 @@ function magicLinkErrorResponse(
       error: error.code,
       message: error.message,
     },
-    buildCorsHeaders(origin, allowedOrigins),
+    { ...buildCorsHeaders(origin, allowedOrigins), ...CLAIM_AUTH_HEADERS },
   );
 }
 
@@ -2776,9 +2766,11 @@ export function createLambdaCoreHandler(dependencies: CoreHandlerDependencies) {
 
         try {
           const timeZone = normalizeMagicLinkTimeZone(rawBody.timeZone);
+          const claim = Object.hasOwn(rawBody, "playerProof")
+            ? await playerClaimStartOptions(dependencies.repository, rawBody.playerProof, email) : undefined;
           const startResult = await dependencies.magicLinkService.start(
             email,
-            timeZone === null ? undefined : { timeZone },
+            timeZone ? { ...claim, timeZone } : claim,
           );
           status = 202;
           logMagicLinkEvent({
@@ -2796,13 +2788,15 @@ export function createLambdaCoreHandler(dependencies: CoreHandlerDependencies) {
             status,
             {
               status: "sent",
+              ...(claim ? { playerClaim: true } : {}),
               email: startResult.email,
               expiresAt: startResult.expiresAt,
               messageId: startResult.messageId,
             },
-            buildCorsHeaders(origin, dependencies.corsAllowedOrigins),
+            { ...buildCorsHeaders(origin, dependencies.corsAllowedOrigins), ...CLAIM_AUTH_HEADERS },
           );
-        } catch (error) {
+        } catch (failure) {
+          const error = Object.hasOwn(rawBody, "playerProof") ? claimMailError(failure) : failure;
           if (error instanceof MagicLinkAuthError) {
             status = error.statusCode;
             logMagicLinkEvent({
@@ -2819,6 +2813,34 @@ export function createLambdaCoreHandler(dependencies: CoreHandlerDependencies) {
           }
 
           throw error;
+        }
+      }
+
+      if (method === "POST" && route === RESEND_PLAYER_CLAIM) {
+        if (!isMagicLinkStartOriginPermitted(method, route, origin, dependencies.corsAllowedOrigins)) {
+          status = 403;
+          return forbiddenOrigin(origin, dependencies.corsAllowedOrigins);
+        }
+        let body: unknown;
+        try { body = parseJsonBody(event); }
+        catch {
+          status = 400;
+          return badRequest(origin, dependencies.corsAllowedOrigins, "Request body must be valid JSON.");
+        }
+        try {
+          const result = await resendPlayerClaim({ body, clientIp, repository: dependencies.repository,
+            magic: dependencies.magicLinkService, limiter: dependencies.magicLinkRateLimiter });
+          if (result.retryAfterSeconds !== undefined) {
+            status = 429;
+            return rateLimited(origin, dependencies.corsAllowedOrigins, result.retryAfterSeconds);
+          }
+          status = 202;
+          return createJsonResponse(status, { status: "sent" },
+            { ...buildCorsHeaders(origin, dependencies.corsAllowedOrigins), ...CLAIM_AUTH_HEADERS });
+        } catch (failure) {
+          const error = claimMailError(failure);
+          status = error.statusCode;
+          return magicLinkErrorResponse(origin, dependencies.corsAllowedOrigins, error);
         }
       }
 
@@ -2846,7 +2868,11 @@ export function createLambdaCoreHandler(dependencies: CoreHandlerDependencies) {
         }
 
         try {
-          const completed = await dependencies.magicLinkService.complete(rawBody.token);
+          const completed = await dependencies.magicLinkService.complete(rawBody.token, {
+            currentSession: () => readClaimCookie(() => resolveSessionFromCookie(cookieHeader, dependencies.sessionCookieName, dependencies.magicLinkService)),
+            replaceAccount: rawBody.replaceAccount === true,
+            validatePlayerClaim: validateCompletedClaim(dependencies.repository),
+          });
           status = 200;
           logMagicLinkEvent({
             requestId: details.requestId,
@@ -2862,6 +2888,7 @@ export function createLambdaCoreHandler(dependencies: CoreHandlerDependencies) {
             status,
             {
               status: "authenticated",
+              ...(completed.playerClaim ? { claimProofId: completed.playerClaim.proofId } : {}),
               session: {
                 sessionId: completed.sessionId,
                 email: completed.email,
@@ -2871,6 +2898,7 @@ export function createLambdaCoreHandler(dependencies: CoreHandlerDependencies) {
             },
             {
               ...buildCorsHeaders(origin, dependencies.corsAllowedOrigins),
+              ...CLAIM_AUTH_HEADERS,
               "set-cookie": buildSessionCookie(
                 dependencies.sessionCookieName,
                 completed.sessionId,
@@ -5772,7 +5800,7 @@ export function createLambdaCoreHandler(dependencies: CoreHandlerDependencies) {
             status,
             {
               authenticated: true,
-              session,
+              session: publicAuthSession(session),
             },
             { ...buildCorsHeaders(origin, dependencies.corsAllowedOrigins), "cache-control": "no-store" },
           );

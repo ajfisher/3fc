@@ -10,6 +10,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { URL, pathToFileURL } from "node:url";
 
 import { handlePlayerProofRoute, isPlayerProofRoute, type PlayerProofRepository } from "./player-proof-routes.js";
+import { CLAIM_AUTH_HEADERS, claimMailError, playerClaimStartOptions, publicAuthSession, readClaimCookie, resendPlayerClaim,
+  RESEND_PLAYER_CLAIM, validateCompletedClaim } from "./player-claim-auth.js";
 import { handlePlayerDirectoryRoute, isPlayerDirectoryRoute, type PlayerDirectoryRepository } from "./player-directory-routes.js";
 import { handlePlayerConsolidationRoute, isPlayerConsolidationRoute, type PlayerConsolidationRepository } from "./player-consolidation-routes.js";
 import { handleOwnedPlayerJoinRoute, isOwnedPlayerJoinRoute, type OwnedPlayerJoinRepository } from "./owned-player-join-routes.js";
@@ -2849,7 +2851,7 @@ function handleMagicLinkError(
   sendJsonWithCors(request, response, error.statusCode, {
     error: error.code,
     message: error.message,
-  });
+  }, CLAIM_AUTH_HEADERS);
 
   return error.statusCode;
 }
@@ -2935,9 +2937,11 @@ async function handleMagicLinkStart(
 
   try {
     const timeZone = normalizeMagicLinkTimeZone(body.timeZone);
+    const claim = Object.hasOwn(body, "playerProof")
+      ? await playerClaimStartOptions(repository, body.playerProof, email) : undefined;
     const result = await magicLinkService.start(
       email,
-      timeZone === null ? undefined : { timeZone },
+      timeZone ? { ...claim, timeZone } : claim,
     );
     logMagicLinkEvent({
       requestId: context.requestId,
@@ -2953,13 +2957,15 @@ async function handleMagicLinkStart(
 
     sendJsonWithCors(request, response, 202, {
       status: "sent",
+      ...(claim ? { playerClaim: true } : {}),
       email: result.email,
       expiresAt: result.expiresAt,
       messageId: result.messageId,
-    });
+    }, CLAIM_AUTH_HEADERS);
 
     return 202;
-  } catch (error) {
+  } catch (failure) {
+    const error = Object.hasOwn(body, "playerProof") ? claimMailError(failure) : failure;
     if (error instanceof MagicLinkAuthError) {
       logMagicLinkEvent({
         requestId: context.requestId,
@@ -2973,6 +2979,24 @@ async function handleMagicLinkStart(
       });
     }
     return handleMagicLinkError(request, error, response);
+  }
+}
+
+export async function handleLocalResendPlayerClaim(request: IncomingMessage, response: ServerResponse): Promise<number> {
+  if (!isMagicLinkStartOriginPermitted("POST", RESEND_PLAYER_CLAIM, request.headers.origin, CORS_ALLOWED_ORIGINS)) {
+    return forbiddenOrigin(request, response);
+  }
+  let body: unknown;
+  try { body = await parseJsonBody(request); }
+  catch { return badRequest(request, response, "Request body must be valid JSON."); }
+  try {
+    const result = await resendPlayerClaim({ body, clientIp: getClientIp(request),
+      repository, magic: magicLinkService, limiter: magicLinkRateLimiter });
+    if (result.retryAfterSeconds !== undefined) return rateLimited(request, response, result.retryAfterSeconds);
+    sendJsonWithCors(request, response, 202, { status: "sent" }, CLAIM_AUTH_HEADERS);
+    return 202;
+  } catch (error) {
+    return handleMagicLinkError(request, claimMailError(error), response);
   }
 }
 
@@ -3204,7 +3228,11 @@ async function handleMagicLinkComplete(
   }
 
   try {
-    const session = await magicLinkService.complete(body.token);
+    const session = await magicLinkService.complete(body.token, {
+      currentSession: () => readClaimCookie(() => resolveSessionFromCookie(request.headers.cookie, SESSION_COOKIE_NAME, magicLinkService)),
+      replaceAccount: body.replaceAccount === true,
+      validatePlayerClaim: validateCompletedClaim(repository),
+    });
     logMagicLinkEvent({
       requestId: context.requestId,
       route: context.route,
@@ -3222,6 +3250,7 @@ async function handleMagicLinkComplete(
       200,
       {
         status: "authenticated",
+        ...(session.playerClaim ? { claimProofId: session.playerClaim.proofId } : {}),
         session: {
           sessionId: session.sessionId,
           email: session.email,
@@ -3230,6 +3259,7 @@ async function handleMagicLinkComplete(
         },
       },
       {
+        ...CLAIM_AUTH_HEADERS,
         "Set-Cookie": buildSessionCookie(
           SESSION_COOKIE_NAME,
           session.sessionId,
@@ -3264,7 +3294,7 @@ export async function handleGetAuthSession(
 ): Promise<number> {
   sendJsonWithCors(request, response, 200, {
     authenticated: true,
-    session,
+    session: publicAuthSession(session),
   }, { "Cache-Control": "no-store" });
 
   return 200;
@@ -3394,6 +3424,11 @@ async function start(): Promise<void> {
 
       if (method === "POST" && route === "/v1/auth/magic/complete") {
         status = await handleMagicLinkComplete(request, response, { requestId, route, method });
+        return;
+      }
+
+      if (method === "POST" && route === RESEND_PLAYER_CLAIM) {
+        status = await handleLocalResendPlayerClaim(request, response);
         return;
       }
 

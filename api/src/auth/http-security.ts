@@ -109,7 +109,7 @@ export function isMagicLinkStartOriginPermitted(
   origin: string | undefined,
   allowedOrigins: string[],
 ): boolean {
-  if (method.toUpperCase() !== "POST" || route !== "/v1/auth/magic/start") {
+  if (method.toUpperCase() !== "POST" || !["/v1/auth/magic/start", "/v1/auth/magic/resend-player-claim"].includes(route)) {
     return true;
   }
 

@@ -123,7 +123,7 @@ import type {
   LinkGamePlayerInput,
   PlayerRecord,
   PlayerProofCreation,
-  PlayerProofCredential,
+  PlayerProofAuthority,
   PlayerProofMetadata,
   PlayerProofPreview,
   PlayerProofRecord,
@@ -3841,8 +3841,8 @@ export class ThreeFcRepository {
     return write;
   }
 
-  private async readProof(credential: PlayerProofCredential): Promise<{ stored: StoredEntity<unknown>; proof: PlayerProofRecord }> {
-    const verifier = hashPlayerProofSecret(credential.secret);
+  private async readProof(credential: PlayerProofAuthority): Promise<{ stored: StoredEntity<unknown>; proof: PlayerProofRecord }> {
+    const verifier = "secret" in credential ? hashPlayerProofSecret(credential.secret) : credential.verifier;
     const stored = await this.getEntity(this.playerProofKey(credential.proofId), metadataSk(), { consistentRead: true });
     if (!stored) {
       throw new PlayerProofError("invalid_claim_proof", 404, "This profile link is invalid or no longer available.");
@@ -3850,6 +3850,15 @@ export class ThreeFcRepository {
     const proof = this.storedPlayerProof(stored);
     if (!secureEqual(proof.verifier, verifier)) throw new PlayerProofError("invalid_claim_proof", 404, "This profile link is invalid or no longer available.");
     return { stored, proof };
+  }
+
+  async validatePlayerClaimMail(credential: PlayerProofAuthority, userId: string): Promise<PlayerProofCreation & PlayerProofMetadata> {
+    const { proof } = await this.readProof(credential);
+    if (Date.parse(proof.expiresAt) <= Date.parse(this.clock.now())) {
+      throw new PlayerProofError("claim_proof_unavailable", 409, "This profile invitation has expired.");
+    }
+    if (proof.state !== "consumed" || proof.consumedByUserId !== userId) await this.readProofContext(proof);
+    return { proofId: proof.proofId, verifier: proof.verifier, expiresAt: proof.expiresAt };
   }
 
   private async readProofContext(proof: PlayerProofRecord): Promise<{
@@ -4103,7 +4112,7 @@ export class ThreeFcRepository {
     }
   }
 
-  async previewPlayerProof(input: PlayerProofCredential & { userId: string; sessionId: string }): Promise<PlayerProofPreview> {
+  async previewPlayerProof(input: PlayerProofAuthority & { userId: string; sessionId: string }): Promise<PlayerProofPreview> {
     requireNonEmpty("userId", input.userId);
     requireNonEmpty("sessionId", input.sessionId);
     const { proof } = await this.readProof(input);

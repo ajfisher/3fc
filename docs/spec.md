@@ -160,6 +160,20 @@ persisted expiry in the sign-in email; it is not persisted, logged, returned,
 or used for token lifetime, identity, authorization, or rate limiting. Missing
 or invalid hints fall back to a human-readable UTC expiry.
 
+The player-link screen can additionally submit a private `playerProof`
+credential with the email. The server validates that invitation before sending
+claim-specific mail and binds the verified invitation to the resulting session.
+The email keeps its credential in the callback fragment. Opening it requires
+an explicit Continue before sign-in and a separate account-bound confirmation
+before claiming. Cookie conflicts require an explicit account switch.
+`POST /v1/auth/magic/resend-player-claim` accepts only the original mail token
+and requires an allowed Origin. With the same send limits as sign-in, it can
+send a fresh token to the original address while the invitation remains valid.
+The old token still expires at the existing login deadline. Server validation
+and the claim transaction continue to enforce revocation, replacement, issuer
+permission and identity revision. The session response excludes the internal
+invitation binding.
+
 ## 8. Timer + thirds
 
 - Thirds reset each period; timer runs into stoppage; explicit Finish Third.
