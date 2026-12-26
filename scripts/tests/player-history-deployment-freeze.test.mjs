@@ -27,9 +27,11 @@ function fixture() {
         return `${sha}\trefs/heads/main\n`;
       }
       assert.equal(args[0], 'show'); assert(args[1].startsWith(`${stuckProductionRun.sha}:`));
-      // These checked-in files still match the pinned historical hashes. A future
-      // deployment-guard change must retain the incident evidence as a fixture.
-      return readFileSync(new URL(`../../${args[1].split(':')[1]}`, import.meta.url), 'utf8');
+      // Preserve the actual workflow bytes pinned by the incident guard.
+      const path = args[1].split(':')[1];
+      const source = path === '.github/workflows/deploy-prod.yml'
+        ? './fixtures/deploy-prod-1732e95.yml.txt' : `../../${path}`;
+      return readFileSync(new URL(source, import.meta.url), 'utf8');
     } };
   return { input, responses };
 }
