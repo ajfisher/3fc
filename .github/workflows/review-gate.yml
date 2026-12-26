@@ -1,33 +1,12 @@
 name: Review gate
 
 on:
-  pull_request_target:
-    types:
-      - opened
-      - edited
-      - synchronize
-      - reopened
-      - ready_for_review
-      - converted_to_draft
-      - review_requested
-      - closed
-      - labeled
-      - unlabeled
-  pull_request_review:
-    types:
-      - submitted
-      - edited
-      - dismissed
-  pull_request_review_comment:
-    types:
-      - created
-      - edited
-      - deleted
   issue_comment:
     types:
       - created
   workflow_run:
     workflows:
+      - PR review signal
       - PR checks
       - Deploy QA
     types:
@@ -47,15 +26,10 @@ permissions:
   checks: write
   issues: write
 
+# A sweep, CI completion and metadata refresh can update the same PR.
 concurrency:
-  group: >-
-    review-gate-${{
-      github.event.pull_request.number ||
-      github.event.issue.number ||
-      github.event.workflow_run.id ||
-      github.run_id
-    }}
-  cancel-in-progress: true
+  group: review-gate-evaluation
+  queue: max
 
 jobs:
   evaluate:

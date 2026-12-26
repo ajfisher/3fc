@@ -108,6 +108,20 @@ export class GitHubClient {
       .map((pullRequest) => pullRequest.number);
   }
 
+  async getPullRequestNumbersForHead({ sha, ref, repositoryId, owner }) {
+    const head = encodeURIComponent(`${owner}:${ref}`);
+    const pulls = await this.paginate(
+      `/repos/${this.owner}/${this.repo}/pulls?state=all&head=${head}`,
+    );
+    return pulls
+      .filter((pullRequest) => (
+        pullRequest.head.sha === sha
+        && pullRequest.head.ref === ref
+        && pullRequest.head.repo?.id === repositoryId
+      ))
+      .map((pullRequest) => pullRequest.number);
+  }
+
   async getReviewThreads(number) {
     const query = `
       query ReviewGateThreads($owner: String!, $repo: String!, $number: Int!, $cursor: String) {

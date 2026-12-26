@@ -1,0 +1,20 @@
+name: PR review signal
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review, converted_to_draft, review_requested, closed, labeled, unlabeled]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  pull_request_review_comment:
+    types: [created, edited, deleted]
+
+permissions: {}
+
+jobs:
+  signal:
+    name: Signal a review refresh
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      # The trusted workflow uses GitHub's run metadata and rereads the PR.
+      - run: echo "Refresh requested"
