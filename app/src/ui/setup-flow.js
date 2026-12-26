@@ -3612,7 +3612,7 @@
       if (previousMode && previousMode !== mode && options.focusPanel) {
         modePositions.set(previousMode, Math.max(0, window.scrollY - gameNavTop()));
       }
-      if (previousMode !== mode && !(mode === "final" && options.finishedHere) && statusElement?.getAttribute("data-state") === "success" && (!errorElement || errorElement.hidden)) setStatus("");
+      if (previousMode !== mode && !(mode === "final" && options.finishedHere)) clearGameSuccess();
       const hashes = { structure: "overview", players: "teams", run: "score", final: "results" };
       if (options.history !== false) {
         const hash = `#${hashes[mode]}`;
@@ -3662,6 +3662,10 @@
           if (gameNav.offsetHeight) window.scrollTo(0, gameNavTop() + (modePositions.get(mode) ?? 0));
         }
       }
+    }
+
+    function clearGameSuccess() {
+      if (statusElement?.getAttribute("data-state") === "success" && (!errorElement || errorElement.hidden)) setStatus("");
     }
 
     function beginGameFeedback(message) {
@@ -5150,6 +5154,7 @@
 
     function displayEditor(open) {
       if (open && goalPanel.hidden) {
+        clearGameSuccess();
         ++goalTask;
         if (gameNav.offsetHeight && gameModeFromHash() === "run") window.history.pushState({ goalTask }, "");
       }
