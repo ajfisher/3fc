@@ -28,10 +28,13 @@ not block merging. Human approvals remain at zero until an independent reviewer
 is available. Codex cloud review is advisory and is current only when GitHub
 exposes a matching review commit SHA.
 
-The privileged workflow checks out only the trusted default branch and uses
-least-privilege repository permissions. It never checks out or executes PR-head
-code. Review-thread resolution is reconciled by an authorised
-`/review-gate refresh`, manual dispatch, or the hourly open-PR sweep.
+A permissionless signal notifies the evaluator of PR metadata and review
+events. GitHub's `workflow_run` metadata identifies the PR or source branch. The
+privileged workflow checks out trusted default-branch code and rereads PR state
+through GitHub using least-privilege permissions. Evaluations are serialized to
+keep their check and label writes in order. Review-thread resolution is
+reconciled by an authorised `/review-gate refresh`, manual dispatch, or the
+hourly open-PR sweep.
 
 ## Consequences
 
