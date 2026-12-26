@@ -629,6 +629,14 @@ test("native player entry preserves a failed draft and supports consecutive addi
   await expect(input).toHaveValue("Fictional Late Arrival");
   await expect(page.getByTestId("quick-create-player")).toBeEnabled();
   await expect(page.locator('[data-action="toggle-player-create"]')).toBeHidden();
+  await page.goBack();
+  await expect(page.getByRole("button", { name: "Review pending addition" })).toBeFocused();
+  await page.goBack();
+  await expect(page.locator("#player-create-region")).toBeHidden();
+  await page.goForward();
+  await expect(page.getByRole("button", { name: "Review pending addition" })).toBeEnabled();
+  await page.goForward();
+  await expect(input).toBeVisible();
   await page.locator('[data-action="cancel-new-player"]').click();
   await page.getByTestId("game-mode-structure-tab").click();
   await page.goBack();

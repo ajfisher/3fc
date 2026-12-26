@@ -3688,12 +3688,16 @@
       }
       const task = window.history.state?.rosterTask;
       if (allocation && task !== "assign") endAllocation();
-      if (!playerCreateRegion.hidden && !playerCreateAttempt && !existingPlayerAttempt) {
-        if (!creationForm.hidden && task !== "create") cancelNewPlayer();
-        if (!task || task === "assign") setDisclosureState(playerCreateToggle, playerCreateRegion, false);
-      }
+      if (!playerCreateRegion.hidden && (!task || task === "assign")) setDisclosureState(playerCreateToggle, playerCreateRegion, false);
       if (task === "assign" && !allocation && !assignPlayers.hidden) assignPlayers.click();
       if ((task === "search" || task === "create") && playerCreateRegion.hidden && !playerCreateToggle.hidden) playerCreateToggle.click();
+      if (task === "search" && !playerCreateRegion.hidden && !creationForm.hidden) {
+        if (playerCreateAttempt) {
+          returnToSearch();
+          renderPicker();
+          newPlayerToggle.focus();
+        } else cancelNewPlayer();
+      }
       if (task === "create" && creationForm.hidden && !playerCreateRegion.hidden) newPlayerToggle.click();
     }
     const handleGameHistory = () => {
@@ -6098,7 +6102,8 @@
       pickerScope.disabled = locked || Boolean(existingPlayerAttempt);
       pickerMore.disabled = locked || pickerLoading || Boolean(existingPlayerAttempt);
       pickerRetry.disabled = locked || pickerLoading || Boolean(existingPlayerAttempt);
-      newPlayerToggle.disabled = locked || Boolean(existingPlayerAttempt);
+      newPlayerToggle.disabled = (locked && !playerCreateAttempt?.uncertain) || Boolean(existingPlayerAttempt) || !canManageRoster() || refreshWriteLocked;
+      newPlayerToggle.textContent = playerCreateAttempt?.uncertain ? "Review pending addition" : "Create player";
       if (focusedPlayerId) [...pickerList.querySelectorAll("button")].find(button => button.getAttribute("data-player-id") === focusedPlayerId && !button.disabled)?.focus({ preventScroll: true });
     }
     function cancelPickerRead({ clear = true } = {}) {
@@ -6191,6 +6196,10 @@
       creationForm.hidden = false;
       searchTask.hidden = true;
       newPlayerToggle.setAttribute("aria-expanded", "true");
+      if (playerCreateAttempt) {
+        quickCreatePlayerButton.focus();
+        return;
+      }
       if (!playerNicknameInput.value) playerNicknameInput.value = prefilledName = pickerSearch.value.trim();
       playerNicknameInput.focus();
       void nameSuggestions.check();
