@@ -884,6 +884,7 @@ paths:
       operationId: createLeaguePlayerInvitation
       description: >-
         Requires league organiser authority and uses the same seven-day lifecycle, expected predecessor, request-idempotent email and private claim flow as the game invitation endpoint.
+        Responses are no-store and no-referrer.
       parameters:
         - $ref: "#/components/parameters/DirectoryLeagueId"
         - $ref: "#/components/parameters/DirectoryPlayerId"
