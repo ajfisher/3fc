@@ -26,6 +26,7 @@ import {
   TransactWriteItemsCommand,
 } from "@aws-sdk/client-dynamodb";
 import {
+  activeSeconds, clockVersion, validClockHolds,
   createDefaultThirdTimerSegments,
   DEFAULT_THIRD_LENGTH_MINUTES,
   formatThirdDisplayTime,
@@ -39,6 +40,7 @@ import {
   GameJoinRegistrationError,
   GameMutationStateError,
   GameTimerTransitionError,
+  GoalCreationError,
   LeagueInviteError,
   PlayerClaimError,
   ThreeFcRepository,
@@ -4583,6 +4585,53 @@ test("repository rethrows non-conditional transaction cancellation when joining 
   assert.deepEqual(await repository.listGamePlayers(game.gameId), []);
 });
 
+test("clock excludes holds, rejects old commands and fences delayed goals across transitions", async () => {
+  const stamp = (seconds: number) => new Date(Date.UTC(2026, 1, 22, 0, 0, seconds)).toISOString();
+  const clock = new MutableClock(stamp(0));
+  const repo = new ThreeFcRepository(new InMemoryDynamoClient(), "threefc_test", clock);
+  await setupScoringGame(repo);
+  const input = { gameId: "game-1", third: 1 as const };
+  const change = (action: "pause" | "resume" | "finish", expectedVersion: number) =>
+    repo.changeRunningThird({ ...input, expectedVersion }, action);
+  const goal = (eventId: string, version?: number) => repo.createGoal({
+    gameId: input.gameId, eventId, actorUserId: "admin", scoringTeamId: "red", concedingTeamId: "blue",
+    ownGoal: false, scorerPlayerId: "player-red", assistPlayerIds: [],
+    clock: version === undefined ? undefined : { third: 1, version },
+  });
+  await assert.rejects(change("pause", 0), /before it is started/);
+  await repo.startGameThird(input);
+  clock.set(stamp(1190));
+  assert.equal((await goal("before", 0))?.goal.elapsedSeconds, 1190);
+  const paused = (await change("pause", 0))!.thirds[0];
+  assert.equal(clockVersion(paused), 1);
+  clock.set(stamp(1280));
+  assert.equal(activeSeconds(paused, clock.now()), 1190);
+  await assert.rejects(goal("held"), /clock changed/);
+  await assert.rejects(goal("held-new", 1), /clock changed/);
+  await assert.rejects(change("pause", 0), /Timer state changed/);
+  const resumed = (await change("resume", 1))!.thirds[0];
+  assert.equal(clockVersion(resumed), 2);
+  await assert.rejects(change("resume", 1), /Timer state changed/);
+  await assert.rejects(change("pause", 0), /Timer state changed/);
+  await assert.rejects(repo.finishGameThird(input), /Timer state changed/);
+  await assert.rejects(goal("stale", 0), /clock changed/);
+  await assert.rejects(goal("legacy"), /clock changed/);
+  clock.set(stamp(1290));
+  assert.equal((await goal("after", 2))?.goal.displayTime, "20:00");
+  clock.set(stamp(1291));
+  assert.equal((await goal("extra", 2))?.goal.elapsedSeconds, 1201);
+  await change("pause", 2);
+  clock.set(stamp(1300));
+  const ended = (await change("finish", 3))!.thirds[0];
+  assert.equal(ended.holds?.[1].resumedAt, ended.finishedAt);
+  assert.equal(activeSeconds(ended, stamp(1300)), 1201);
+  assert.equal(activeSeconds(ended, stamp(1100)), 1100);
+  assert.equal(validClockHolds(ended), true);
+  assert.equal(validClockHolds({ ...ended, holds: ended.holds!.slice().reverse() }), false);
+  await repo.startGameThird({ ...input, third: 2 });
+  await assert.rejects(goal("late", 2), /clock changed/);
+});
+
 test("repository enforces third timer transitions in order", async () => {
   const repository = createRepository();
 
@@ -4623,7 +4672,9 @@ test("repository enforces third timer transitions in order", async () => {
 });
 
 test("repository rejects stale timer transition writes without overwriting newer state", async () => {
-  const { repository, client } = createRepositoryHarness();
+  const client = new InMemoryDynamoClient();
+  const clock = new MutableClock("2026-02-22T00:00:00.000Z");
+  const repository = new ThreeFcRepository(client, "threefc_test", clock);
 
   await repository.createGame({
     gameId: "game-1",
@@ -4653,6 +4704,7 @@ test("repository rejects stale timer transition writes without overwriting newer
     repository.startGameThird({ gameId: "game-1", third: 1 }),
     /Timer state changed while applying this transition/,
   );
+  clock.set("2026-02-22T00:02:30.000Z"); // after the other scorer started, before the racing finish
   const externallyStarted = await repository.getGame("game-1");
   assert.equal(externallyStarted?.thirds[0].startedAt, "2026-02-22T00:01:29.000Z");
 
@@ -7044,6 +7096,45 @@ test("repository undo-last rejects when strongly read goal-state latest is stale
   ]);
 });
 
+test("explicit clock and live goal contention retries the fenced command without duplicating writes", async () => {
+  const { repository, client } = createRepositoryHarness();
+  const gameId = "game-1", third = 1;
+  await setupScoringGame(repository);
+  await repository.startGameThird({ gameId, third });
+  const conflict = () => { throw Object.assign(new Error("busy"), { name: "TransactionConflictException" }); };
+  client.runBeforeNextPut(conflict);
+  await repository.createGoal({
+    gameId, eventId: "one", actorUserId: "scorer", scoringTeamId: "red", concedingTeamId: "blue",
+    ownGoal: false, scorerPlayerId: "player-red", assistPlayerIds: [], clock: { third, version: 0 },
+  });
+  assert.equal((await repository.listGoalEvents(gameId)).length, 1);
+  client.runBeforeNextPut(conflict);
+  const result = await repository.changeRunningThird({ gameId, third, expectedVersion: 0 }, "pause");
+  assert.equal(clockVersion(result!.thirds[0]), 1);
+  client.runBeforeNextPut(() => { throw new Error("delivery unknown"); });
+  await assert.rejects(repository.changeRunningThird({ gameId, third, expectedVersion: 1 }, "resume"), /delivery unknown/);
+});
+
+test("pause racing a goal leaves no event and a definite clock conflict", async () => {
+  const { repository, client } = createRepositoryHarness();
+  await setupScoringGame(repository);
+  const gameId = "game-1";
+  const started = await repository.startGameThird({ gameId, third: 1 });
+  client.runBeforeNextPut(() => {
+    const item = client.readItem("GAME#game-1", "METADATA")!;
+    const game = JSON.parse(item.data!.S!);
+    game.thirds[0].holds = [{ pausedAt: started!.thirds[0].startedAt, resumedAt: null }];
+    item.data = { S: JSON.stringify(game) }; // Even a same-millisecond update must win.
+    client.seedItem(item);
+  });
+  await assert.rejects(repository.createGoal({
+    gameId, eventId: "goal-during-hold", actorUserId: "scorer",
+    scoringTeamId: "red", concedingTeamId: "blue", ownGoal: false,
+    scorerPlayerId: "player-red", assistPlayerIds: [], clock: { third: 1, version: 0 },
+  }), (error: unknown) => error instanceof GoalCreationError && error.code === "game_state_changed");
+  assert.equal((await repository.listGoalEvents(gameId)).length, 0);
+});
+
 test("repository rejects stale scoreboard writes without creating the goal", async () => {
   const { repository, client } = createRepositoryHarness();
   await setupScoringGame(repository);
@@ -7123,7 +7214,7 @@ test("repository rejects goal creation if game finishes before the goal transact
       ownGoal: false,
       actorUserId: "scorekeeper@example.com",
     }),
-    /game\/goal state changed/,
+    (error: unknown) => error instanceof GoalCreationError && error.code === "game_state_changed",
   );
 
   assert.deepEqual(await repository.listGoalEvents("game-1"), []);

@@ -446,7 +446,7 @@ test("keyboard native submission records cross-team assists, enforces three and 
   await page.keyboard.press("Enter");
   await expect(latestGoals(page)).toHaveCount(1);
   expect(fixture.mutations()).toHaveLength(1);
-  expect(fixture.mutations()[0].body).toEqual({ scoringTeamId: "red", concedingTeamId: "blue", scorerPlayerId: fixture.players[0].playerId, ownGoal: false, assistPlayerIds: [...chosen].sort((a, b) => a.nickname.localeCompare(b.nickname)).map(player => player.playerId) });
+  expect(fixture.mutations()[0].body).toEqual({ clock: { third: 3, version: 0 }, scoringTeamId: "red", concedingTeamId: "blue", scorerPlayerId: fixture.players[0].playerId, ownGoal: false, assistPlayerIds: [...chosen].sort((a, b) => a.nickname.localeCompare(b.nickname)).map(player => player.playerId) });
   await expectReset(page);
   await expect(page.locator("#open-goal")).toBeFocused();
   expect(fixture.unexpected).toEqual([]);
@@ -464,7 +464,7 @@ test("own goal records a null scoring team and only the conceding tally", async 
   await assist(page, fixture.players[12].playerId).check();
   await page.getByTestId("add-goal").click();
   await expect(latestGoals(page)).toHaveCount(1);
-  expect(fixture.mutations()[0].body).toEqual({ ownGoal: true, scoringTeamId: null, concedingTeamId: "blue", scorerPlayerId: fixture.players[6].playerId, assistPlayerIds: [fixture.players[12].playerId] });
+  expect(fixture.mutations()[0].body).toEqual({ clock: { third: 3, version: 0 }, ownGoal: true, scoringTeamId: null, concedingTeamId: "blue", scorerPlayerId: fixture.players[6].playerId, assistPlayerIds: [fixture.players[12].playerId] });
   await expect(page.locator('[data-ui="score-team"][data-team-id="blue"]')).toContainText(/Conceded\s*1/);
   for (const teamId of teamIds) await expect(page.locator(`[data-ui="score-team"][data-team-id="${teamId}"]`)).toContainText(/Scored\s*0/);
   await expect(latestGoals(page).locator('[data-ui="goal-team-chip"]')).toHaveCount(1);

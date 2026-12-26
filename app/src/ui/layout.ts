@@ -1152,13 +1152,17 @@ export function renderGamePage(apiBaseUrl: string, input: GameContextPageInput):
         <div data-ui="timer-display" id="timer-display" data-testid="timer-display" tabindex="-1">
           <span id="timer-third-label">Third 1</span>
           <strong id="timer-display-value">00:00</strong>
-          <span id="timer-phase-label">Not started</span>
+          <span id="timer-phase-label" role="status">Not started</span>
         </div>
         <div data-ui="button-row" data-density="compact">
           ${renderButton("Start Third 1", "primary", {
             type: "button",
             "data-action": "start-active-third",
             "data-testid": "start-third",
+          })}
+          ${renderButton("Pause", "secondary", {
+            type: "button", hidden: "", disabled: "",
+            "data-action": "hold-clock", "data-testid": "hold-clock",
           })}
           ${renderButton("Finish Third", "secondary", {
             type: "button",
@@ -1265,7 +1269,6 @@ export function renderGamePage(apiBaseUrl: string, input: GameContextPageInput):
           <select id="goal-scorer" aria-label="Scorer" data-testid="goal-scorer" hidden></select>
           <div data-ui="scorer-options"></div>
         </fieldset>
-        <p data-ui="field-hint" id="goal-form-note">Start a third and assign players before scoring.</p>
         <details id="goal-assists-dropdown" data-ui="run-secondary-scoring" data-testid="goal-assists-dropdown">
           <summary>Assists</summary>
           <p id="assist-context"></p>
@@ -1274,6 +1277,7 @@ export function renderGamePage(apiBaseUrl: string, input: GameContextPageInput):
         </details>
         <span id="goal-assists-summary" data-ui="assist-summary"></span>
         <div data-ui="goal-footer">
+          <p data-ui="field-hint" id="goal-form-note">Start a third and assign players before scoring.</p>
           <p id="save-rejected" hidden>Goal not saved. Check the details and try again.</p>
           ${renderButton("Cancel", "secondary", { type: "button", "data-action": "cancel-goal-edit", "data-testid": "cancel-goal-edit" })}
           ${renderButton("Assists", "secondary", { type: "button", id: "choose-assists", "aria-expanded": "false", "aria-controls": "goal-assists-dropdown" })}

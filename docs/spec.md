@@ -142,7 +142,9 @@ POST  /v1/sessions/{sessionId}/games
 PATCH /v1/games/{gameId}
 POST  /v1/games/{gameId}/roster
 POST  /v1/games/{gameId}/thirds/{third}/start
-POST  /v1/games/{gameId}/thirds/{third}/finish
+POST  /v1/games/{gameId}/thirds/{third}/pause?expectedVersion=N
+POST  /v1/games/{gameId}/thirds/{third}/resume?expectedVersion=N
+POST  /v1/games/{gameId}/thirds/{third}/finish?expectedVersion=N
 POST  /v1/games/{gameId}/goals
 PATCH /v1/games/{gameId}/goals/{eventId}
 DELETE /v1/games/{gameId}/goals/{eventId}
@@ -162,8 +164,15 @@ or invalid hints fall back to a human-readable UTC expiry.
 
 ## 8. Timer + thirds
 
-- Thirds reset each period; timer runs into stoppage; explicit Finish Third.
-- Client timer drives UX; server validates state/bounds.
+- Each third has its own clock. The server records the start, pauses, resumes
+  and explicit end. Only playing time counts towards the clock, goal times,
+  stoppage and timed achievements. End third also closes an outstanding pause.
+- Pause and Resume require the observed version for that third. Finish defaults
+  to zero for existing clients. Each pause and each resume increments the version.
+  A stale command returns a conflict. See [live scoring](architecture/live-scoring.md).
+- Live goal requests carry the observed third and version in `clock`. The
+  server rejects new goals during a pause or after a clock mismatch. A missing
+  clock is accepted for a third without pauses and for finished corrections.
 - Finish Game computes and stores result on the game metadata record using:
   fewest conceded, then most scored, otherwise draw.
 

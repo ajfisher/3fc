@@ -78,10 +78,12 @@ test("resolveProtectedMutationRoute maps supported mutation endpoints", () => {
     operation: "startGameThird",
     gameId: "game-1",
   });
-  assert.deepEqual(resolveProtectedMutationRoute("POST", "/v1/games/game-1/thirds/1/finish"), {
-    operation: "finishGameThird",
-    gameId: "game-1",
-  });
+  for (const action of ["pause", "resume", "finish"]) {
+    assert.deepEqual(resolveProtectedMutationRoute("POST", `/v1/games/game-1/thirds/1/${action}`), {
+      operation: `${action}GameThird`,
+      gameId: "game-1",
+    });
+  }
   assert.deepEqual(resolveProtectedMutationRoute("POST", "/v1/games/game-1/finish"), {
     operation: "finishGame",
     gameId: "game-1",

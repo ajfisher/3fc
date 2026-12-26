@@ -75,7 +75,7 @@ function sharedBackend(status: Status = "live") {
   }
   const game = { gameId, leagueId, seasonId, sessionId: "20260913", joinCode: "ABCDEFGH", status,
     gameStartTs: kickoff, thirdLengthMinutes: 20, createdAt: kickoff, updatedAt: now,
-    thirds: [1, 2, 3].map(third => ({ third,
+    thirds: [1, 2, 3].map(third => ({ third, holds: [] as { pausedAt: string; resumedAt: string | null }[],
       startedAt: status === "finished" || (status === "live" && third === 1)
         ? new Date(Date.parse(kickoff) + (third - 1) * 20 * 60_000).toISOString() : null,
       finishedAt: status === "finished" ? new Date(Date.parse(kickoff) + third * 20 * 60_000).toISOString() : null,
@@ -86,6 +86,7 @@ function sharedBackend(status: Status = "live") {
   const unexpected: string[] = [];
   const errors: string[] = [];
   const failReads = new Map<Client, Set<string>>();
+  const lostClockResponses = new Set<Client>();
   const lostGoalResponses = new Set<Client>();
   const replays = new Map<string, { serialized: string | null; status: number; json: unknown }>();
   const goalPayload = (extra = {}) => ({ ...extra, timeline: snapshot(goals), scoreboard: { teams: teams() } });
@@ -139,7 +140,7 @@ function sharedBackend(status: Status = "live") {
       const previous = replayId ? replays.get(replayId) : undefined;
       if (previous) return previous.serialized === serialized ? route.fulfill({ status: previous.status, json: previous.json }) : reject(409, "Original request required.");
       const goalRoute = new RegExp(`^${apiPath}/goals(?:/([^/]+))?$`).exec(url.pathname);
-      const clockRoute = new RegExp(`^${apiPath}/thirds/([123])/(start|finish)$`).exec(url.pathname);
+      const clockRoute = new RegExp(`^${apiPath}/thirds/([123])/(start|finish|pause|resume)$`).exec(url.pathname);
       const assignmentRoute = new RegExp(`^${apiPath}/roster/([^/]+)$`).exec(url.pathname);
       let json: unknown;
       let responseStatus = 200;
@@ -175,7 +176,15 @@ function sharedBackend(status: Status = "live") {
       } else if (method === "POST" && clockRoute) {
         const third = game.thirds[Number(clockRoute[1]) - 1];
         if (clockRoute[2] === "start") { third.startedAt = now; game.status = "live"; }
-        else third.finishedAt = now;
+        else if (clockRoute[2] === "finish") third.finishedAt = now;
+        else {
+          const last = third.holds.at(-1);
+          const version = third.holds.length * 2 - Number(last?.resumedAt === null);
+          if (url.searchParams.get("expectedVersion") !== String(version)) return reject(409, "Clock changed.", "timer_state_changed");
+          if (clockRoute[2] === "pause") third.holds.push({ pausedAt: now, resumedAt: null });
+          else if (last) last.resumedAt = new Date(Date.parse(now) + 90_000).toISOString();
+          if (lostClockResponses.delete(client)) return reject(503, "Clock response lost.");
+        }
         json = snapshot(game);
       } else if (method === "POST" && url.pathname === `${apiPath}/finish`) {
         if (!game.thirds.every(third => third.finishedAt)) return reject(409, "Finish all thirds first.");
@@ -201,7 +210,7 @@ function sharedBackend(status: Status = "live") {
       return route.fulfill({ status: responseStatus, json });
     });
   }
-  return { players, assignments, goals, game, requests, unexpected, errors, failReads, lostGoalResponses, install,
+  return { players, assignments, goals, game, requests, unexpected, errors, failReads, lostGoalResponses, lostClockResponses, install,
     writes: (client?: Client) => requests.filter(request => request.method !== "GET" && (!client || request.client === client)) };
 }
 type Backend = ReturnType<typeof sharedBackend>;
@@ -315,6 +324,79 @@ for (const [width, theme] of [[320, "light"], [390, "dark"]] as const) {
     } finally { await pair.close(); }
   });
 }
+
+test("two refs share a paused clock without losing the scorer, keyboard focus or assists", async ({ browser }) => {
+  const backend = sharedBackend();
+  const pair = await clients(browser, backend, 320);
+  const { author, observer } = pair;
+  try {
+    await open(author); await open(observer); await draft(observer, backend);
+    await observer.locator("#choose-assists").click();
+    const assist = observer.locator(`#goal-assists input[value="${backend.players[6].playerId}"]`);
+    await assist.check(); await assist.focus();
+    const toggle = author.getByTestId("hold-clock");
+    const clock = author.locator("#timer-display");
+    const inlineControls = async () => {
+      const positions = await Promise.all([clock, toggle, author.getByTestId("finish-third")].map(async el => {
+        const box = (await el.boundingBox())!;
+        return box.y + box.height / 2;
+      }));
+      expect(Math.max(...positions) - Math.min(...positions)).toBeLessThan(3);
+    };
+    await inlineControls();
+    await toggle.press("Space");
+    await expect(toggle).toHaveText("Resume"); await inlineControls();
+    await observer.clock.setSystemTime(new Date(Date.parse(now) - 30_000));
+    await refresh(observer);
+    await expect(observer.locator("#timer-phase-label")).toHaveText("Paused");
+    await expect(observer.locator("#timer-display-value")).toHaveText("05:00");
+    await expect(assist).toBeFocused(); await expect(assist).toBeChecked();
+    await expect(observer.locator('[data-ui="goal-footer"] #goal-form-note')).toHaveText("Resume the clock before saving a goal.");
+    await expect(observer.getByTestId("add-goal")).toBeDisabled();
+    await observer.locator("#goal-form").dispatchEvent("submit");
+    expect(backend.writes("observer")).toHaveLength(0);
+    await toggle.press("Enter");
+    await expect(toggle).toHaveText("Pause");
+    await observer.clock.setSystemTime(new Date(Date.parse(now) + 95_000));
+    await refresh(observer, 5_000);
+    await expect(observer.locator("#timer-display-value")).toHaveText("05:10");
+    await expect(assist).toBeChecked();
+    await observer.getByTestId("add-goal").click();
+    await expect(observer.locator("#goal-scorer")).toHaveValue("");
+    expect(backend.writes("observer")[0].body).toMatchObject({ clock: { third: 1, version: 2 },
+      scorerPlayerId: backend.players[0].playerId, assistPlayerIds: [backend.players[6].playerId] });
+    expect(backend.writes("author").map(write => write.query)).toEqual(["?expectedVersion=0", "?expectedVersion=1"]);
+    clean(backend);
+  } finally { await pair.close(); }
+});
+
+test("a lost pause followed by stale retry and two failed reads keeps the draft locked until verified", async ({ browser }) => {
+  const backend = sharedBackend(); const pair = await clients(browser, backend);
+  const page = pair.author;
+  try {
+    await open(page); await draft(page, backend);
+    backend.failReads.set("author", new Set([apiPath]));
+    backend.lostClockResponses.add("author");
+    const toggle = page.getByTestId("hold-clock");
+    await toggle.click();
+    await expect(toggle).toHaveText("Retry pause");
+    await toggle.click();
+    await expect(page.getByTestId("refresh-game-state")).toBeEnabled();
+    await expect(page.locator("#timer-phase-label")).toHaveText("Unconfirmed");
+    await expect(page.getByTestId("add-goal")).toBeDisabled();
+    await expect(page.locator("#choose-assists")).toBeDisabled();
+    expect(backend.writes().map(write => write.query)).toEqual(["?expectedVersion=0", "?expectedVersion=0"]);
+    backend.failReads.clear();
+    await page.getByTestId("refresh-game-state").click();
+    await expect(toggle).toHaveText("Resume");
+    await expect(page.getByTestId("add-goal")).toBeDisabled();
+    await toggle.click();
+    await expect(page.getByTestId("add-goal")).toBeEnabled();
+    await expect(page.locator("#goal-scorer")).toHaveValue(backend.players[0].playerId);
+    expect(backend.game.thirds[0].holds).toHaveLength(1);
+    clean(backend);
+  } finally { await pair.close(); }
+});
 
 test("an unsaved goal cannot carry over when another scorer advances the clock", async ({ browser }) => {
   const backend = sharedBackend(); const pair = await clients(browser, backend);
@@ -495,6 +577,12 @@ test("a remotely edited goal does not replace the open correction draft", async 
     await observer.locator("#choose-assists").click();
     const assist = observer.locator(`#goal-assists input[value="${backend.players[6].playerId}"]`);
     await assist.check(); await assist.focus();
+    await author.getByTestId("hold-clock").click();
+    await expect(author.getByTestId("hold-clock")).toHaveText("Resume");
+    await refresh(observer);
+    await expect(observer.locator("#timer-phase-label")).toHaveText("Paused");
+    await expect(observer.locator("#goal-form-note")).toHaveText("Editing keeps the original time.");
+    await expect(observer.getByTestId("add-goal")).toBeEnabled();
     await author.locator(`[data-action="edit-goal"][data-event-id="${id}"]`).click();
     await author.locator(`#scorer-choices [data-player-id="${backend.players[1].playerId}"]`).click();
     await author.getByTestId("add-goal").click();

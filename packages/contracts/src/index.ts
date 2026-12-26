@@ -265,10 +265,50 @@ export interface DeleteGoalResponse {
 
 export type UndoLastGoalResponse = DeleteGoalResponse;
 
+export interface ClockHold {
+  pausedAt: string;
+  resumedAt: string | null;
+}
+
+export const MAX_CLOCK_HOLDS = 100;
+
 export interface ThirdTimerSegment {
+  holds?: ClockHold[];
   third: ThirdNumber;
   startedAt: string | null;
   finishedAt: string | null;
+}
+
+export function clockVersion(segment: ThirdTimerSegment): number {
+  const holds = segment.holds ?? [];
+  return 2 * holds.length - Number(holds.at(-1)?.resumedAt === null);
+}
+
+export function validClockHolds(segment: ThirdTimerSegment): boolean {
+  if (segment.holds === undefined) return true;
+  if (!Array.isArray(segment.holds) || segment.holds.length > MAX_CLOCK_HOLDS) return false;
+  let previous = Date.parse(segment.startedAt ?? "");
+  const end = segment.finishedAt ? Date.parse(segment.finishedAt) : Infinity;
+  const instant = (value: unknown) => typeof value === "string" && Number.isFinite(Date.parse(value)) &&
+    new Date(value).toISOString() === value;
+  return segment.holds.every((hold, index, holds) => {
+    if (!instant(hold?.pausedAt) || !(Date.parse(hold.pausedAt) >= previous)) return false;
+    if (hold.resumedAt === null) return segment.finishedAt === null && index === holds.length - 1;
+    if (!instant(hold.resumedAt)) return false;
+    previous = Date.parse(hold.resumedAt);
+    return previous >= Date.parse(hold.pausedAt) && previous <= end;
+  });
+}
+
+// Clamp each interval to the observation instant. Later holds cannot change a
+// goal that was recorded earlier. Round once, after subtracting all breaks.
+export function activeSeconds(segment: ThirdTimerSegment, at: string): number {
+  const stop = Date.parse(at);
+  let elapsed = stop - Date.parse(segment.startedAt ?? "");
+  for (const hold of segment.holds ?? []) {
+    elapsed -= Math.max(0, Math.min(stop, Date.parse(hold.resumedAt ?? at)) - Date.parse(hold.pausedAt));
+  }
+  return Number.isFinite(elapsed) ? Math.max(0, Math.floor(elapsed / 1000)) : 0;
 }
 
 export interface ThirdTimerState extends ThirdTimerSegment {
@@ -336,6 +376,7 @@ export function buildGameTimerState(input: {
       third,
       startedAt: segment.startedAt,
       finishedAt: segment.finishedAt,
+      ...(segment.holds ? { holds: segment.holds } : {}),
       status,
     };
   });
