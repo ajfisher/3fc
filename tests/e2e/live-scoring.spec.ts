@@ -449,6 +449,11 @@ test("keyboard native submission records cross-team assists, enforces three and 
   expect(fixture.mutations()[0].body).toEqual({ clock: { third: 3, version: 0 }, scoringTeamId: "red", concedingTeamId: "blue", scorerPlayerId: fixture.players[0].playerId, ownGoal: false, assistPlayerIds: [...chosen].sort((a, b) => a.nickname.localeCompare(b.nickname)).map(player => player.playerId) });
   await expectReset(page);
   await expect(page.locator("#open-goal")).toBeFocused();
+  await expect(page.locator("#setup-status")).toHaveText("Goal recorded.");
+  await page.keyboard.press("Enter");
+  await expect(page.locator("#goal-form")).toBeVisible();
+  await expect(page.locator("#setup-status")).toBeHidden();
+  expect(fixture.mutations()).toHaveLength(1);
   expect(fixture.unexpected).toEqual([]);
 });
 
@@ -494,6 +499,7 @@ for (const width of [320, 390, 430]) test(`the ref can read the clock throughout
   fixture.plans.push({ kind: "goal", gate });
   try {
     await page.getByTestId("add-goal").click();
+    await expect(page.locator("#setup-status")).toHaveText("Saving goal…");
     await expect(page.locator("#live-scoreboard")).toContainText("Last confirmed score");
     await expect(page.locator("#live-scoreboard dd").last()).toBeInViewport();
   } finally { gate.release(); }
@@ -575,6 +581,10 @@ test("a definite rejected save keeps the draft and usable retry focus", async ({
   expect(fixture.goals).toHaveLength(0);
   await page.keyboard.press("Enter");
   await expect(latestGoals(page)).toHaveCount(1);
+  await expect(page.locator("#setup-status")).toHaveText("Goal recorded.");
+  await page.locator('[data-action="edit-goal"]').click();
+  await expect(page.getByTestId("add-goal")).toHaveText("Save changes");
+  await expect(page.locator("#setup-status")).toBeHidden();
   expect(fixture.mutations()).toHaveLength(2);
   expect(fixture.unexpected).toEqual([]);
 });
