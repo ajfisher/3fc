@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { GetItemCommand, QueryCommand, TransactWriteItemsCommand, type TransactWriteItem } from '@aws-sdk/client-dynamodb';
+import { BatchGetItemCommand, GetItemCommand, QueryCommand, TransactWriteItemsCommand, type TransactWriteItem } from '@aws-sdk/client-dynamodb';
 import { ACHIEVEMENT_RULE_VERSION } from '@3fc/contracts';
 import { HistoryCoordinator, historyJobKey, publicationCurrent } from '../data/player-history-coordinator.js';
 import { activateHistory, disableHistoryReadiness, readHistoryReadiness, type HistoryActivationManifest } from '../data/player-history-readiness.js';
@@ -34,6 +34,17 @@ class MemoryClient {
     if (command instanceof GetItemCommand) {
       assert.equal(command.input.ConsistentRead, true); assert(command.input.Key);
       return { Item: structuredClone(this.items.get(key(command.input.Key))) };
+    }
+    if (command instanceof BatchGetItemCommand) {
+      const responses: Record<string, HistoryItem[]> = {};
+      for (const [table, request] of Object.entries(command.input.RequestItems ?? {})) {
+        assert.equal(request.ConsistentRead, true);
+        responses[table] = (request.Keys ?? []).flatMap(target => {
+          const item = this.items.get(key(target));
+          return item ? [structuredClone(item)] : [];
+        });
+      }
+      return { Responses: responses };
     }
     if (command instanceof QueryCommand) {
       const input = command.input; this.queries.push(structuredClone(input));
@@ -112,11 +123,16 @@ test('directory activation after completed backfill publishes a new zero-appeara
   await drain(coordinator, directoryRef); await drain(coordinator, ref);
   assert.equal((await coordinator.status('league'))?.phase, 'complete');
   const before = sourceRevision(client);
+  const previousPublication = await store.getPublication('league', 'player');
+  const previousJob = client.read('LEAGUE#league', historyJobKey('player'));
+  assert(previousPublication);
   addPlayer(client, 'new-player');
   client.seed('LEAGUE#league', 'PLAYER_DIRECTORY', 'playerDirectoryRevision', { revision: 'directory-2' });
   assert.equal(await store.getPublication('league', 'new-player'), null);
   await drain(coordinator, directoryRef);
-  assert.notEqual(sourceRevision(client), before);
+  assert.equal(sourceRevision(client), before);
+  assert.deepEqual(await store.getPublication('league', 'player'), previousPublication);
+  assert.deepEqual(client.read('LEAGUE#league', historyJobKey('player')), previousJob);
   const publication = await store.getPublication('league', 'new-player');
   assert(publicationCurrent(publication, sourceRevision(client), body(client.read('PLAYER_HISTORY', 'CONTROL')!).revision));
   assert.equal((await store.getSummary('league', 'new-player', { scope: 'career', seasonId: null }))?.state.totals.played, 0);
@@ -203,7 +219,8 @@ test('directory bridge obeys readiness and league tombstones without creating un
 });
 
 test('concurrent initial directory bridges commit only one receipt and work marker', async () => {
-  const { client, coordinator } = await fixture();
+  const { client, coordinator, ref } = await fixture();
+  client.remove('LEAGUE#league', 'HISTORY_SOURCE'); client.remove('LEAGUE#league', ref.key);
   const before = [...client.items.values()].filter(item => item.entityType.S === 'playerHistoryWork').length;
   const results = await Promise.all([coordinator.process(directoryRef), coordinator.process(directoryRef)]);
   assert(results.every(result => !result.done));
@@ -211,6 +228,21 @@ test('concurrent initial directory bridges commit only one receipt and work mark
   const receipt = body(client.read('LEAGUE#league', 'HISTORY_DIRECTORY')!);
   assert.equal(body(client.read('LEAGUE#league', receipt.workKey)!).revision, sourceRevision(client));
   await drain(coordinator, directoryRef);
+});
+
+test('directory bootstrap cannot replace a history source created by a racing match write', async () => {
+  const { client, coordinator, ref, store } = await fixture();
+  client.remove('LEAGUE#league', 'HISTORY_SOURCE'); client.remove('LEAGUE#league', ref.key);
+  client.beforeCommit = actions => {
+    if (!writes(actions, 'playerHistoryDirectoryReceipt')) return;
+    client.beforeCommit = null;
+    client.seed('LEAGUE#league', 'HISTORY_SOURCE', 'playerHistorySource', { leagueId: 'league', version: 1, revision: 'match' });
+  };
+  assert.deepEqual(await coordinator.process(directoryRef), { done: false });
+  assert.equal(client.read('LEAGUE#league', 'HISTORY_DIRECTORY'), undefined);
+  await drain(coordinator, directoryRef);
+  assert.equal(sourceRevision(client), 'match');
+  assert.equal((await store.getPublication('league', 'player'))?.sourceRevision, 'match');
 });
 
 test('malformed directory receipts cannot suppress keyed recovery of their durable obligation', async () => {
