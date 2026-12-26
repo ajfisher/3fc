@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { GetItemCommand, QueryCommand, TransactWriteItemsCommand, type TransactWriteItem } from '@aws-sdk/client-dynamodb';
+import { BatchGetItemCommand, GetItemCommand, QueryCommand, TransactWriteItemsCommand, type TransactWriteItem } from '@aws-sdk/client-dynamodb';
 import { ResumableHistoryCollector } from '../data/player-history-collector.js';
 import { HistorySource } from '../data/player-history-source.js';
-import { historyRow, type HistoryContext, type HistoryItem } from '../data/player-history-model.js';
+import { historyPartition, historyRow, type HistoryContext, type HistoryItem } from '../data/player-history-model.js';
+import { historyStagingSealSk } from '../data/player-history-staging.js';
 import { identityGameSk, identityTombstoneSk } from '../data/player-identity.js';
 import { goalSk, goalAuditSk } from '../data/keys.js';
 
@@ -14,6 +15,9 @@ class MemoryClient {
   items = new Map<string, HistoryItem>();
   queryCount = 0; transactions: TransactWriteItem[][] = [];
   gets: Array<{ pk: string; sk: string }> = [];
+  rosterBatchSizes: number[] = [];
+  unprocessedRosterKeys = false;
+  beforeNextCommit?: () => void;
   loseNextAcknowledgement = false; failBeforeCommit = false;
   sourcePageLimit = 2; stagedRawPageLimit = 25;
   seed(pk: string, sk: string, type: string, data: unknown, createdAt = at) {
@@ -26,6 +30,19 @@ class MemoryClient {
       assert.equal(command.input.ConsistentRead, true); assert(command.input.Key);
       this.gets.push({ pk: command.input.Key.pk!.S!, sk: command.input.Key.sk!.S! });
       return { Item: structuredClone(this.items.get(key(command.input.Key))) };
+    }
+    if (command instanceof BatchGetItemCommand) {
+      const request = command.input.RequestItems!.table;
+      assert.equal(request.ConsistentRead, true); assert(request.Keys?.length);
+      this.rosterBatchSizes.push(request.Keys.length);
+      const keys = this.unprocessedRosterKeys ? request.Keys.slice(0, -1) : request.Keys;
+      const rows = keys.flatMap(candidate => {
+        assert(candidate.pk!.S!.startsWith('GAME#') && candidate.sk!.S!.startsWith('ROSTER#'));
+        const item = this.items.get(key(candidate));
+        return item ? [structuredClone(item)] : [];
+      });
+      return { Responses: { table: rows }, UnprocessedKeys: this.unprocessedRosterKeys
+        ? { table: { Keys: request.Keys.slice(-1) } } : {} };
     }
     if (command instanceof QueryCommand) {
       this.queryCount++; assert.equal(command.input.ConsistentRead, true);
@@ -43,6 +60,8 @@ class MemoryClient {
     assert(command instanceof TransactWriteItemsCommand); const actions = command.input.TransactItems!;
     this.transactions.push(structuredClone(actions)); assert(actions.length <= 100);
     assert.equal(new Set(actions.map(action => key(action.Put?.Item ?? action.ConditionCheck!.Key!))).size, actions.length);
+    const beforeCommit = this.beforeNextCommit; this.beforeNextCommit = undefined;
+    beforeCommit?.();
     const valid = actions.every(action => {
       const operation = action.Put ?? action.ConditionCheck!, item = action.Put?.Item ?? action.ConditionCheck!.Key;
       assert(item); const stored = this.items.get(key(item));
@@ -237,6 +256,72 @@ test('resumable collection exhausts every raw partition and resolves aliases usi
   assert.equal(matches[0].goals.length, 3); assert(matches[0].goals.every(goal => goal.scorerPlayerId === 'root' && goal.timing === 'live'));
   assert.equal(matches[0].roster.length, 3); assert.equal(matches[0].roster.find(player => player.teamId === 'red')?.playerId, 'root');
   assert.equal([...client.items.values()].filter(item => item.entityType!.S === 'playerHistoryCollectionRaw').length, 12);
+});
+
+test('an unassigned finished-game registration verifies all roster keys without staging match data', async () => {
+  const { client, context, collector } = await fixture();
+  client.items.delete(JSON.stringify(['GAME#game', 'ROSTER#red#alias']));
+  assert.deepEqual(await collect(collector, context), []);
+  assert.deepEqual(client.rosterBatchSizes, [6]);
+  assert.equal(client.queryCount, 1, 'only the reverse membership page is queried');
+  assert.deepEqual(client.transactions.flatMap(actions => actions.flatMap(action => action.Put?.Item?.entityType?.S ?? [])),
+    ['playerHistoryCollectionReceipt']);
+});
+
+test('an overlapping unassigned alias yields to the rostered original', async () => {
+  const { client, context, collector } = await fixture();
+  client.seed('PLAYER#root', identityGameSk('game'), 'playerGameMembership', {
+    playerId: 'root', gameId: 'game', leagueId: 'league', seasonId: 'winter', gameStartTs: at,
+  });
+  const before = await collector.readPage({ context, memberId: 'root', cursor: null, limit: 5 });
+  assert.deepEqual(before, { matches: [], cursor: null });
+  assert.equal((await collect(collector, context)).length, 1);
+  assert.equal(client.transactions.flatMap(actions => putRows(actions, 'playerHistoryCollectionRaw')).length, 12,
+    'only the rostered alias stages the match');
+});
+
+test('unprocessed, malformed and missing alias roster evidence fail before committing a checkpoint', async () => {
+  const partial = await fixture();
+  partial.client.unprocessedRosterKeys = true;
+  await assert.rejects(collect(partial.collector, partial.context), /participation could not be verified/);
+  assert.deepEqual(partial.client.rosterBatchSizes, [6, 1, 1]);
+  assert.equal(partial.client.transactions.length, 0);
+
+  const malformed = await fixture();
+  malformed.client.seed('GAME#game', 'ROSTER#red#alias', 'roster', { gameId: 'wrong', teamId: 'red', playerId: 'alias' });
+  await assert.rejects(collect(malformed.collector, malformed.context), /Malformed roster identity/);
+  assert.equal(malformed.client.transactions.length, 0);
+
+  const missing = await fixture();
+  missing.client.seed('PLAYER#root', identityGameSk('game'), 'playerGameMembership', {
+    playerId: 'root', gameId: 'game', leagueId: 'league', seasonId: 'winter', gameStartTs: at,
+  });
+  missing.client.items.delete(JSON.stringify(['PLAYER#alias', identityGameSk('game')]));
+  await assert.rejects(missing.collector.readPage({ context: missing.context, memberId: 'root', cursor: null, limit: 5 }),
+    /missing its reverse game reference/);
+  assert.equal(missing.client.transactions.length, 0);
+});
+
+test('an assignment that races a verified absence invalidates the skip', async () => {
+  const { client, context, collector } = await fixture();
+  client.items.delete(JSON.stringify(['GAME#game', 'ROSTER#red#alias']));
+  client.beforeNextCommit = () => {
+    client.seed('GAME#game', 'ROSTER#red#alias', 'roster', { gameId: 'game', teamId: 'red', playerId: 'alias' });
+    client.seed('LEAGUE#league', 'HISTORY_SOURCE', 'playerHistorySource', { leagueId: 'league', version: 1, revision: 'r2' });
+  };
+  await assert.rejects(collect(collector, context), /changed/);
+  assert.equal([...client.items.values()].filter(item => item.entityType!.S === 'playerHistoryCollectionReceipt').length, 0);
+  const corrected = await new HistorySource(client, 'table').captureContext('league', 'alias');
+  assert.equal((await collect(collector, corrected)).length, 1);
+});
+
+test('a sealed generation cannot recreate staging on a delayed collection delivery', async () => {
+  const { client, context, collector } = await fixture();
+  const first = await collector.readPage({ context, memberId: 'alias', cursor: null, limit: 5 });
+  assert(first.cursor);
+  client.seed(historyPartition('league', 'root'), historyStagingSealSk('generation'), 'playerHistoryStagingSeal', {});
+  await assert.rejects(collector.readPage({ context, memberId: 'alias', cursor: first.cursor, limit: 5 }), /changed/);
+  assert.equal([...client.items.values()].filter(item => item.entityType!.S === 'playerHistoryCollectionRaw').length, 0);
 });
 
 test('lost acknowledgements and concurrent cursor delivery reuse immutable receipts and raw pages', async () => {

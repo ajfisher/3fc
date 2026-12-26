@@ -63,22 +63,35 @@ export async function sendHistoryTransaction(client: HistoryTransactionClient, c
   }
 }
 
-/** A constant-size outbox appended to the SAME transaction as a source change.
- * Fresh UUID tokens avoid ABA without adding a league-wide read/CAS conflict to
- * live scoring. Domain conditions and idempotency still belong to the caller.
- * A marker is a durable obligation; successful queue delivery alone cannot remove it.
- * This writes no coverage/readiness claim and must never be called on saved replays. */
-export function historyMutationItems(tableName: string, input: HistoryMutationInput, now: string): TransactWriteItem[] {
+function historyWorkMarker(tableName: string, input: HistoryMutationInput, now: string) {
   identifier.parse(tableName);
   const mutation = mutationSchema.parse(input), createdAt = z.string().datetime({ offset: true })
     .transform(value => new Date(value).toISOString()).parse(now);
-  const revision = randomUUID(), source = historySourceKey(mutation.leagueId);
+  const revision = randomUUID(), source = historySourceKey(mutation.leagueId), key = `HISTORY_WORK#${revision}`;
   const work: HistoryWork = { ...mutation, version: 1, revision, createdAt };
-  return [
-    { Put: { TableName: tableName, Item: historyRow(source.pk, source.sk, 'playerHistorySource', {
-      leagueId: mutation.leagueId, version: historySourceVersion, revision
-    }) } },
-    { Put: { TableName: tableName, Item: historyRow(source.pk, `HISTORY_WORK#${revision}`, 'playerHistoryWork', work),
-      ConditionExpression: 'attribute_not_exists(pk)' } }
-  ];
+  const marker = { Put: { TableName: tableName, Item: historyRow(source.pk, key, 'playerHistoryWork', work),
+    ConditionExpression: 'attribute_not_exists(pk)' } };
+  const revisionPut = { TableName: tableName, Item: historyRow(source.pk, source.sk, 'playerHistorySource', {
+    leagueId: mutation.leagueId, version: historySourceVersion, revision
+  }) };
+  return { key, marker, revisionPut };
+}
+
+/** A constant-size outbox appended to the same transaction as a source change.
+ * Fresh UUID tokens avoid a league-wide read/CAS conflict in live scoring.
+ * Domain conditions and idempotency still belong to the caller. A marker is a
+ * durable obligation and successful queue delivery alone cannot remove it. */
+export function historyMutationItems(tableName: string, input: HistoryMutationInput, now: string): TransactWriteItem[] {
+  const { marker, revisionPut } = historyWorkMarker(tableName, input, now);
+  return [{ Put: revisionPut }, marker];
+}
+
+/** Directory coverage may need a new sweep without invalidating published match facts.
+ * Keep the existing marker envelope for compatibility with deployed consumers. */
+export function historyDirectoryWork(tableName: string, leagueId: string, now: string, initializeSource: boolean) {
+  const { key, marker, revisionPut } = historyWorkMarker(tableName, { leagueId, reason: 'history-rebuild' }, now);
+  const actions: TransactWriteItem[] = initializeSource
+    ? [{ Put: { ...revisionPut, ConditionExpression: 'attribute_not_exists(pk)' } }, marker]
+    : [marker];
+  return { key, actions };
 }
