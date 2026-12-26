@@ -4281,6 +4281,83 @@ test("league directory private invitation works without a game and reuses revoca
   } finally { page.dom.window.close(); }
 });
 
+test("organiser email invitation retries the original request and can send again without replacing the invitation", async () => {
+  const apiState = createMockApiState();
+  seedGoalScoringGame(apiState, { gameId: "directory-fixture", role: "admin" });
+  const baseFetch = createMockFetch(apiState);
+  const bodies: Record<string, unknown>[] = [];
+  const invitation = { proofId: "profile-invitation-for-xavier", mode: "email", state: "pending",
+    expiresAt: new Date(Date.now() + 86400_000).toISOString() };
+  const page = await bootPage({ html: renderLeaguePage("http://localhost:3001", "three-sided-football-club"),
+    url: "http://localhost:3000/leagues/three-sided-football-club#players", scriptFile: "setup-flow.js", apiState,
+    fetch: async (input, init = {}) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/v1/league-players") return createJsonResponse(200, { players: [
+        { playerId: "standalone/player", nickname: "Xavier", claimed: false, seasons: [], hasMoreSeasons: false },
+      ], cursor: null });
+      if (url.pathname !== "/v1/player-proofs/league-invitation") return baseFetch(input, init);
+      if (init.method === "GET") return createJsonResponse(200, { invitation: null });
+      bodies.push(JSON.parse(String(init.body)));
+      if (bodies.length === 1) return createJsonResponse(409, { error: "idempotency_in_progress" });
+      if (bodies.length === 2) throw new Error("response lost");
+      if (bodies.length === 4) return createJsonResponse(409, { error: "conflict", code: "player_claim_email_changed" });
+      if (bodies.length === 6) return createJsonResponse(201, { invitation: {
+        proofId: bodies[5].proofId, expiresAt: invitation.expiresAt,
+      } });
+      return createJsonResponse(202, { invitation, delivery: bodies.length === 3 ? "unknown" : "sent" });
+    },
+  });
+  try {
+    dispatchClick(page.document.querySelector<HTMLElement>('[data-action="invite-player-profile"]')!); await flushAsync();
+    const form = page.document.getElementById("player-invitation-email-form") as HTMLFormElement;
+    const email = page.document.getElementById("player-invitation-email") as HTMLInputElement;
+    const send = page.document.getElementById("player-invitation-email-send") as HTMLButtonElement;
+    const status = page.document.getElementById("player-invitation-status")!;
+    assert.equal(form.hidden, false);
+    email.value = "xavier@example.com";
+    dispatchSubmit(form); dispatchSubmit(form); await flushAsync();
+    assert.equal(bodies.length, 1);
+    assert.equal(email.readOnly, true);
+    assert.equal(send.textContent, "Retry email invitation");
+    assert.deepEqual(Object.keys(bodies[0]).sort(), ["email", "replacesProofId", "requestId"]);
+    assert.equal(bodies[0].replacesProofId, null);
+
+    dispatchSubmit(form); await flushAsync();
+    assert.deepEqual(bodies[1], bodies[0]);
+    assert.equal(send.textContent, "Retry email invitation");
+    dispatchSubmit(form); await flushAsync();
+    assert.deepEqual(bodies[2], bodies[0]);
+    assert.match(status.textContent ?? "", /check their inbox/);
+    assert.equal(email.readOnly, false);
+    assert.equal(send.textContent, "Send again");
+    assert.equal((page.document.getElementById("player-invitation-copy") as HTMLButtonElement).hidden, true);
+    assert.equal((page.document.getElementById("player-invitation-link") as HTMLInputElement).value, "");
+
+    email.value = "different@example.com";
+    dispatchSubmit(form); await flushAsync();
+    assert.equal(bodies[3].resendProofId, invitation.proofId);
+    assert.match(status.textContent ?? "", /address you originally invited/);
+    email.value = "xavier@example.com";
+    dispatchSubmit(form); await flushAsync();
+    assert.equal(bodies[4].resendProofId, invitation.proofId);
+    assert.notEqual(bodies[4].requestId, bodies[0].requestId);
+    assert.equal(bodies[4].replacesProofId, undefined);
+    assert.match(status.textContent ?? "", /Invitation email sent/);
+    const replace = page.document.getElementById("player-invitation-create") as HTMLButtonElement;
+    assert.equal(replace.textContent, "Replace with a private link");
+    let confirmed = false;
+    Object.defineProperty(page.window, "confirm", { value: () => confirmed });
+    dispatchClick(replace); await flushAsync(); assert.equal(bodies.length, 5);
+    confirmed = true;
+    dispatchClick(replace); await flushAsync();
+    assert.equal(bodies[5].replacesProofId, invitation.proofId);
+    assert.equal(bodies[5].email, undefined);
+    assert.equal(typeof bodies[5].verifier, "string");
+    assert.match((page.document.getElementById("player-invitation-link") as HTMLInputElement).value, /\/link-player#proofId=/);
+    assert.equal(send.textContent, "Replace with an email invitation");
+  } finally { page.dom.window.close(); }
+});
+
 test("league directory unavailable is not an empty result and never grants scorer creation", async () => {
   const apiState = createMockApiState();
   seedGoalScoringGame(apiState, { gameId: "directory-fixture", role: "scorekeeper" });

@@ -2027,6 +2027,10 @@
     const invitationRevoke = document.getElementById("player-invitation-revoke");
     const invitationClose = document.getElementById("player-invitation-close");
     const invitationLink = document.getElementById("player-invitation-link");
+    const emailForm = document.getElementById("player-invitation-email-form");
+    const emailInput = document.getElementById("player-invitation-email");
+    const emailSend = document.getElementById("player-invitation-email-send");
+    const emailReplace = document.getElementById("player-invitation-email-replace");
     let invitationPlayerId = null;
     let invitationTarget = null;
     let invitationMetadata = null;
@@ -2051,6 +2055,8 @@
       invitationTarget = null;
       invitationLoaded = false; invitationPending = false; invitationRevokeUnconfirmed = false;
       invitationCleanup = null;
+      if (emailInput) emailInput.value = "";
+      if (emailForm) emailForm.hidden = true;
       invitationPanel.hidden = true;
       invitationMessage("");
     }
@@ -2064,7 +2070,7 @@
     }
     function retireInvitationDraft() {
       try {
-        window.ThreeFcPlayerProof.discardDraft(invitationAttempt.proof);
+        if (invitationAttempt.proof) window.ThreeFcPlayerProof.discardDraft(invitationAttempt.proof);
         invitationAttempt = null;
         return true;
       } catch {
@@ -2098,6 +2104,19 @@
       invitationCreate.textContent = invitationAttempt ? "Retry link creation" : invitationMetadata ? "Replace private link" : "Create private link";
       invitationRevoke.hidden = !invitationMetadata || invitationMetadata.state !== "pending";
       document.getElementById("player-invitation-link-field").hidden = !invitationLink.value || invitationRevokeUnconfirmed;
+      if (emailForm) {
+        const sendingEmail = invitationAttempt?.action === "email";
+        const emailActive = liveInvitation() && invitationMetadata.mode === "email";
+        emailForm.hidden = !invitationLoaded || Boolean(invitationAttempt && !sendingEmail);
+        emailInput.readOnly = !canUse || sendingEmail;
+        emailSend.disabled = !canUse;
+        emailSend.textContent = sendingEmail ? "Retry email invitation" : emailActive ? "Send again"
+          : liveInvitation() ? "Replace with an email invitation" : "Send invitation";
+        emailReplace.disabled = !canUse;
+        emailReplace.hidden = !emailActive || sendingEmail;
+        if (sendingEmail) invitationCreate.hidden = true;
+        else if (emailActive) invitationCreate.textContent = "Replace with a private link";
+      }
     }
     function invitationPath(suffix = "") { return invitationTarget?.paths[suffix] ?? null; }
     async function invitationRequest(path, options, onDispatch = null) {
@@ -2127,6 +2146,7 @@
       const generation = ++invitationGeneration;
       invitationRevokeUnconfirmed = false;
       invitationLoaded = false; invitationPending = true; invitationLink.value = "";
+      if (emailInput) emailInput.value = "";
       hideInvitationQr();
       invitationPanel.hidden = false;
       document.getElementById("player-invitation-title").textContent = `Invite ${playerName(playerId)} to link their profile`;
@@ -2142,25 +2162,32 @@
           const saved = window.ThreeFcPlayerProof.forPlayer(invitationTarget.playerId);
           if (saved?.proofId === invitationMetadata.proofId) invitationLink.value = window.ThreeFcPlayerProof.shareLink(saved);
         }
-        invitationMessage(liveInvitation() && !invitationLink.value ? "A private link already exists. Replace it if you need a new copy." : "");
+        invitationMessage(liveInvitation() && !invitationLink.value
+          ? invitationMetadata.mode === "email" ? "An email invitation is active. Enter the original address to send it again."
+            : "A private link already exists. Replace it if you need a new copy." : "");
       } catch {
         if (generation !== invitationGeneration) return;
         invitationMessage("Could not check this player’s link. Close this panel and try again.", true);
       } finally { if (generation === invitationGeneration) { invitationPending = false; renderInvitation(); } }
     }
-    async function createInvitation(action) {
+    async function createInvitation(action, emailRequest = null) {
       if (!canUseInvitation()) return;
-      if (!invitationAttempt && liveInvitation() && !window.confirm("Replace this private link? The previous link will stop working. Share the new link privately.")) return;
+      if (!invitationAttempt && liveInvitation() && !emailRequest?.resend && !window.confirm(
+        "Replace the current invitation? The previous link will stop working.")) return;
       const generation = invitationGeneration;
       let dispatched = false;
-      invitationPending = true; renderInvitation(); invitationMessage("Creating private link…");
+      invitationPending = true; renderInvitation(); invitationMessage(action === "email" ? "Sending invitation…" : "Creating private link…");
       try {
         finishInvitationCleanup();
         if (!invitationAttempt) {
-          const proof = await window.ThreeFcPlayerProof.create(`invite:${randomSuffix(24)}`);
+          const proof = emailRequest ? null : await window.ThreeFcPlayerProof.create(`invite:${randomSuffix(24)}`);
           if (generation !== invitationGeneration) return;
-          invitationAttempt = { proof, action, previousProofId: invitationMetadata?.proofId ?? null, previousLink: invitationLink.value, body: JSON.stringify({ proofId: proof.proofId, verifier: proof.verifier,
-            replacesProofId: invitationMetadata?.proofId ?? null }) };
+          const previousProofId = invitationMetadata?.proofId ?? null;
+          const body = emailRequest ? {
+            email: emailRequest.email, requestId: crypto.randomUUID(),
+            ...(emailRequest.resend ? { resendProofId: previousProofId } : { replacesProofId: previousProofId }),
+          } : { proofId: proof.proofId, verifier: proof.verifier, replacesProofId: previousProofId };
+          invitationAttempt = { proof, action, previousProofId, previousLink: invitationLink.value, body: JSON.stringify(body) };
         }
         const result = await invitationRequest(invitationPath(), { method: "POST", headers: { "Content-Type": "application/json" }, body: invitationAttempt.body }, () => {
           dispatched = true;
@@ -2169,6 +2196,23 @@
           renderInvitation();
         });
         if (generation !== invitationGeneration) return;
+        if (invitationAttempt.action === "email") {
+          const { invitation, delivery } = result;
+          if (invitation?.mode !== "email" || typeof invitation?.proofId !== "string" ||
+              !Number.isFinite(Date.parse(invitation.expiresAt)) || invitation.state !== "pending" ||
+              !["sent", "unknown"].includes(delivery)) throw new Error("invite_unconfirmed");
+          const previousProofId = invitationAttempt.previousProofId;
+          invitationMetadata = invitation;
+          invitationAttempt = null;
+          if (previousProofId && previousProofId !== invitation.proofId) {
+            invitationCleanup = { proofId: previousProofId, playerId: invitationTarget.playerId };
+            try { finishInvitationCleanup(); }
+            catch { /* Replacement succeeded. Retry local cleanup before the next write. */ }
+          }
+          invitationMessage(delivery === "sent" ? `Invitation email sent. The invitation expires on ${new Date(invitation.expiresAt).toLocaleString()}.`
+            : "Email delivery could not be confirmed. Ask the player to check their inbox before sending again.", delivery === "unknown");
+          return "email";
+        }
         const record = window.ThreeFcPlayerProof.attach(invitationAttempt.proof, result.invitation, invitationTarget.playerId, invitationAttempt.previousProofId);
         invitationMetadata = { ...result.invitation, state: "pending" };
         invitationLink.value = window.ThreeFcPlayerProof.shareLink(record);
@@ -2178,6 +2222,20 @@
         return action;
       } catch (error) {
         if (generation !== invitationGeneration) return;
+        if (invitationAttempt?.action === "email" && error.statusCode === 409 && error.responseCode === "player_claim_email_changed") {
+          invitationAttempt = null;
+          invitationMessage("Enter the address you originally invited, or replace the email invitation to use a different address.", true);
+          return;
+        }
+        if (!invitationAttempt && action === "email") {
+          invitationMessage("The invitation could not be sent. Check your browser settings and try again.", true);
+          return;
+        }
+        if (invitationAttempt?.action === "email" && error.responseError === "idempotency_in_progress") {
+          invitationAttempt.uncertain = true;
+          invitationMessage("The email request is still in progress. Wait, then retry this request.", true);
+          return;
+        }
         if (error.statusCode === 503 && error.responseCode === "claims_unavailable" && invitationAttempt && !invitationAttempt.uncertain) {
           invitationLink.value = invitationAttempt.previousLink;
           if (!retireInvitationDraft()) return;
@@ -2192,7 +2250,7 @@
           return;
         }
         if (invitationAttempt && ((!invitationAttempt.uncertain && [400, 401, 403, 404, 409].includes(error.statusCode)) ||
-            (error.statusCode === 409 && error.responseCode === "claim_invite_changed"))) {
+            (error.statusCode === 409 && ["claim_invite_changed", "claim_request_changed", "idempotency_conflict"].includes(error.responseCode ?? error.responseError)))) {
           if (!retireInvitationDraft()) return;
           invitationLoaded = false; invitationLink.value = "";
           invitationMessage("This player or its private link changed. Close this panel and check it again.", true);
@@ -2200,6 +2258,8 @@
           if (invitationAttempt) invitationAttempt.uncertain = true;
           invitationMessage(error.message === "proof_storage_full"
             ? "This tab is holding too many private links. Save any links you need before signing out and back in."
+            : invitationAttempt?.action === "email" && error.statusCode === 429 ? "Too many invitations. Wait before retrying this request."
+            : invitationAttempt?.action === "email" ? "Email delivery could not be confirmed. Check with the player or retry this request."
             : invitationAttempt ? "Link creation could not be confirmed. Retry sends the same request."
             : "Your browser could not keep the private link. Allow site storage and try again.", true);
         }
@@ -2293,6 +2353,23 @@
     for (const [action, button] of Object.entries(shareActions)) {
       button?.addEventListener("click", () => { if (!button.disabled) void useInvitation(action); });
     }
+    emailForm?.addEventListener("submit", async event => {
+      event.preventDefault();
+      if (emailForm.hidden || !canUseInvitation() || (invitationAttempt && invitationAttempt.action !== "email")) return;
+      const email = emailInput.value.trim();
+      if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        invitationMessage("Enter a valid email address.", true);
+        emailInput.focus();
+        return;
+      }
+      const resend = liveInvitation() && invitationMetadata.mode === "email" && event.submitter !== emailReplace;
+      const finishFocus = trackInteractionFocus(emailForm);
+      const generation = invitationGeneration;
+      await createInvitation("email", { email, resend });
+      if (finishFocus() && generation === invitationGeneration && !invitationPanel.hidden && document.activeElement === document.body) {
+        (emailSend.disabled ? invitationClose : emailSend).focus();
+      }
+    });
     function closePlayerInvitation() {
       if (invitationPending) return;
       invitationPanel.hidden = true;

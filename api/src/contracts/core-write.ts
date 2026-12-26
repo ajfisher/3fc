@@ -101,6 +101,12 @@ export const createPlayerInvitationRequestSchema = playerProofCreationSchema.ext
   replacesProofId: z.string().regex(PROOF_ID_PATTERN).nullable().optional(),
 }).strict();
 
+const emailInviteRequest = z.object({ email: z.string().trim().max(254).email(), requestId: z.uuid() }).strict();
+export const emailPlayerInvitationRequestSchema = z.union([
+  emailInviteRequest.extend({ replacesProofId: z.string().regex(PROOF_ID_PATTERN).nullable() }),
+  emailInviteRequest.extend({ resendProofId: z.string().regex(PROOF_ID_PATTERN) }),
+]);
+
 export const revokePlayerInvitationRequestSchema = z.object({ proofId: z.string().regex(PROOF_ID_PATTERN) }).strict();
 
 export const joinGameRequestSchema = z
