@@ -629,6 +629,12 @@ test("native player entry preserves a failed draft and supports consecutive addi
   await expect(input).toHaveValue("Fictional Late Arrival");
   await expect(page.getByTestId("quick-create-player")).toBeEnabled();
   await expect(page.locator('[data-action="toggle-player-create"]')).toBeHidden();
+  await page.locator('[data-action="cancel-new-player"]').click();
+  await page.getByTestId("game-mode-structure-tab").click();
+  await page.goBack();
+  await expect(input).toBeVisible();
+  await expect(input).toHaveValue("Fictional Late Arrival");
+  expect(fixture.requests.filter(request => request.method === "POST")).toHaveLength(1);
   await input.focus();
   await page.keyboard.press("Enter");
   await expect(page.locator('#player-pool [data-ui="roster-player"]')).toHaveCount(3);
@@ -648,6 +654,23 @@ test("native player entry preserves a failed draft and supports consecutive addi
   await expect(page.locator("#game-player-picker-search")).toBeFocused();
   expect(fixture.requests.filter(request => request.method === "POST")).toHaveLength(3);
   expect(fixture.unexpected).toEqual([]);
+});
+
+test("Back during allocation returns to the grouped roster after one write", async ({ page }) => {
+  const gate = deferred();
+  const fixture = await installMatchFixture(page, { assignmentGate: gate });
+  await page.goto(`${origin}${gamePath}#teams`);
+  await expectReady(page);
+  await page.locator("#assign-players").click();
+  const choice = page.locator('#player-pool [data-action="assign-player"][data-team-id="yellow"]').first();
+  const playerId = await choice.getAttribute("data-player-id");
+  await choice.click();
+  await expect.poll(() => fixture.requests.filter(r => r.method === "PUT").length).toBe(1);
+  await page.goBack();
+  gate.release();
+  await expect(page.locator("#assignment-done")).toBeHidden();
+  await expect(page.locator(`[data-ui="roster-team"][data-team-id="yellow"] [data-ui="roster-member"][data-player-id="${playerId}"]`)).toBeVisible();
+  expect(fixture.requests.filter(r => r.method === "PUT")).toHaveLength(1);
 });
 
 for (const outcome of ["before navigation", "after navigation", "uncertain"] as const) {

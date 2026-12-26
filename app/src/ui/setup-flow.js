@@ -3678,24 +3678,31 @@
       return "structure";
     }
 
-    const handleGameHistory = () => {
-      if (!currentGame) return;
-      if (lastHandledGameHash === window.location.hash) {
-        if (gameModeFromHash() === "players" && !rosterMutationPending && !playerCreatePending) {
-          const task = window.history.state?.rosterTask;
-          if (task === "assign" && !allocation && !assignPlayers.hidden) assignPlayers.click();
-          if (task === "search" && playerCreateRegion.hidden && !playerCreateToggle.hidden) playerCreateToggle.click();
-          if (task === "create" && creationForm.hidden && !playerCreateRegion.hidden) newPlayerToggle.click();
-          if (allocation && task !== "assign") endAllocation();
-          if (!playerCreateRegion.hidden && !playerCreateAttempt && !existingPlayerAttempt) {
-            if (!creationForm.hidden && task !== "create") cancelNewPlayer();
-            if (!task) setDisclosureState(playerCreateToggle, playerCreateRegion, false);
-          }
-        }
+    let rosterHistoryDeferred = false;
+    function restoreRosterTask() {
+      rosterHistoryDeferred = false;
+      if (gameModeFromHash() !== "players" || !root.isConnected) return;
+      if (rosterMutationPending || playerCreatePending) {
+        rosterHistoryDeferred = true;
         return;
       }
-      manualGameModeSelected = true;
-      setGameMode(gameModeFromHash() ?? (isGameFinished() ? "final" : "structure"), { history: "replace", focusPanel: true });
+      const task = window.history.state?.rosterTask;
+      if (allocation && task !== "assign") endAllocation();
+      if (!playerCreateRegion.hidden && !playerCreateAttempt && !existingPlayerAttempt) {
+        if (!creationForm.hidden && task !== "create") cancelNewPlayer();
+        if (!task || task === "assign") setDisclosureState(playerCreateToggle, playerCreateRegion, false);
+      }
+      if (task === "assign" && !allocation && !assignPlayers.hidden) assignPlayers.click();
+      if ((task === "search" || task === "create") && playerCreateRegion.hidden && !playerCreateToggle.hidden) playerCreateToggle.click();
+      if (task === "create" && creationForm.hidden && !playerCreateRegion.hidden) newPlayerToggle.click();
+    }
+    const handleGameHistory = () => {
+      if (!currentGame) return;
+      if (lastHandledGameHash !== window.location.hash) {
+        manualGameModeSelected = true;
+        setGameMode(gameModeFromHash() ?? (isGameFinished() ? "final" : "structure"), { history: "replace", focusPanel: true });
+      }
+      restoreRosterTask();
     };
     window.addEventListener("popstate", handleGameHistory);
     window.addEventListener("hashchange", handleGameHistory);
@@ -5608,6 +5615,10 @@
 
     function renderRosterSetup() {
       if (!root.isConnected) return;
+      if (rosterHistoryDeferred && !rosterMutationPending && !playerCreatePending) {
+        rosterHistoryDeferred = false;
+        queueMicrotask(restoreRosterTask);
+      }
       syncGameCapabilities();
       const retry = document.getElementById("roster-retry");
       if (retry) {
@@ -6256,7 +6267,7 @@
     }
     attachDisclosure(gameEditToggle, gameEditRegion);
     attachDisclosure(playerCreateToggle, playerCreateRegion, { onOpen: () => {
-      enterRosterTask("search");
+      if (window.history.state?.rosterTask !== "create") enterRosterTask("search");
       if (playerCreateAttempt) {
         creationForm.hidden = false;
         searchTask.hidden = true;
