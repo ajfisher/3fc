@@ -716,6 +716,30 @@ test("fresh finished correction permits assists and clears a committed draft whe
   expect(fixture.unexpected).toEqual([]);
 });
 
+for (const count of [0, 30]) test(`Finish game stays with the final clock after ${count} goals`, async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  const fixture = await installScoringFixture(page, { emptyGoals: true });
+  for (let i = 0; i < count; ++i) fixture.appendGoal({ third: 1 + Math.floor(i / 10), elapsedSeconds: 10 * i });
+  await openScoring(page, fixture);
+  if (count) {
+    await page.locator("#show-goals").click();
+    await expect(page.locator('#goal-timeline [data-ui="goal-event"]:visible')).toHaveCount(count);
+    await latestGoals(page).last().scrollIntoViewIfNeeded();
+    // A click would scroll a detached clock back into view and hide the regression.
+    await expect(page.locator("#timer-display")).toBeInViewport({ ratio: 1 });
+    await expect(page.getByTestId("finish-third")).toBeInViewport({ ratio: 1 });
+  }
+  const finish = page.getByTestId("run-match-summary").getByTestId("finish-game");
+  await expect(finish).toBeHidden();
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByTestId("finish-third").click();
+  await expect(finish).toBeEnabled();
+  await expect(page.locator("#timer-display")).toBeInViewport({ ratio: 1 });
+  await expect(finish).toBeInViewport({ ratio: 1 });
+  await expect(finish).toBeFocused();
+  expect(fixture.mutations().map(request => request.path)).toEqual([`${apiPath}/thirds/3/finish`]);
+});
+
 test("third controls preserve explicit game finalisation and browser history", async ({ page }) => {
   const fixture = await installScoringFixture(page, { status: "scheduled" });
   await openScoring(page, fixture);

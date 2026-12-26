@@ -327,7 +327,8 @@ for (const [width, theme] of [[320, "light"], [390, "dark"]] as const) {
 
 test("two refs share a paused clock without losing the scorer, keyboard focus or assists", async ({ browser }) => {
   const backend = sharedBackend();
-  const pair = await clients(browser, backend, 320);
+  backend.game.thirds[0].startedAt = new Date(Date.parse(now) - 1_190_000).toISOString();
+  const pair = await clients(browser, backend, 320, "dark", "scorekeeper");
   const { author, observer } = pair;
   try {
     await open(author); await open(observer); await draft(observer, backend);
@@ -349,7 +350,7 @@ test("two refs share a paused clock without losing the scorer, keyboard focus or
     await observer.clock.setSystemTime(new Date(Date.parse(now) - 30_000));
     await refresh(observer);
     await expect(observer.locator("#timer-phase-label")).toHaveText("Paused");
-    await expect(observer.locator("#timer-display-value")).toHaveText("05:00");
+    for (const page of [author, observer]) await expect(page.locator("#timer-display-value")).toHaveText("19:50");
     await expect(assist).toBeFocused(); await expect(assist).toBeChecked();
     await expect(observer.locator('[data-ui="goal-footer"] #goal-form-note')).toHaveText("Resume the clock before saving a goal.");
     await expect(observer.getByTestId("add-goal")).toBeDisabled();
@@ -357,9 +358,15 @@ test("two refs share a paused clock without losing the scorer, keyboard focus or
     expect(backend.writes("observer")).toHaveLength(0);
     await toggle.press("Enter");
     await expect(toggle).toHaveText("Pause");
-    await observer.clock.setSystemTime(new Date(Date.parse(now) + 95_000));
-    await refresh(observer, 5_000);
-    await expect(observer.locator("#timer-display-value")).toHaveText("05:10");
+    // Ninety seconds of wall time were paused. Ten seconds of play take both
+    // phones to regulation, then one further second starts stoppage.
+    for (const page of [author, observer]) {
+      await page.clock.setSystemTime(new Date(Date.parse(now) + 95_000));
+      await refresh(page, 5_000);
+      await expect(page.locator("#timer-display-value")).toHaveText("20:00");
+      await page.clock.fastForward(1_000);
+      await expect(page.locator("#timer-display-value")).toHaveText("20+01");
+    }
     await expect(assist).toBeChecked();
     await observer.getByTestId("add-goal").click();
     await expect(observer.locator("#goal-scorer")).toHaveValue("");

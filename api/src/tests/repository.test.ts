@@ -26,7 +26,7 @@ import {
   TransactWriteItemsCommand,
 } from "@aws-sdk/client-dynamodb";
 import {
-  activeSeconds, clockVersion, validClockHolds,
+  activeSeconds, clockVersion, MAX_CLOCK_HOLDS, validClockHolds,
   createDefaultThirdTimerSegments,
   DEFAULT_THIRD_LENGTH_MINUTES,
   formatThirdDisplayTime,
@@ -7094,6 +7094,26 @@ test("repository undo-last rejects when strongly read goal-state latest is stale
     "goal-state-1",
     "goal-state-2",
   ]);
+});
+
+test("a full pause history still permits resume and end of third", async () => {
+  const { repository, client } = createRepositoryHarness();
+  const input = { gameId: "game-1", third: 1 as const };
+  await setupScoringGame(repository);
+  await repository.startGameThird(input);
+  const item = client.readItem("GAME#game-1", "METADATA")!;
+  const game = JSON.parse(item.data!.S!);
+  const first = game.thirds[0];
+  first.holds = Array.from({ length: MAX_CLOCK_HOLDS }, (_, index) => ({
+    pausedAt: first.startedAt, resumedAt: index === MAX_CLOCK_HOLDS - 1 ? null : first.startedAt,
+  }));
+  client.seedItem({ ...item, data: { S: JSON.stringify(game) } });
+  const limit = { ...input, expectedVersion: MAX_CLOCK_HOLDS * 2 };
+  await repository.changeRunningThird({ ...input, expectedVersion: limit.expectedVersion - 1 }, "resume");
+  await assert.rejects(repository.changeRunningThird(limit, "pause"), /pause limit/);
+  const ended = await repository.finishGameThird(limit);
+  assert.ok(ended?.thirds[0].finishedAt);
+  assert.equal(ended.thirds[0].holds?.length, MAX_CLOCK_HOLDS);
 });
 
 test("explicit clock and live goal contention retries the fenced command without duplicating writes", async () => {
