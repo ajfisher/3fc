@@ -7169,7 +7169,7 @@
         const timeline = goals ? decodeGoalTimeline(goals.timeline) : null;
         if ((!rosterOnly && (!refreshGameValid(game) || !teams.length ||
             goals.scoreboard.teams.some((team) => team.gameId && team.gameId !== gameId) || timeline === null)) ||
-          (roster && !refreshRosterValid(roster))) throw new Error("Invalid game read");
+          ((full || reconcile) && !refreshRosterValid(roster))) throw new Error("Invalid game read");
         // Every batch, including the five-second lightweight reads, verifies
         // identity immediately before synchronous apply. Independent cookie
         // requests are not an atomic session snapshot; do not claim otherwise.
