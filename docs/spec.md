@@ -174,6 +174,19 @@ and the claim transaction continue to enforce revocation, replacement, issuer
 permission and identity revision. The session response excludes the internal
 invitation binding.
 
+Organisers may also send an email invitation for a specific player. Email and
+private share links use the same active-invitation pointer. Sending to a new
+address or changing the delivery mode replaces the current invitation. An
+explicit resend to the original address preserves the existing expiry. Email
+mode reserves its request ID before delivery, restricts acceptance to the
+invited account and returns only expiry, invitation metadata and delivery
+status to the organiser. If delivery is uncertain, a retry reports that
+outcome instead of sending a second copy. Delivery receipts use existing
+idempotency retention and record the original send result. If another organiser
+replaces an invitation, reopening the panel loads the new state. An email
+already in flight can arrive after replacement, but it cannot complete sign-in
+or link the player after the server observes the replacement.
+
 ## 8. Timer + thirds
 
 - Thirds reset each period; timer runs into stoppage; explicit Finish Third.

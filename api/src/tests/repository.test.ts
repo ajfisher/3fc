@@ -4,8 +4,9 @@ import { HomeLeagueCoverageRunner } from "../data/home-league-coverage.js";
 import { homeAccountPk, homeLeagueSk, homeLeagueLookupPut } from "../data/home-league-lookup.js";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { hashPlayerProofSecret, PlayerProofError } from "../auth/player-proof.js";
+import { magicLinkSubjectForEmail, type MagicLinkStartOptions } from "../auth/magic-link.js";
 import { PlayerIdentityPlanner, PlayerIdentityError, identityItem, boundedIdentityTransaction, identityCondition,
   validateIdentity, identityDirectorySk, identitySeasonKey, identityTombstoneSk, identityGameSk } from "../data/player-identity.js";
 import { PlayerIdentityMigration, type IdentityMigrationManifest } from "../data/player-identity-migration.js";
@@ -1932,6 +1933,98 @@ test("player proof: local and Lambda routes pair account display with confirmati
     }
   }
 });
+
+for (const adapter of ["local", "lambda"]) {
+  test(`directed player invite reserves delivery and binds the exact email through ${adapter}`, async () => {
+    const { repository, game } = await proofHarness();
+    await repository.createAndLinkGamePlayer({ gameId: game.gameId, playerId: "invited-player", nickname: "Xavier" });
+    const playerId = "invited-player";
+    const route = "/v1/player-proofs/invitation";
+    const rawQueryString = `gameId=${game.gameId}&playerId=${playerId}`;
+    const email = "player@example.com";
+    const subject = magicLinkSubjectForEmail(email);
+    const organiser = { sessionId: "organiser", subject: "organiser", email: "organiser@example.com", createdAt: "", expiresAt: "" };
+    const visitor = { ...organiser, subject: "visitor" };
+    const sent: Array<{ email: string; options?: MagicLinkStartOptions }> = [];
+    let deliveryStarted!: () => void;
+    let finishDelivery!: () => void;
+    const started = new Promise<void>(resolve => { deliveryStarted = resolve; });
+    const delivery = new Promise<void>(resolve => { finishDelivery = resolve; });
+    const magic = {
+      async revokeSession() {},
+      async getSession(id: string) { return id === "organiser" ? organiser : visitor; },
+      async start(recipient: string, options?: MagicLinkStartOptions) {
+        sent.push({ email: recipient, options });
+        if (sent.length === 1) {
+          deliveryStarted();
+          await delivery;
+          throw new Error("simulated delivery response loss");
+        }
+        return { email: recipient, expiresAt: "", messageId: null };
+      },
+      async complete(): Promise<never> { throw new Error("Unexpected auth completion"); },
+    };
+    const limiter = { async consumeMagicLinkStart() { return { allowed: true as const }; } };
+    const handler = createLambdaCoreHandler({ repository, magicLinkService: magic, magicLinkRateLimiter: limiter,
+      sessionCookieName: "threefc_session", sessionCookieSecure: true, appBaseUrl: "https://qa.3fc.football",
+      corsAllowedOrigins: ["https://qa.3fc.football"] });
+    async function request(body: object, who = organiser, origin = "https://qa.3fc.football") {
+      const headers = { ...(origin ? { origin } : {}), cookie: `threefc_session=${who.sessionId}` };
+      if (adapter === "lambda") {
+        const response = await handler({ rawPath: route, rawQueryString, body: JSON.stringify(body), headers,
+          requestContext: { http: { method: "POST", path: route, sourceIp: "127.0.0.1" } } });
+        return { status: response.statusCode, payload: JSON.parse(response.body), headers: response.headers };
+      }
+      const result = { status: 0, payload: {} as any, headers: {} as Record<string, string> };
+      const incoming = { headers, socket: { remoteAddress: "127.0.0.1" },
+        async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify(body)); } } as unknown as IncomingMessage;
+      const response = { setHeader(name: string, value: string) { result.headers[name] = value; },
+        writeHead(status: number, values: Record<string, string>) { result.status = status; Object.assign(result.headers, values); },
+        end(value: string) { result.payload = JSON.parse(value); } } as unknown as ServerResponse;
+      await handleLocalPlayerProofRoute({ method: "POST", route, rawQueryString, session: who,
+        request: incoming, response, playerRepository: repository, emailServices: { repository, magic, limiter } });
+      return result;
+    }
+    const initial = { email: "Player@example.com", requestId: randomUUID(), replacesProofId: null };
+    assert.equal((await request(initial, organiser, "")).status, 403);
+    assert.equal((await request(initial, { ...visitor, sessionId: "visitor" })).status, 403);
+    assert.equal(sent.length, 0);
+    const pending = request(initial);
+    await Promise.race([started, pending.then(() => { throw new Error("Delivery did not start"); })]);
+    try {
+      const concurrent = await request({ ...initial, email });
+      assert.equal(concurrent.status, 409);
+      assert.equal(concurrent.payload.error, "idempotency_in_progress");
+      assert.equal(sent.length, 1);
+    } finally { finishDelivery(); }
+    const first = await pending;
+    assert.equal(first.status, 202);
+    assert.equal(first.payload.delivery, "unknown");
+    assert.equal(first.payload.invitation.mode, "email");
+    assert.equal(first.headers["cache-control"], "no-store");
+    const proofId: string = first.payload.invitation.proofId;
+    assert.deepEqual((await request({ ...initial, email })).payload, first.payload);
+    assert.equal((await request({ ...initial, email: "new@example.com" })).status, 409);
+    assert.equal((await request({ email: "new@example.com", requestId: randomUUID(), resendProofId: proofId })).payload.code, "player_claim_email_changed");
+    assert.equal(sent.length, 1);
+    const resent = await request({ email, requestId: randomUUID(), resendProofId: proofId });
+    assert.equal(resent.status, 200);
+    assert.deepEqual(resent.payload.invitation, first.payload.invitation);
+    assert.deepEqual(sent.map(message => message.email), [email, email]);
+    const continuation = sent[1].options?.playerClaim;
+    assert(continuation);
+    assert.equal(JSON.stringify(resent.payload).includes(continuation.verifier), false);
+    assert.equal(JSON.stringify(resent.payload).includes(email), false);
+    await assert.rejects(repository.previewPlayerProof({ ...continuation, userId: "organiser", sessionId: "other" }), PlayerProofError);
+    const context = { ...continuation, userId: subject, sessionId: "signed-in-recipient" };
+    const preview = await repository.previewPlayerProof(context);
+    assert.equal(preview.player.playerId, playerId);
+    assert.equal((await repository.getPlayer(playerId))?.claimedByUserId, null);
+    await repository.claimPlayer({ playerId, userId: subject, sessionId: context.sessionId,
+      proof: { ...continuation, confirmation: preview.confirmation } });
+    assert.equal((await repository.getPlayer(playerId))?.claimedByUserId, subject);
+  });
+}
 
 test("repository complete roster reads follow scoped continuation through empty pages without changing ordinary reads", async () => {
   const stamp = "2026-09-08T10:00:00.000Z";

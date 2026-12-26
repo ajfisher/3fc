@@ -173,7 +173,7 @@ const ENTITY_TYPE = {
 type EntityType = (typeof ENTITY_TYPE)[keyof typeof ENTITY_TYPE];
 
 type Item = Record<string, AttributeValue>;
-type PlayerInvitationTarget = { playerId: string; userIds: readonly string[] } &
+export type PlayerInvitationTarget = { playerId: string; userIds: readonly string[] } &
   ({ scope?: "game"; gameId: string; leagueId?: never } | { scope: "league"; leagueId: string; gameId?: never });
 
 interface Clock {
@@ -3815,6 +3815,9 @@ export class ThreeFcRepository {
       if (proof.issuerAclUserId !== null || proof.replacesProofId !== null) return invalid();
     } else if (!text(proof.issuerAclUserId) ||
         (proof.replacesProofId !== null && (!text(proof.replacesProofId) || !PROOF_ID_PATTERN.test(proof.replacesProofId)))) return invalid();
+    if (proof.recipientSubject !== undefined &&
+        (proof.kind !== "invitation" || typeof proof.recipientSubject !== "string" ||
+          !/^magic-link:[A-Za-z0-9_-]{43}$/.test(proof.recipientSubject))) return invalid();
     if (proof.identityRootId !== undefined || proof.identityVersion !== undefined) {
       if (!text(proof.identityRootId) || !Number.isSafeInteger(proof.identityVersion) || proof.identityVersion! < 0) return invalid();
     }
@@ -3823,6 +3826,7 @@ export class ThreeFcRepository {
       // Receipt recovery ignores elapsed expiry, not malformed identity data.
       if (!text(proof.consumedByUserId) || !player || typeof player !== "object" ||
           player.playerId !== proof.playerId || player.claimedByUserId !== proof.consumedByUserId ||
+          (proof.recipientSubject !== undefined && proof.recipientSubject !== proof.consumedByUserId) ||
           !text(player.nickname) || !date(player.createdAt) || !date(player.updatedAt)) return invalid();
     } else if (proof.consumedByUserId !== null || proof.committedPlayer !== null) return invalid();
     return proof as PlayerProofRecord;
@@ -3854,11 +3858,18 @@ export class ThreeFcRepository {
 
   async validatePlayerClaimMail(credential: PlayerProofAuthority, userId: string): Promise<PlayerProofCreation & PlayerProofMetadata> {
     const { proof } = await this.readProof(credential);
+    this.requireEmailProofAccount(proof, credential, userId);
     if (Date.parse(proof.expiresAt) <= Date.parse(this.clock.now())) {
       throw new PlayerProofError("claim_proof_unavailable", 409, "This profile invitation has expired.");
     }
     if (proof.state !== "consumed" || proof.consumedByUserId !== userId) await this.readProofContext(proof);
     return { proofId: proof.proofId, verifier: proof.verifier, expiresAt: proof.expiresAt };
+  }
+
+  private requireEmailProofAccount(proof: PlayerProofRecord, authority: PlayerProofAuthority, userId: string): void {
+    if (proof.recipientSubject && ("secret" in authority || proof.recipientSubject !== userId)) {
+      throw new PlayerProofError("claim_proof_required", 403, "Open the invitation email with the invited account.");
+    }
   }
 
   private async readProofContext(proof: PlayerProofRecord): Promise<{
@@ -3978,6 +3989,23 @@ export class ThreeFcRepository {
   async createPlayerInvitation(input: PlayerProofCreation & PlayerInvitationTarget & {
     replacesProofId?: string | null;
   }): Promise<PlayerProofMetadata> {
+    return this.issuePlayerInvitation(input);
+  }
+
+  async createEmailPlayerInvitation(input: PlayerInvitationTarget & {
+    proofId: string; recipientSubject: string; replacesProofId?: string | null;
+  }): Promise<PlayerProofMetadata> {
+    if (!/^magic-link:[A-Za-z0-9_-]{43}$/.test(input.recipientSubject)) {
+      throw new PlayerProofError("invalid_claim_proof", 400, "Invalid email invitation.");
+    }
+    // No browser or organiser receives a credential for a directed invitation.
+    const verifier = randomBytes(32).toString("hex");
+    return this.issuePlayerInvitation({ ...input, verifier });
+  }
+
+  private async issuePlayerInvitation(input: PlayerProofCreation & PlayerInvitationTarget & {
+    replacesProofId?: string | null; recipientSubject?: string;
+  }): Promise<PlayerProofMetadata> {
     requirePlayerClaimEnabled(this.playerClaimMode);
     this.validateProofCreation(input);
     const context = await this.invitationAuthority(input);
@@ -3990,7 +4018,7 @@ export class ThreeFcRepository {
           proof.playerId === input.playerId && proof.gameId === (input.gameId ?? null) && (proof.scope ?? "game") === (input.scope ?? "game") && proof.leagueId === league.leagueId &&
           proof.issuerAclUserId !== null && input.userIds.includes(proof.issuerAclUserId) &&
           proof.replacesProofId === (input.replacesProofId ?? null) &&
-          secureEqual(proof.verifier, input.verifier)) return this.replayPlayerInvitation(existing);
+          this.matchesInvitationRecipient(proof, input)) return this.replayPlayerInvitation(existing);
       throw new PlayerProofError("claim_request_changed", 409, "This profile-link request changed. Start a new request.");
     }
     if ((context.player.data as PlayerRecord).claimedByUserId !== null) {
@@ -4013,6 +4041,7 @@ export class ThreeFcRepository {
     const now = this.clock.now();
     const proof: PlayerProofRecord = {
       proofId: input.proofId, verifier: input.verifier, kind: "invitation", playerId: input.playerId,
+      ...(input.recipientSubject ? { recipientSubject: input.recipientSubject } : {}),
       ...(input.scope === "league" ? { scope: "league" as const } : {}),
       gameId: input.gameId ?? null, leagueId: league.leagueId, leagueName: league.name,
       playerRevision: this.playerRevision(context.player), issuerAclUserId,
@@ -4047,13 +4076,33 @@ export class ThreeFcRepository {
           (data.scope ?? "game") === (input.scope ?? "game") && data.leagueId === league.leagueId &&
           data.issuerAclUserId !== null && input.userIds.includes(data.issuerAclUserId) &&
           data.replacesProofId === (input.replacesProofId ?? null) &&
-          secureEqual(data.verifier, input.verifier)) return this.replayPlayerInvitation(replay);
+          this.matchesInvitationRecipient(data, input)) return this.replayPlayerInvitation(replay);
       throw new PlayerProofError("claim_invite_changed", 409, "The player or organiser access changed. Check the player before trying again.");
     }
     return this.proofMetadata(proof);
   }
 
-  async getPlayerInvitation(input: PlayerInvitationTarget): Promise<(PlayerProofMetadata & { state: string }) | null> {
+  private matchesInvitationRecipient(proof: PlayerProofRecord, input: PlayerProofCreation & { recipientSubject?: string }): boolean {
+    return proof.recipientSubject === input.recipientSubject &&
+      (input.recipientSubject !== undefined || secureEqual(proof.verifier, input.verifier));
+  }
+
+  async getEmailPlayerInvitation(input: PlayerInvitationTarget & { proofId: string; recipientSubject: string }) {
+    const invitation = await this.getPlayerInvitation(input);
+    if (invitation?.proofId !== input.proofId || invitation.state !== "pending" || invitation.mode !== "email") {
+      throw new PlayerProofError("claim_invite_changed", 409, "This invitation has changed. Open the player again.");
+    }
+    const stored = await this.getEntity(this.playerProofKey(input.proofId), metadataSk(), { consistentRead: true });
+    if (!stored) throw new PlayerProofError("claim_invite_changed", 409, "This invitation has changed. Open the player again.");
+    const proof = this.storedPlayerProof(stored);
+    if (proof.recipientSubject !== input.recipientSubject) {
+      throw new PlayerProofError("player_claim_email_changed", 409, "Use the original email address or replace the invitation.");
+    }
+    await this.readProofContext(proof);
+    return { invitation, continuation: { ...this.proofMetadata(proof), verifier: proof.verifier } };
+  }
+
+  async getPlayerInvitation(input: PlayerInvitationTarget): Promise<(PlayerProofMetadata & { state: string; mode?: "email" }) | null> {
     const context = await this.invitationAuthority(input);
     const pointer = await this.getEntity(playerPk(input.playerId), "CLAIM_INVITATION", { consistentRead: true });
     const pointerLeagueId = (pointer?.data as { leagueId?: string } | undefined)?.leagueId;
@@ -4073,7 +4122,8 @@ export class ThreeFcRepository {
     if (proof.leagueId !== (context.league.data as LeagueRecord).leagueId || proof.playerId !== input.playerId || proof.kind !== "invitation") {
       throw new PlayerProofError("claim_invite_unavailable", 404, "This profile link is not available here.");
     }
-    return { ...this.proofMetadata(proof), state: proof.state === "pending" && Date.parse(proof.expiresAt) <= Date.parse(this.clock.now()) ? "expired" : proof.state };
+    return { ...this.proofMetadata(proof), ...(proof.recipientSubject ? { mode: "email" as const } : {}),
+      state: proof.state === "pending" && Date.parse(proof.expiresAt) <= Date.parse(this.clock.now()) ? "expired" : proof.state };
   }
 
   async revokePlayerInvitation(input: PlayerInvitationTarget & { proofId: string }): Promise<void> {
@@ -4116,6 +4166,7 @@ export class ThreeFcRepository {
     requireNonEmpty("userId", input.userId);
     requireNonEmpty("sessionId", input.sessionId);
     const { proof } = await this.readProof(input);
+    this.requireEmailProofAccount(proof, input, input.userId);
     let player: Pick<PlayerRecord, "playerId" | "nickname">;
     if (proof.state === "consumed") {
       if (proof.consumedByUserId !== input.userId || !proof.committedPlayer) {
@@ -4138,6 +4189,7 @@ export class ThreeFcRepository {
     requireNonEmpty("sessionId", input.sessionId ?? "");
     const credential = input.proof!;
     const { stored, proof } = await this.readProof(credential);
+    this.requireEmailProofAccount(proof, credential, input.userId);
     if (proof.playerId !== input.playerId) throw new PlayerProofError("invalid_claim_proof", 400, "This link is for a different player.");
     verifyPlayerConfirmation({ sessionId: input.sessionId!, userId: input.userId, proofId: proof.proofId,
       revision: proof.playerRevision }, credential.confirmation, Date.parse(this.clock.now()));

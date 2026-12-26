@@ -883,7 +883,8 @@ paths:
       summary: Create or replace a private league player profile invitation
       operationId: createLeaguePlayerInvitation
       description: >-
-        Requires league organiser authority. Uses the existing seven-day proof lifecycle, root revision and expected previous proof ID. Receives only a verifier; the browser retains the secret in the private fragment link. Opening and signing in do not consume it; the recipient explicitly confirms linking through the shared preview/claim endpoints. Does not change league permissions. Responses are no-store and no-referrer.
+        Requires league organiser authority and uses the same seven-day lifecycle, expected predecessor, request-idempotent email and private claim flow as the game invitation endpoint.
+        Responses are no-store and no-referrer.
       parameters:
         - $ref: "#/components/parameters/DirectoryLeagueId"
         - $ref: "#/components/parameters/DirectoryPlayerId"
@@ -899,7 +900,23 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/CreatedLeaguePlayerInvitationResponse"
+                oneOf:
+                  - $ref: "#/components/schemas/CreatedLeaguePlayerInvitationResponse"
+                  - $ref: "#/components/schemas/PlayerEmailDeliveryResponse"
+        "200":
+          description: Same-address resend sent
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlayerEmailDeliveryResponse"
+        "202":
+          description: Invitation retained, email delivery unconfirmed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlayerEmailDeliveryResponse"
+        "429":
+          description: Email rate limit exceeded. Retry-After gives the wait in seconds.
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -2050,7 +2067,7 @@ paths:
     post:
       summary: Create or replace a private profile-link invitation
       operationId: createPlayerInvitationByQuery
-      description: Opaque identifiers are decoded exactly once from the exact required query fields; duplicate, extra or malformed fields are rejected. League organisers only. The client retains the random secret and submits its SHA-256 verifier. Creation is idempotent by proofId and exact inputs. Replacement must name the current predecessor proofId; a stale predecessor conflicts. Invites expire seven days after the persisted creation instant. No email is sent. All responses are no-store and no-referrer.
+      description: League organisers only. Exact query identifiers are decoded once. Create or replace a share link, or send an email invitation to a specific address. Email requires a trusted Origin and uses requestId for delivery idempotency. A resend preserves the invitation expiry. All responses are no-store and no-referrer.
       requestBody:
         required: true
         content:
@@ -2059,15 +2076,27 @@ paths:
               $ref: "#/components/schemas/CreatePlayerInvitationRequest"
       responses:
         "201":
-          description: Persisted invitation metadata, also returned for an exact retry while the invitation remains pending, current and valid. Consumed, revoked, replaced or expired invitation retries return 409.
+          description: Private share invite created or email invitation sent
           content:
             application/json:
               schema:
-                type: object
-                required: [invitation]
-                properties:
-                  invitation:
-                    $ref: "#/components/schemas/PlayerProofMetadata"
+                oneOf:
+                  - $ref: "#/components/schemas/CreatedLeaguePlayerInvitationResponse"
+                  - $ref: "#/components/schemas/PlayerEmailDeliveryResponse"
+        "200":
+          description: Same-address resend sent
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlayerEmailDeliveryResponse"
+        "202":
+          description: Invitation retained, email delivery unconfirmed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlayerEmailDeliveryResponse"
+        "429":
+          description: Email rate limit exceeded. Retry-After gives the wait in seconds.
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -2245,7 +2274,7 @@ paths:
     post:
       summary: Create or replace a private profile-link invitation
       operationId: createPlayerInvitation
-      description: League organisers only. The client retains the random secret and submits its SHA-256 verifier. Creation is idempotent by proofId and exact inputs. Replacement must name the current predecessor proofId; a stale predecessor conflicts. Invites expire seven days after the persisted creation instant. No email is sent. All responses are no-store and no-referrer.
+      description: League organisers only. Create or replace a share link, or send an email invitation to a specific address. Email requires a trusted Origin and uses requestId for delivery idempotency. A resend preserves the invitation expiry. All responses are no-store and no-referrer.
       requestBody:
         required: true
         content:
@@ -2254,15 +2283,27 @@ paths:
               $ref: "#/components/schemas/CreatePlayerInvitationRequest"
       responses:
         "201":
-          description: Persisted invitation metadata, also returned for an exact retry while the invitation remains pending, current and valid. Consumed, revoked, replaced or expired invitation retries return 409.
+          description: Private share invite created or email invitation sent
           content:
             application/json:
               schema:
-                type: object
-                required: [invitation]
-                properties:
-                  invitation:
-                    $ref: "#/components/schemas/PlayerProofMetadata"
+                oneOf:
+                  - $ref: "#/components/schemas/CreatedLeaguePlayerInvitationResponse"
+                  - $ref: "#/components/schemas/PlayerEmailDeliveryResponse"
+        "200":
+          description: Same-address resend sent
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlayerEmailDeliveryResponse"
+        "202":
+          description: Invitation retained, email delivery unconfirmed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlayerEmailDeliveryResponse"
+        "429":
+          description: Email rate limit exceeded. Retry-After gives the wait in seconds.
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -3705,9 +3746,17 @@ components:
             - { type: "null" }
     CreatedLeaguePlayerInvitationResponse:
       type: object
+      additionalProperties: false
       required: [invitation]
       properties:
         invitation: { $ref: "#/components/schemas/PlayerProofMetadata" }
+    PlayerEmailDeliveryResponse:
+      type: object
+      additionalProperties: false
+      required: [invitation, delivery]
+      properties:
+        invitation: { $ref: "#/components/schemas/PlayerInvitationMetadata" }
+        delivery: { type: string, enum: [sent, unknown] }
     RevokeLeaguePlayerInvitationRequest:
       type: object
       additionalProperties: false
@@ -3863,6 +3912,22 @@ components:
         proofId: { type: string, pattern: "^[A-Za-z0-9_-]{20,64}$" }
         secret: { type: string, pattern: "^[A-Za-z0-9_-]{43}$" }
     CreatePlayerInvitationRequest:
+      oneOf:
+        - $ref: "#/components/schemas/CreateSharePlayerInvitationRequest"
+        - $ref: "#/components/schemas/EmailPlayerInvitationRequest"
+    EmailPlayerInvitationRequest:
+      type: object
+      additionalProperties: false
+      required: [email, requestId]
+      properties:
+        email: { type: string, format: email, maxLength: 254 }
+        requestId: { type: string, format: uuid }
+        replacesProofId: { type: [string, "null"], pattern: "^[A-Za-z0-9_-]{20,64}$" }
+        resendProofId: { type: string, pattern: "^[A-Za-z0-9_-]{20,64}$" }
+      oneOf:
+        - required: [replacesProofId]
+        - required: [resendProofId]
+    CreateSharePlayerInvitationRequest:
       type: object
       additionalProperties: false
       required: [proofId, verifier]
@@ -3885,6 +3950,7 @@ components:
           required: [state]
           properties:
             state: { type: string, enum: [pending, revoked, consumed, expired] }
+            mode: { type: string, const: email }
     PlayerProofPreviewResponse:
       type: object
       required: [preview, account]

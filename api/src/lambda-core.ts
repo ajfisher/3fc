@@ -10,8 +10,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import { SESv2Client, SendEmailCommand } from "@aws-sdk/client-sesv2";
 import { handlePlayerProofRoute, isPlayerProofRoute, type PlayerProofRepository } from "./player-proof-routes.js";
-import { CLAIM_AUTH_HEADERS, claimMailError, playerClaimStartOptions, publicAuthSession, readClaimCookie, resendPlayerClaim,
-  RESEND_PLAYER_CLAIM, validateCompletedClaim } from "./player-claim-auth.js";
+import { CLAIM_AUTH_HEADERS, claimMailError, directedInvitation, playerClaimStartOptions, publicAuthSession, readClaimCookie, resendPlayerClaim,
+  DIRECTED_INVITATION_OPERATION, RESEND_PLAYER_CLAIM, validateCompletedClaim, type EmailInvitationRepository } from "./player-claim-auth.js";
 import { handlePlayerDirectoryRoute, isPlayerDirectoryRoute, type PlayerDirectoryRepository } from "./player-directory-routes.js";
 import { handlePlayerConsolidationRoute, isPlayerConsolidationRoute, type PlayerConsolidationRepository } from "./player-consolidation-routes.js";
 import { handleOwnedPlayerJoinRoute, isOwnedPlayerJoinRoute, type OwnedPlayerJoinRepository } from "./owned-player-join-routes.js";
@@ -33,6 +33,7 @@ import { authorizeProtectedMutation } from "./auth/acl.js";
 import {
   buildCorsHeaders,
   getCookieValue,
+  isOriginAllowed,
   isMagicLinkStartOriginPermitted,
   isStateChangeOriginPermitted,
   parseAllowedOrigins,
@@ -187,7 +188,7 @@ interface RepositoryGameRecord {
   updatedAt: string;
 }
 
-interface RepositoryContract extends Omit<PlayerProofRepository, "getPlayer" | "claimPlayer">, Partial<Pick<ThreeFcRepository, "validatePlayerClaimMail">>, PlayerDirectoryRepository, PlayerConsolidationRepository, OwnedPlayerJoinRepository, PlayerProfileRepository, OwnerPlayerProfileRepository, PlayerPortraitRepository,
+interface RepositoryContract extends Omit<PlayerProofRepository, "getPlayer" | "claimPlayer">, EmailInvitationRepository, Partial<Pick<ThreeFcRepository, "validatePlayerClaimMail">>, PlayerDirectoryRepository, PlayerConsolidationRepository, OwnedPlayerJoinRepository, PlayerProfileRepository, OwnerPlayerProfileRepository, PlayerPortraitRepository,
   Pick<ThreeFcRepository, "getPlayerView" | "getPlayerViews"> {
   listHomeLeagues?(input: { userIds: readonly string[]; cursor?: string }): Promise<HomeLeaguePage | null>;
   listLeaguesForUser(userId: string): Promise<
@@ -5331,10 +5332,30 @@ export function createLambdaCoreHandler(dependencies: CoreHandlerDependencies) {
           let body: unknown = {};
           try { if (method !== "GET") body = parseJsonBody(event); }
           catch { status = 400; return badRequest(origin, dependencies.corsAllowedOrigins, "Request body must be valid JSON."); }
-          const result = await handlePlayerProofRoute({ method, route, body, rawQueryString: event.rawQueryString ?? "", session, repository: dependencies.repository });
+          const result = await handlePlayerProofRoute({ method, route, body, rawQueryString: event.rawQueryString ?? "", session,
+            repository: dependencies.repository, emailInvitation: async (context, request) => {
+              if (!isOriginAllowed(origin, dependencies.corsAllowedOrigins)) {
+                return { statusCode: 403, payload: { code: "forbidden_origin" } };
+              }
+              const email = directedInvitation({ context, request, issuer: sessionSubject(session), clientIp,
+                repository: dependencies.repository, magic: dependencies.magicLinkService, limiter: dependencies.magicLinkRateLimiter });
+              const build = (result: Awaited<ReturnType<typeof email.send>>) =>
+                createJsonResponse(result.statusCode, result.payload, result.headers ?? {});
+              const response = await executeReservedIdempotentMutation({
+                repository: dependencies.repository, idempotencyKey: request.requestId, sessionEmail: session.email,
+                method, route: DIRECTED_INVITATION_OPERATION, requestPayload: email.requestPayload, origin, allowedOrigins: dependencies.corsAllowedOrigins,
+                recoverStartedExternalSideEffect: async () => {
+                  const recovered = await email.recover();
+                  return recovered ? build(recovered) : null;
+                },
+                execute: async ({ markExternalSideEffectStarted }) => build(await email.send(markExternalSideEffectStarted)),
+              });
+              return { statusCode: response.statusCode, payload: parseStoredIdempotencyResponseBody(response.body), headers: response.headers };
+            } });
           status = result.statusCode;
           return createJsonResponse(status, result.payload, {
             ...buildCorsHeaders(origin, dependencies.corsAllowedOrigins),
+            ...result.headers,
             "cache-control": "no-store", "referrer-policy": "no-referrer",
           });
         }

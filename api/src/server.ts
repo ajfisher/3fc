@@ -10,8 +10,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { URL, pathToFileURL } from "node:url";
 
 import { handlePlayerProofRoute, isPlayerProofRoute, type PlayerProofRepository } from "./player-proof-routes.js";
-import { CLAIM_AUTH_HEADERS, claimMailError, playerClaimStartOptions, publicAuthSession, readClaimCookie, resendPlayerClaim,
-  RESEND_PLAYER_CLAIM, validateCompletedClaim } from "./player-claim-auth.js";
+import { CLAIM_AUTH_HEADERS, claimMailError, directedInvitation, playerClaimStartOptions, publicAuthSession, readClaimCookie, resendPlayerClaim,
+  DIRECTED_INVITATION_OPERATION, RESEND_PLAYER_CLAIM, validateCompletedClaim, type EmailInvitationRepository } from "./player-claim-auth.js";
 import { handlePlayerDirectoryRoute, isPlayerDirectoryRoute, type PlayerDirectoryRepository } from "./player-directory-routes.js";
 import { handlePlayerConsolidationRoute, isPlayerConsolidationRoute, type PlayerConsolidationRepository } from "./player-consolidation-routes.js";
 import { handleOwnedPlayerJoinRoute, isOwnedPlayerJoinRoute, type OwnedPlayerJoinRepository } from "./owned-player-join-routes.js";
@@ -50,6 +50,7 @@ import {
 import {
   buildCorsHeaders,
   getCookieValue,
+  isOriginAllowed,
   isMagicLinkStartOriginPermitted,
   isStateChangeOriginPermitted,
   parseAllowedOrigins,
@@ -1719,6 +1720,7 @@ async function executeIdempotentMutation(input: {
 async function executeReservedIdempotentMutation(input: {
   request: IncomingMessage;
   response: ServerResponse;
+  idempotencyKey?: string;
   sessionEmail: string;
   method: string;
   route: string;
@@ -1738,10 +1740,10 @@ async function executeReservedIdempotentMutation(input: {
   if (!repositoryClient.completeIdempotencyRecord || !repositoryClient.deleteIdempotencyRecord) {
     throw new Error("Reserved idempotency mutations require idempotency completion and deletion support.");
   }
-  const completeIdempotencyRecord = repositoryClient.completeIdempotencyRecord;
-  const deleteIdempotencyRecord = repositoryClient.deleteIdempotencyRecord;
+  const completeIdempotencyRecord = repositoryClient.completeIdempotencyRecord.bind(repositoryClient);
+  const deleteIdempotencyRecord = repositoryClient.deleteIdempotencyRecord.bind(repositoryClient);
 
-  const idempotencyKeyRaw = readHeaderValue(input.request, "idempotency-key");
+  const idempotencyKeyRaw = input.idempotencyKey ?? readHeaderValue(input.request, "idempotency-key");
 
   if (!idempotencyKeyRaw) {
     const mutation = await input.execute({
@@ -1962,6 +1964,7 @@ async function waitForIdempotencyRecord(): Promise<void> {
 async function replayStoredIdempotencyMutation(input: {
   request: IncomingMessage;
   response: ServerResponse;
+  idempotencyKey?: string;
   sessionEmail: string;
   method: string;
   route: string;
@@ -1969,7 +1972,7 @@ async function replayStoredIdempotencyMutation(input: {
   repositoryClient?: LocalIdempotencyRepository;
 }): Promise<number | null> {
   const repositoryClient = input.repositoryClient ?? repository;
-  const idempotencyKeyRaw = readHeaderValue(input.request, "idempotency-key");
+  const idempotencyKeyRaw = input.idempotencyKey ?? readHeaderValue(input.request, "idempotency-key");
   if (!idempotencyKeyRaw) {
     return null;
   }
@@ -3023,6 +3026,8 @@ export async function handleLocalJoinPlayerContextRoute(input: {
 export async function handleLocalPlayerProofRoute(input: {
   request: IncomingMessage; response: ServerResponse; method: string; route: string;
   rawQueryString?: string; session: AuthSessionRecord | null; playerRepository?: PlayerProofRepository;
+  emailServices?: { repository: LocalIdempotencyRepository & EmailInvitationRepository;
+    magic: Pick<MagicLinkService, "start">; limiter: Pick<AuthRateLimiter, "consumeMagicLinkStart"> };
 }): Promise<number> {
   const headers = { "cache-control": "no-store", "referrer-policy": "no-referrer" };
   let body: unknown = {};
@@ -3031,8 +3036,27 @@ export async function handleLocalPlayerProofRoute(input: {
     sendJsonWithCors(input.request, input.response, 400, { error: "bad_request", message: "Request body must be valid JSON." }, headers);
     return 400;
   }
-  const result = await handlePlayerProofRoute({ ...input, body, repository: input.playerRepository ?? repository });
-  sendJsonWithCors(input.request, input.response, result.statusCode, result.payload, headers);
+  let sentEmailResponse = false;
+  const result = await handlePlayerProofRoute({ ...input, body, repository: input.playerRepository ?? repository,
+    emailInvitation: async (context, request) => {
+      if (!isOriginAllowed(input.request.headers.origin, CORS_ALLOWED_ORIGINS)) {
+        return { statusCode: 403, payload: { code: "forbidden_origin" } };
+      }
+      const session = input.session!;
+      const services = input.emailServices ?? { repository, magic: magicLinkService, limiter: magicLinkRateLimiter };
+      const email = directedInvitation({ context, request, issuer: sessionSubject(session),
+        clientIp: getClientIp(input.request), ...services });
+      for (const [name, value] of Object.entries(headers)) input.response.setHeader(name, value);
+      const statusCode = await executeReservedIdempotentMutation({ ...input, idempotencyKey: request.requestId,
+        sessionEmail: session.email, route: DIRECTED_INVITATION_OPERATION, requestPayload: email.requestPayload,
+        repositoryClient: services.repository,
+        recoverStartedExternalSideEffect: () => email.recover(),
+        execute: ({ markExternalSideEffectStarted }) => email.send(markExternalSideEffectStarted) });
+      sentEmailResponse = true;
+      return { statusCode, payload: {} };
+    } });
+  if (!sentEmailResponse) sendJsonWithCors(input.request, input.response, result.statusCode, result.payload,
+    { ...headers, ...result.headers });
   return result.statusCode;
 }
 

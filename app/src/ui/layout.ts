@@ -244,8 +244,19 @@ export function renderSetupHomePage(apiBaseUrl: string): string {
 function renderPlayerInvitationPanel(): string {
   return `    <section id="player-invitation-panel" data-ui="disclosure-panel" aria-labelledby="player-invitation-title" hidden>
       <h3 id="player-invitation-title" tabindex="-1">Invite to link profile</h3>
-      <p>Anyone with this link can link this player to their account. Share it privately.</p>
       <p id="player-invitation-status" role="status" aria-live="polite" hidden></p>
+      <form data-ui="auth-form" id="player-invitation-email-form" hidden>
+        <div data-ui="field">
+          <label for="player-invitation-email">Player’s email address</label>
+          <input data-ui="input" id="player-invitation-email" type="email" autocomplete="email" maxlength="254" aria-describedby="player-invitation-email-hint" required />
+          <p data-ui="field-hint" id="player-invitation-email-hint">Use the player’s usual 3FC sign-in address if they have one.</p>
+        </div>
+        <div data-ui="button-row">
+          <button data-ui="button-primary" type="submit" id="player-invitation-email-send">Send invitation</button>
+          <button data-ui="button-secondary" type="submit" id="player-invitation-email-replace" hidden>Replace email invitation</button>
+        </div>
+      </form>
+      <p>Anyone with this link can link this player to their account. Share it privately.</p>
       <div data-ui="field" id="player-invitation-link-field" hidden>
         <label for="player-invitation-link">Private profile link</label>
         <input data-ui="input" id="player-invitation-link" type="text" readonly autocomplete="off" />
