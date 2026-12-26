@@ -13,12 +13,12 @@ const origin = "https://qa.3fc.football";
 const expiresAt = new Date(Date.now() + 7 * 86400_000).toISOString();
 const calls: Array<{ path: string; body: any }> = [];
 const response = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, async json() { return body; } });
-const previewResponse = (playerId = "xavier") => response(200, { preview: { proofId, expiresAt,
-  player: { playerId, nickname: "Xavier" }, league: { name: "League" }, confirmation: "bound-confirmation", alreadyLinked: false },
+const previewResponse = (playerId = "xavier", alreadyLinked = false) => response(200, { preview: { proofId, expiresAt,
+  player: { playerId, nickname: "Xavier" }, league: { leagueId: "league+id", name: "League" }, confirmation: "bound-confirmation", alreadyLinked },
   account: { id: "account-A", email: "A@example.com" } });
 const accountPreview = (id: string, email = "same@example.com") => response(200, {
   preview: { proofId, expiresAt, player: { playerId: "xavier", nickname: "Xavier" },
-    league: { name: "League" }, confirmation: `confirmation-${id}`, alreadyLinked: false }, account: { id, email },
+    league: { leagueId: "league", name: "League" }, confirmation: `confirmation-${id}`, alreadyLinked: false }, account: { id, email },
 });
 async function settle() { for (let i = 0; i < 15; i += 1) await new Promise<void>((resolve) => setImmediate(resolve)); }
 
@@ -26,6 +26,8 @@ function page(input: { url: string; html?: string; storage?: Map<string, string>
   fetch?: (path: string, body: any, target: string) => unknown; blockedStorage?: boolean; blockedRemoval?: boolean }) {
   const dom = new JSDOM(input.html ?? renderPlayerLinkPage(origin), { url: input.url, runScripts: "outside-only", pretendToBeVisual: true });
   const storage = input.storage ?? new Map<string, string>();
+  const navigations: string[] = [];
+  Object.defineProperty(dom.window, "__THREEFC_NAVIGATE__", { writable: true, value: (url: string) => navigations.push(url) });
   Object.defineProperty(dom.window, "crypto", { value: webcrypto });
   Object.defineProperty(dom.window, "TextEncoder", { value: TextEncoder });
   Object.defineProperty(dom.window, "sessionStorage", { value: {
@@ -47,15 +49,16 @@ function page(input: { url: string; html?: string; storage?: Map<string, string>
       account: { id: "account-B", email: "account-B@example.com" } });
   } });
   dom.window.eval(script);
-  return { dom, storage, document: dom.window.document, proof: (dom.window as any).ThreeFcPlayerProof };
+  return { dom, storage, navigations, document: dom.window.document, proof: (dom.window as any).ThreeFcPlayerProof };
 }
 
 for (const path of ["/link-player", "/link-player/"]) {
   test(`private player link scrubs ${path}, pairs account display and requires one explicit confirmation`, async (t) => {
     calls.length = 0;
-    const view = page({ url: `${origin}${path}#proofId=${proofId}&secret=${secret}`, fetch: (path) =>
+    const fragment = path.endsWith("/") ? `${proofId}.${secret}` : `proofId=${proofId}&secret=${secret}`;
+    const view = page({ url: `${origin}${path}#${fragment}`, fetch: (path) =>
       path.endsWith("/claim") ? response(200, { player: { playerId: "xavier" }, claim: { claimedByCurrentUser: true } })
-        : response(200, { preview: { proofId, expiresAt, player: { playerId: "xavier", nickname: "Xavier" }, league: { name: "Melbourne 3FC" },
+        : response(200, { preview: { proofId, expiresAt, player: { playerId: "xavier", nickname: "Xavier" }, league: { leagueId: "winter/3fc", name: "Melbourne 3FC" },
           confirmation: "paired-binding", alreadyLinked: false }, account: { id: "account-B", email: "B@example.com" } }),
     });
     t.after(() => view.dom.window.close());
@@ -71,11 +74,22 @@ for (const path of ["/link-player", "/link-player/"]) {
     assert.equal(calls.filter((call) => call.path.endsWith("/claim")).length, 1);
     assert.equal(calls.at(-1)?.body.proof.confirmation, "paired-binding");
     assert.equal(button.hidden, true);
+    assert.deepEqual(view.navigations, ["/player?leagueId=winter%2F3fc&playerId=xavier"]);
     assert.equal(view.document.getElementById("player-link-status")?.textContent, "Player linked to B@example.com.");
     assert.ok(!view.document.documentElement.innerHTML.includes(secret));
     assert.equal(view.document.querySelector('meta[name="referrer"]')?.getAttribute("content"), "no-referrer");
   });
 }
+
+test("an already-linked invitation opens the verified profile without another claim", async (t) => {
+  const view = page({ url: `${origin}/link-player#${proofId}.${secret}`, fetch: (path) => {
+    assert.equal(path, "/v1/player-proofs/preview");
+    return previewResponse("player/retained", true);
+  } });
+  t.after(() => view.dom.window.close());
+  await settle();
+  assert.deepEqual(view.navigations, ["/player?leagueId=league%2Bid&playerId=player%2Fretained"]);
+});
 
 test("private player proof is persisted before use, reused for a retry and purged on sign-out", async (t) => {
   const view = page({ url: `${origin}/sign-in`, html: renderSignInPage(origin, "/setup") });
@@ -249,7 +263,7 @@ test("private player link preserves the exact request after an uncertain accepta
   const attempts: unknown[] = [];
   const view = page({ url: `${origin}/link-player#proofId=${proofId}&secret=${secret}`, fetch: (path, body) => {
     if (path.endsWith("/claim")) { attempts.push(body); throw new Error("response lost"); }
-    return response(200, { preview: { proofId, expiresAt, player: { playerId: "xavier", nickname: "Xavier" }, league: { name: "League" },
+    return response(200, { preview: { proofId, expiresAt, player: { playerId: "xavier", nickname: "Xavier" }, league: { leagueId: "league", name: "League" },
       confirmation: "same-binding", alreadyLinked: false }, account: { id: "account-A", email: "A@example.com" } });
   } });
   t.after(() => view.dom.window.close());
@@ -444,6 +458,7 @@ for (const outcome of ["success", "rejected", "wrong-player", "not-claimed"] as 
         claim: { claimedByCurrentUser: outcome !== "not-claimed" },
       }));
       await settle();
+      assert.equal(view.navigations.length, outcome === "success" ? 1 : 0);
       assert.equal(view.document.activeElement, focus === "outside" ? outside
         : view.document.getElementById(outcome === "success" ? "player-link-status" : outcome === "rejected" ? "player-link-retry" : "player-link-confirm"));
       assert.equal(button.hidden, outcome === "success" || outcome === "rejected");
@@ -467,6 +482,7 @@ for (const stage of ["preview", "claim"] as const) {
     release(stage === "preview" ? previewResponse() : response(200, { player: { playerId: "xavier" }, claim: { claimedByCurrentUser: true } }));
     await settle();
     assert.equal(view.storage.has("threefc.player-proof.v1"), false);
+    assert.deepEqual(view.navigations, []);
     assert.equal((view.document.getElementById("player-link-details") as HTMLElement).hidden, true);
     assert.equal((view.document.getElementById("player-link-confirm") as HTMLElement).hidden, true);
     assert.doesNotMatch(view.document.getElementById("player-link-status")?.textContent ?? "", /Player linked/);
