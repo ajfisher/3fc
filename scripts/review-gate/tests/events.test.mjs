@@ -3,15 +3,16 @@ import test from "node:test";
 
 import { resolvePullRequestNumbers } from "../events.mjs";
 
-test("pull request metadata and review events resolve the PR number", async () => {
+test("direct PR events cannot request privileged evaluation", async () => {
   for (const eventName of [
+    "pull_request",
     "pull_request_target",
     "pull_request_review",
     "pull_request_review_comment",
   ]) {
     assert.deepEqual(
       await resolvePullRequestNumbers(eventName, { pull_request: { number: 42 } }),
-      [42],
+      [],
     );
   }
 });
@@ -39,6 +40,34 @@ test("workflow completion falls back to current open PRs associated with its hea
   );
   assert.deepEqual(result, [41, 42]);
   assert.deepEqual(calls, ["head-123"]);
+});
+
+test("a review signal uses GitHub head identity when the run omits its PR", async () => {
+  const calls = [];
+  const result = await resolvePullRequestNumbers(
+    "workflow_run",
+    {
+      workflow_run: {
+        name: "PR review signal",
+        head_sha: "head-123",
+        head_branch: "fix/metadata",
+        head_repository: { id: 17, owner: { login: "contributor" } },
+        conclusion: "cancelled",
+        pull_requests: [],
+      },
+    },
+    undefined,
+    {
+      async getPullRequestNumbersForHead(head) {
+        calls.push(head);
+        return [42];
+      },
+    },
+  );
+  assert.deepEqual(result, [42]);
+  assert.deepEqual(calls, [
+    { sha: "head-123", ref: "fix/metadata", repositoryId: 17, owner: "contributor" },
+  ]);
 });
 
 test("issue comment refresh requires an exact trusted command on a pull request", async () => {

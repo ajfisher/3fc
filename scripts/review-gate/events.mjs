@@ -17,15 +17,33 @@ export async function resolvePullRequestNumbers(
   }
 
   if (eventName === "workflow_run") {
+    const run = payload.workflow_run;
     const direct = [...new Set(
-      (payload.workflow_run?.pull_requests ?? [])
+      (run?.pull_requests ?? [])
         .map((pullRequest) => pullRequest.number)
         .filter((number) => Number.isInteger(number) && number > 0),
     )];
-    if (direct.length > 0 || !payload.workflow_run?.head_sha || !client) {
+    if (direct.length > 0 || !run?.head_sha || !client) {
       return direct;
     }
-    return client.getAssociatedPullRequestNumbers(payload.workflow_run.head_sha);
+
+    const headRepository = run.head_repository;
+    if (
+      run.name === "PR review signal"
+      && run.head_branch
+      && headRepository?.owner?.login
+      && Number.isInteger(headRepository.id)
+    ) {
+      // A fork or a closed PR can be missing from the run's PR list.
+      // The commit association endpoint covers open and merged PRs only.
+      return client.getPullRequestNumbersForHead({
+        sha: run.head_sha,
+        ref: run.head_branch,
+        repositoryId: headRepository.id,
+        owner: headRepository.owner.login,
+      });
+    }
+    return client.getAssociatedPullRequestNumbers(run.head_sha);
   }
 
   if (eventName === "issue_comment") {
@@ -42,6 +60,5 @@ export async function resolvePullRequestNumbers(
       : [];
   }
 
-  const number = payload.pull_request?.number ?? payload.number;
-  return Number.isInteger(number) && number > 0 ? [number] : [];
+  return [];
 }

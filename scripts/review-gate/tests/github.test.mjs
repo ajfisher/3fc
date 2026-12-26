@@ -41,6 +41,35 @@ test("workflow-run fallback keeps only open associated pull requests", async () 
   assert.match(requests[0], /commits\/head-123\/pulls\?per_page=100&page=1$/);
 });
 
+test("a signal lookup matches the exact fork head, including closed PRs", async () => {
+  const ref = "fix/metadata&state=open";
+  const head = { sha: "head-123", ref, repo: { id: 17 } };
+  const client = new GitHubClient({
+    token: "token",
+    repository: "ajfisher/3fc",
+    async fetchImpl(url) {
+      const query = new URL(url).searchParams;
+      assert.equal(query.get("state"), "all");
+      assert.equal(query.get("head"), `contributor:${ref}`);
+      assert.equal(query.get("page"), "1");
+      return jsonResponse([
+        { number: 41, state: "closed", head },
+        { number: 42, state: "open", head },
+        { number: 43, head: { ...head, ref: "other" } },
+        { number: 44, head: { ...head, sha: "head-old" } },
+        { number: 45, head: { ...head, repo: { id: 18 } } },
+        { number: 46, head: { ...head, repo: null } },
+      ]);
+    },
+  });
+  assert.deepEqual(
+    await client.getPullRequestNumbersForHead({
+      sha: "head-123", ref, repositoryId: 17, owner: "contributor",
+    }),
+    [41, 42],
+  );
+});
+
 test("GraphQL errors are surfaced with their server diagnostics", async () => {
   const client = new GitHubClient({
     token: "token",
