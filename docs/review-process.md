@@ -92,11 +92,24 @@ unverified review is never presented as current.
 
 ## Trusted execution and refresh
 
-The workflow reacts to PR metadata, review events, review comments, completed
-`PR checks` and `Deploy QA` workflow runs, manual dispatch, and an hourly open-PR
-sweep. It checks out only the repository default branch using commit-pinned
-Actions. It never checks out, imports, or executes PR-head code with write
-permissions.
+The `PR review signal` workflow receives PR edits, label changes, lifecycle
+events, reviews and review comments. The signal uses no repository permissions
+and performs no checkout. Its completion asks the default-branch `Review gate`
+workflow to re-read PR state through the GitHub API. GitHub supplies the linked
+PR or the source branch identity. Signals carry no artifacts or outputs into
+the evaluator. This keeps the public repository's default restriction on
+`pull_request_target` in place.
+
+The evaluator runs serially so a metadata refresh, CI result or hourly sweep
+can finish publishing before the next evaluation reads current state. It checks
+out trusted default-branch code using commit-pinned Actions. Completed
+`PR checks` and `Deploy QA` runs also request evaluation.
+
+The GitHub workflow definitions take effect on the default branch after merge.
+For a deployed check, edit a PR description or add and remove an ordinary
+label, then confirm the signal run leads to a fresh `review-gate` result on the
+same commit. Forks still follow GitHub's workflow approval settings. The hourly
+sweep also picks up open PRs whose signal has not run.
 
 GitHub Actions exposes no documented event for review-thread resolution. After
 resolving a thread, a repository owner, member, or collaborator can comment
