@@ -3052,6 +3052,48 @@ test("auth callback completes once at exactly three seconds", async () => {
 
 });
 
+for (const scenario of ["success", "expired", "wrong-account", "revoked"] as const) {
+  test(`player claim email callback with fresh storage handles ${scenario}`, async () => {
+    const timers = createManualTimers();
+    const token = "claim-mail-token.test-only";
+    const proofId = "proof-id-for-test-123456";
+    const captured: Array<{ path: string; body: unknown }> = [];
+    const page = await bootPage({ html: renderMagicLinkCallbackPage("http://localhost:3001"),
+      url: `http://localhost:3000/auth/callback#claim=${token}`, scriptFile: "auth-flow.js", apiState: createMockApiState(), timers,
+      fetch: async (input, init) => {
+        const path = new URL(String(input)).pathname;
+        captured.push({ path, body: JSON.parse(String(init?.body)) });
+        if (path.endsWith("resend-player-claim")) return createJsonResponse(202, { status: "sent" });
+        if (captured.length === 1 && scenario !== "success") {
+          return createJsonResponse(scenario === "expired" ? 401 : 409, { error: scenario === "expired"
+            ? "player_claim_sign_in_expired" : scenario === "revoked" ? "player_claim_unavailable" : "player_claim_account_conflict" });
+        }
+        return createJsonResponse(200, { status: "authenticated", claimProofId: proofId });
+      },
+    });
+    try {
+      assert.equal(page.window.location.hash, "");
+      timers.advanceBy(3000); await flushAsync();
+      assert.deepEqual(captured, [], "opening the email cannot complete a session");
+      const button = page.document.querySelector<HTMLButtonElement>('[data-action="complete-magic-link"]')!;
+      dispatchClick(button); await flushAsync();
+      assert.deepEqual(captured[0], { path: "/v1/auth/magic/complete", body: { token } });
+      if (scenario === "revoked") {
+        assert.equal(button.hidden, true);
+        assert.match(page.document.getElementById("auth-callback-error")?.textContent ?? "", /Ask the organiser/);
+      } else if (scenario === "expired" || scenario === "wrong-account") {
+        assert.equal(page.navigations.length, 0);
+        dispatchClick(button); await flushAsync();
+        assert.deepEqual(captured[1], scenario === "expired"
+          ? { path: "/v1/auth/magic/resend-player-claim", body: { token } }
+          : { path: "/v1/auth/magic/complete", body: { token, replaceAccount: true } });
+      }
+      assert.deepEqual(page.navigations, scenario === "success" || scenario === "wrong-account"
+        ? [{ url: `/link-player?proofId=${proofId}&from=claim-email`, mode: "replace" }] : []);
+    } finally { page.dom.window.close(); }
+  });
+}
+
 test("manual callback activation synchronously cancels and latches the timer", async () => {
   const apiState = createMockApiState();
   apiState.pendingEmail = "organizer@3fc.football";

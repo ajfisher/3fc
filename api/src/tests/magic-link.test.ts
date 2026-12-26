@@ -248,6 +248,22 @@ function extractTokenFromBody(body: string): string {
   return decodeURIComponent(match[1]);
 }
 
+const playerClaim = {
+  proofId: "a".repeat(24),
+  verifier: "9".repeat(64),
+  expiresAt: "2026-02-22T00:10:00.000Z",
+};
+
+function extractClaimToken(body: string): string {
+  const link = body.split("\n").find((line) => line.startsWith("http://localhost:3000/auth/callback"));
+  assert(link);
+  const callback = new URL(link);
+  assert.equal(callback.search, "");
+  const token = new URLSearchParams(callback.hash.slice(1)).get("claim");
+  assert(token);
+  return token;
+}
+
 function createHarness(
   sessionTtlSeconds = 3600,
   initialTime = "2026-02-22T00:00:00.000Z",
@@ -422,6 +438,88 @@ test("magic start excludes unsafe return targets from callback links", async () 
     await service.start("coach@example.com", { returnTo });
     assert.doesNotMatch(sentMessages[0].body, /returnTo=/);
   }
+});
+
+test("player-claim mail can request a fresh link after sign-in expires, until the invitation deadline", async () => {
+  const { client, service, sentMessages, clock } = createHarness();
+  const options = { validatePlayerClaim: async (claim: typeof playerClaim, email: string) => {
+    assert.deepEqual(claim, playerClaim);
+    assert.equal(email, "player@example.com");
+  } };
+  const issued = await service.start(" Player@Example.COM ", { playerClaim, returnTo: "/setup" });
+  assert.equal(issued.expiresAt, "2026-02-22T00:05:00.000Z");
+  const token = extractClaimToken(sentMessages[0].body);
+  const item = client.getItem("AUTH_MAGIC#token-1", "METADATA")!;
+  assert.equal(item.entityType.S, "playerClaimMagicToken", "legacy sign-in must reject this entity");
+  assert.equal(item.expiresAtEpoch.N, String(Date.parse(issued.expiresAt) / 1000));
+  assert.equal(item.ttlEpoch.N, String(Date.parse(playerClaim.expiresAt) / 1000));
+  assert.ok(!JSON.stringify(item).includes("secret-1"));
+  assert.ok(!JSON.stringify(issued).includes("secret-1"));
+  assert.ok(!sentMessages[0].body.includes(playerClaim.verifier));
+
+  clock.advanceSeconds(301);
+  await assert.rejects(service.complete(token, options), { code: "player_claim_sign_in_expired", statusCode: 401 });
+  await assert.rejects(service.readPlayerClaimMail(`${token}x`), { code: "invalid_or_expired_magic_link" });
+  assert.equal(item.usedAt, undefined);
+  assert.deepEqual(client.getTransactionClientTokens(), []);
+  const recovery = await service.readPlayerClaimMail(token);
+  assert.deepEqual(recovery, { email: "player@example.com", playerClaim });
+  const reissued = await service.start(recovery.email, { playerClaim: recovery.playerClaim });
+  assert.equal(reissued.expiresAt, playerClaim.expiresAt, "resend never extends the invitation");
+  assert.equal(sentMessages[1].to, sentMessages[0].to);
+  const nextToken = extractClaimToken(sentMessages[1].body);
+  assert.notEqual(nextToken, token);
+  clock.advanceSeconds(299);
+  await assert.rejects(service.readPlayerClaimMail(token), { code: "invalid_or_expired_magic_link" });
+  await assert.rejects(service.complete(nextToken, options), { code: "invalid_or_expired_magic_link" });
+  await assert.rejects(service.start(recovery.email, { playerClaim }), { code: "invalid_or_expired_magic_link" });
+  assert.equal(sentMessages.length, 2);
+});
+
+test("a magic token cannot switch between ordinary sign-in and a player claim", async () => {
+  const { client, service, sentMessages } = createHarness();
+  await service.start("player@example.com", { playerClaim });
+  const token = extractClaimToken(sentMessages[0].body);
+  const item = client.getItem("AUTH_MAGIC#token-1", "METADATA")!;
+  let validations = 0;
+  const options = { validatePlayerClaim: async () => { validations += 1; } };
+  item.entityType = { S: "magicToken" };
+  await assert.rejects(service.complete(token, options), { code: "invalid_or_expired_magic_link" });
+  await assert.rejects(service.readPlayerClaimMail(token), { code: "invalid_or_expired_magic_link" });
+
+  item.entityType = { S: "playerClaimMagicToken" };
+  delete item.playerClaim;
+  await assert.rejects(service.complete(token, options), { code: "invalid_or_expired_magic_link" });
+  await assert.rejects(service.readPlayerClaimMail(token), { code: "invalid_or_expired_magic_link" });
+  assert.equal(validations, 0);
+  assert.deepEqual(client.getTransactionClientTokens(), []);
+});
+
+test("player-claim completion verifies the invitation and active account before creating or replaying a session", async () => {
+  const { client, service, sentMessages } = createHarness();
+  await service.start("player@example.com", { playerClaim });
+  const token = extractClaimToken(sentMessages[0].body);
+  const currentSession = async () => ({
+    sessionId: "different-session", email: "other@example.com", createdAt: "2026-02-22T00:00:00.000Z", expiresAt: "2026-02-22T01:00:00.000Z",
+  });
+  const validatePlayerClaim = async (claim: typeof playerClaim, email: string) => {
+    assert.deepEqual(claim, playerClaim);
+    assert.equal(email, "player@example.com");
+  };
+  await assert.rejects(service.complete(token), { code: "invalid_or_expired_magic_link" });
+  await assert.rejects(service.complete(token, { validatePlayerClaim: async () => { throw new Error("invitation revoked"); } }), /invitation revoked/);
+  await assert.rejects(service.complete(token, { currentSession, validatePlayerClaim }), { code: "player_claim_account_conflict", statusCode: 409 });
+  assert.deepEqual(client.getTransactionClientTokens(), []);
+
+  client.loseTransactionResponseOnce();
+  const completed = await service.complete(token, { currentSession, validatePlayerClaim, replaceAccount: true });
+  assert.deepEqual(completed.playerClaim, playerClaim);
+  assert.deepEqual((await service.getSession(completed.sessionId))?.playerClaim, playerClaim);
+  await assert.rejects(service.complete(token, { currentSession, validatePlayerClaim }), { code: "player_claim_account_conflict" });
+  assert.deepEqual(await service.complete(token, { currentSession: () => service.getSession(completed.sessionId), validatePlayerClaim }), completed);
+  assert.deepEqual(client.getTransactionClientTokens(), [completed.sessionId]);
+  await service.revokeSession(completed.sessionId);
+  await assert.rejects(service.complete(token, { validatePlayerClaim }), { code: "invalid_or_expired_magic_link" });
 });
 
 test("magic complete atomically links one replayable session", async () => {

@@ -9,6 +9,7 @@ import {
   type GetItemCommandOutput,
 } from "@aws-sdk/client-dynamodb";
 import { normalizeAppReturnTarget } from "@3fc/contracts";
+import { PROOF_ID_PATTERN, PROOF_VERIFIER_PATTERN } from "./player-proof.js";
 
 const MAGIC_TOKEN_PK_PREFIX = "AUTH_MAGIC#";
 const SESSION_PK_PREFIX = "AUTH_SESSION#";
@@ -22,6 +23,7 @@ const SESSION_ID_MAX_BYTES = 1024;
 
 const ENTITY_TYPE = {
   magicToken: "magicToken",
+  playerClaimToken: "playerClaimMagicToken",
   session: "session",
 } as const;
 
@@ -59,11 +61,24 @@ export interface MagicLinkStartResult {
   messageId: string | null;
 }
 
+export interface PlayerClaimContinuation {
+  proofId: string;
+  verifier: string;
+  expiresAt: string;
+}
+
 export interface MagicLinkStartOptions {
   returnTo?: string | null;
   subject?: string;
   introLines?: string[];
   timeZone?: string | null;
+  playerClaim?: PlayerClaimContinuation;
+}
+
+export interface MagicLinkCompleteOptions {
+  currentSession?: () => Promise<AuthSessionRecord | null>;
+  replaceAccount?: boolean;
+  validatePlayerClaim?: (claim: PlayerClaimContinuation, email: string) => Promise<void>;
 }
 
 export interface MagicLinkCompleteResult {
@@ -73,6 +88,7 @@ export interface MagicLinkCompleteResult {
   createdAt: string;
   expiresAt: string;
   maxAgeSeconds: number;
+  playerClaim?: PlayerClaimContinuation;
 }
 
 export interface AuthSessionRecord {
@@ -81,6 +97,7 @@ export interface AuthSessionRecord {
   subject?: string;
   createdAt: string;
   expiresAt: string;
+  playerClaim?: PlayerClaimContinuation;
 }
 
 export class MagicLinkAuthError extends Error {
@@ -203,6 +220,34 @@ function invalidOrExpiredTokenError(): MagicLinkAuthError {
   );
 }
 
+function validateClaimContinuation(claim: PlayerClaimContinuation): void {
+  if (!PROOF_ID_PATTERN.test(claim.proofId) || !PROOF_VERIFIER_PATTERN.test(claim.verifier) ||
+    !Number.isFinite(Date.parse(claim.expiresAt))) {
+    throw invalidOrExpiredTokenError();
+  }
+}
+
+function claimAttributes(claim: PlayerClaimContinuation | undefined): Item {
+  return claim ? { playerClaim: { M: {
+    proofId: { S: claim.proofId }, verifier: { S: claim.verifier }, expiresAt: { S: claim.expiresAt },
+  } } } : {};
+}
+
+function readClaimContinuation(item: Item): PlayerClaimContinuation | undefined {
+  if (item.playerClaim === undefined) return undefined;
+  const { proofId, verifier, expiresAt } = item.playerClaim.M ?? {};
+  if (proofId?.S === undefined || verifier?.S === undefined || expiresAt?.S === undefined) {
+    throw invalidOrExpiredTokenError();
+  }
+  const claim = { proofId: proofId.S, verifier: verifier.S, expiresAt: expiresAt.S };
+  validateClaimContinuation(claim);
+  return claim;
+}
+
+function sameClaimContinuation(left?: PlayerClaimContinuation, right?: PlayerClaimContinuation): boolean {
+  return left?.proofId === right?.proofId && left?.verifier === right?.verifier && left?.expiresAt === right?.expiresAt;
+}
+
 function parseMagicToken(rawToken: string): { tokenId: string; tokenSecret: string } {
   const trimmed = rawToken.trim();
   const parts = trimmed.split(".");
@@ -259,12 +304,13 @@ function buildMagicLinkUrl(
   appBaseUrl: string,
   callbackPath: string,
   token: string,
-  returnTo?: string | null,
+  options: MagicLinkStartOptions,
 ): string {
   const normalizedBase = appBaseUrl.endsWith("/") ? appBaseUrl.slice(0, -1) : appBaseUrl;
   const normalizedPath = callbackPath.startsWith("/") ? callbackPath : `/${callbackPath}`;
+  if (options.playerClaim) return `${normalizedBase}${normalizedPath}#${new URLSearchParams({ claim: token })}`;
   const query = new URLSearchParams({ token });
-  const safeReturnTo = normalizeAppReturnTarget(returnTo);
+  const safeReturnTo = normalizeAppReturnTarget(options.returnTo);
   if (safeReturnTo) {
     query.set("returnTo", safeReturnTo);
   }
@@ -298,7 +344,15 @@ export class MagicLinkService {
 
     const now = this.clock.now();
     const nowIso = asIsoString(now);
-    const expiresAtEpoch = Math.floor(now.getTime() / 1000) + this.options.tokenTtlSeconds;
+    const nowEpoch = Math.floor(now.getTime() / 1000);
+    const playerClaim = options.playerClaim;
+    if (playerClaim) validateClaimContinuation(playerClaim);
+    const invitationDeadline = playerClaim ? Date.parse(playerClaim.expiresAt) / 1000 : undefined;
+    const expiresAtEpoch = Math.min(nowEpoch + this.options.tokenTtlSeconds, Math.floor(invitationDeadline ?? Infinity));
+    if (expiresAtEpoch <= nowEpoch) throw invalidOrExpiredTokenError();
+    // A claim token stops authenticating at expiresAtEpoch. Its hash stays
+    // available until the invitation expires so it can request another email.
+    const ttlEpoch = invitationDeadline === undefined ? expiresAtEpoch : Math.ceil(invitationDeadline);
     const expiresAtIso = new Date(expiresAtEpoch * 1000).toISOString();
     const normalizedTimeZone = normalizeMagicLinkTimeZone(options.timeZone);
 
@@ -310,7 +364,7 @@ export class MagicLinkService {
       this.options.appBaseUrl,
       this.options.callbackPath,
       rawToken,
-      options.returnTo,
+      options,
     );
 
     await this.client.send(
@@ -320,13 +374,15 @@ export class MagicLinkService {
         Item: {
           pk: { S: tokenPk(tokenId) },
           sk: { S: METADATA_SK },
-          entityType: { S: ENTITY_TYPE.magicToken },
+          // A pre-continuation API cannot redeem this as ordinary sign-in.
+          entityType: { S: playerClaim ? ENTITY_TYPE.playerClaimToken : ENTITY_TYPE.magicToken },
           email: { S: normalizedEmail },
           tokenHash: { S: tokenHash },
           expiresAtEpoch: { N: String(expiresAtEpoch) },
-          ttlEpoch: { N: String(expiresAtEpoch) },
+          ttlEpoch: { N: String(ttlEpoch) },
           createdAt: { S: nowIso },
           updatedAt: { S: nowIso },
+          ...claimAttributes(playerClaim),
         },
       }),
     );
@@ -369,24 +425,50 @@ export class MagicLinkService {
     };
   }
 
-  async complete(token: string): Promise<MagicLinkCompleteResult> {
+  async readPlayerClaimMail(token: string): Promise<{ email: string; playerClaim: PlayerClaimContinuation }> {
+    const { tokenId, tokenSecret } = parseMagicToken(token);
+    const item = await this.getItem(tokenPk(tokenId), true);
+    this.assertTokenHash(item, hashTokenSecret(tokenSecret));
+    const playerClaim = this.readTokenClaim(item);
+    if (!playerClaim || Date.parse(playerClaim.expiresAt) <= this.clock.now().getTime()) {
+      throw invalidOrExpiredTokenError();
+    }
+    return { email: readString(item.email, "email"), playerClaim };
+  }
+
+  async complete(token: string, options: MagicLinkCompleteOptions = {}): Promise<MagicLinkCompleteResult> {
     const { tokenId, tokenSecret } = parseMagicToken(token);
     const tokenHash = hashTokenSecret(tokenSecret);
 
-    const now = this.clock.now();
+    let now = this.clock.now();
+
+    let tokenItem = await this.getItem(tokenPk(tokenId), true);
+    this.assertTokenHash(tokenItem, tokenHash);
+    const playerClaim = this.readTokenClaim(tokenItem);
+    const email = readString(tokenItem.email, "email");
+    const subject = magicLinkSubjectForEmail(email);
+    if (playerClaim) {
+      if (!options.validatePlayerClaim || Date.parse(playerClaim.expiresAt) <= this.clock.now().getTime()) {
+        throw invalidOrExpiredTokenError();
+      }
+      await options.validatePlayerClaim(playerClaim, email);
+      this.assertCompletableToken(tokenItem, this.clock.now(), playerClaim);
+      const currentSession = options.replaceAccount ? null : await options.currentSession?.();
+      if (currentSession && (currentSession.subject ?? magicLinkSubjectForEmail(currentSession.email)) !== subject) {
+        throw new MagicLinkAuthError("player_claim_account_conflict", 409, "Confirm which account to use for this player link.");
+      }
+      now = this.clock.now();
+    }
+    this.assertCompletableToken(tokenItem, now, playerClaim);
     const nowIso = asIsoString(now);
     const nowEpoch = Math.floor(now.getTime() / 1000);
 
-    let tokenItem = await this.getItem(tokenPk(tokenId), true);
-    this.assertCompletableToken(tokenItem, tokenHash, nowEpoch);
-
     const recovered = await this.readLinkedCompletion(tokenItem);
     if (recovered) {
+      if (playerClaim) this.assertCompletableToken(tokenItem, this.clock.now(), playerClaim);
       return recovered;
     }
 
-    const email = readString(tokenItem?.email, "email");
-    const subject = magicLinkSubjectForEmail(email);
     const expiresAtEpoch = Math.ceil(now.getTime() / 1000) + this.options.sessionTtlSeconds;
     const expiresAtIso = new Date(expiresAtEpoch * 1000).toISOString();
 
@@ -431,6 +513,7 @@ export class MagicLinkService {
                 updatedAt: { S: nowIso },
                 expiresAtEpoch: { N: String(expiresAtEpoch) },
                 ttlEpoch: { N: String(expiresAtEpoch) },
+                ...claimAttributes(playerClaim),
               },
             },
           },
@@ -443,6 +526,7 @@ export class MagicLinkService {
         deliveryAttempt < COMPLETE_AMBIGUOUS_RETRY_MAX_ATTEMPTS;
         deliveryAttempt += 1
       ) {
+        if (playerClaim) this.assertCompletableToken(tokenItem, this.clock.now(), playerClaim);
         try {
           await this.client.send(transaction);
 
@@ -453,11 +537,15 @@ export class MagicLinkService {
             createdAt: nowIso,
             expiresAt: expiresAtIso,
             maxAgeSeconds: this.options.sessionTtlSeconds,
+            ...(playerClaim ? { playerClaim } : {}),
           };
         } catch (error) {
           lastTransactionError = error;
           tokenItem = await this.getItem(tokenPk(tokenId), true);
-          this.assertCompletableToken(tokenItem, tokenHash, nowEpoch);
+          this.assertTokenHash(tokenItem, tokenHash);
+          const persistedClaim = this.readTokenClaim(tokenItem);
+          if (!sameClaimContinuation(persistedClaim, playerClaim)) throw invalidOrExpiredTokenError();
+          this.assertCompletableToken(tokenItem, persistedClaim ? this.clock.now() : now, persistedClaim);
 
           const concurrentCompletion = await this.readLinkedCompletion(tokenItem);
           if (concurrentCompletion) {
@@ -508,6 +596,7 @@ export class MagicLinkService {
 
     const email = readString(item.email, "email");
     const subject = item.subject?.S ?? magicLinkSubjectForEmail(email);
+    const playerClaim = readClaimContinuation(item);
 
     return {
       sessionId,
@@ -515,6 +604,7 @@ export class MagicLinkService {
       subject,
       createdAt: readString(item.createdAt, "createdAt"),
       expiresAt: new Date(expiresAtEpoch * 1000).toISOString(),
+      ...(playerClaim ? { playerClaim } : {}),
     };
   }
 
@@ -552,19 +642,32 @@ export class MagicLinkService {
     return result.Item;
   }
 
-  private assertCompletableToken(
-    item: Item | undefined,
-    presentedTokenHash: string,
-    nowEpoch: number,
-  ): asserts item is Item {
+  private assertTokenHash(item: Item | undefined, presentedTokenHash: string): asserts item is Item {
+    const entityType = item?.entityType?.S;
     if (
       !item ||
-      item.entityType?.S !== ENTITY_TYPE.magicToken ||
+      (entityType !== ENTITY_TYPE.magicToken && entityType !== ENTITY_TYPE.playerClaimToken) ||
       item.tokenHash?.S === undefined ||
-      !tokenHashesMatch(item.tokenHash.S, presentedTokenHash) ||
-      item.expiresAtEpoch?.N === undefined ||
-      readNumber(item.expiresAtEpoch, "expiresAtEpoch") <= nowEpoch
+      !tokenHashesMatch(item.tokenHash.S, presentedTokenHash)
     ) {
+      throw invalidOrExpiredTokenError();
+    }
+  }
+
+  private readTokenClaim(item: Item): PlayerClaimContinuation | undefined {
+    const playerClaim = readClaimContinuation(item);
+    if ((item.entityType?.S === ENTITY_TYPE.playerClaimToken) !== Boolean(playerClaim)) {
+      throw invalidOrExpiredTokenError();
+    }
+    return playerClaim;
+  }
+
+  private assertCompletableToken(item: Item, now: Date, playerClaim?: PlayerClaimContinuation): void {
+    const nowEpoch = Math.floor(now.getTime() / 1000);
+    const canResend = playerClaim && Date.parse(playerClaim.expiresAt) > now.getTime();
+    if ((playerClaim && !canResend) || item.expiresAtEpoch?.N === undefined) throw invalidOrExpiredTokenError();
+    if (readNumber(item.expiresAtEpoch, "expiresAtEpoch") <= nowEpoch) {
+      if (canResend) throw new MagicLinkAuthError("player_claim_sign_in_expired", 401, "This sign-in link has expired. Request a fresh email to continue.");
       throw invalidOrExpiredTokenError();
     }
 
@@ -596,6 +699,9 @@ export class MagicLinkService {
     const createdAt = readString(sessionItem.createdAt, "createdAt");
     const expiresAtEpoch = readNumber(sessionItem.expiresAtEpoch, "expiresAtEpoch");
     const createdAtEpoch = Math.ceil(new Date(createdAt).getTime() / 1000);
+    const playerClaim = readClaimContinuation(sessionItem);
+    const tokenClaim = this.readTokenClaim(item);
+    if (!sameClaimContinuation(tokenClaim, playerClaim)) throw invalidOrExpiredTokenError();
 
     return {
       sessionId: linkedSessionId,
@@ -604,6 +710,7 @@ export class MagicLinkService {
       createdAt,
       expiresAt: new Date(expiresAtEpoch * 1000).toISOString(),
       maxAgeSeconds: Math.max(0, expiresAtEpoch - createdAtEpoch),
+      ...(playerClaim ? { playerClaim } : {}),
     };
   }
 }
