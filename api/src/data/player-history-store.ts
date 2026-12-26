@@ -6,6 +6,7 @@ import { matchFactsSchema, matchOrderKey } from '../achievements/facts.js';
 import { PlayerHistoryError, historyBody, historyHash, historyKey, historyPartition, historyRow,
   type HistoryAward, type HistoryClient, type HistoryContext, type HistoryGeneration, type HistoryItem,
   type HistoryPage, type HistoryPublication, type HistorySummary } from './player-history-model.js';
+import { historyStagingOpen } from './player-history-staging.js';
 
 /** This callback is constructed by the worker from the authoritative source adapter.
  * It is never an HTTP/queue payload or a caller-provided completion attestation. */
@@ -126,7 +127,7 @@ export class PlayerHistoryStore {
     const value: GenerationRecord = { spec, previousPublication: prior?.data?.S ?? null, phase: 'collecting', version: 0,
       member: 0, sourceCursor: null, collected: 0, evaluated: 0, evaluationCursor: null, evaluationDone: false,
       summaryKeys: {}, latest: null, seasons: [] };
-    await this.transact([...spec.context.checks, { Put: { TableName: this.tableName,
+    await this.transact([...spec.context.checks, historyStagingOpen(this.tableName, pk, spec.generation), { Put: { TableName: this.tableName,
       Item: this.row(pk, sk, 'playerHistoryGeneration', value), ConditionExpression: 'attribute_not_exists(pk)' } }]);
     return step(value);
   }

@@ -5,6 +5,7 @@ import { PlayerIdentityPlanner } from './player-identity.js';
 import { HistorySource, assembleMatchFacts, type HistoryGamePart } from './player-history-source.js';
 import { historyBody, historyHash, historyKey, historyPartition, historyRow, PlayerHistoryError,
   type HistoryClient, type HistoryContext, type HistoryItem } from './player-history-model.js';
+import { historyStagingOpen } from './player-history-staging.js';
 import type { HistoryCollector } from './player-history-store.js';
 
 const MAX_ROWS = 10_000, MAX_BYTES = 8 * 1024 * 1024;
@@ -30,7 +31,7 @@ const initial = (): State => ({ phase: 'reference', refCursor: null, game: null,
 
 /** Trusted worker callback. A receipt and its immutable source rows commit together.
  * Replaying a cursor reads that exact receipt rather than repeating a live page read.
- * Each step fetches one reference, one source page (25 rows), or resolves up to
+ * Each step qualifies one reverse reference, fetches one source page (25 rows), or resolves up to
  * 25 rows with at most four uncached identities of at most twenty members each.
  * Canonical mappings are cached within this member/generation/context, across
  * matches, and commit with their resolved rows and receipt. Final assembly has an
@@ -109,8 +110,10 @@ export class ResumableHistoryCollector {
       next.refCursor = page.cursor;
       if (!page.items.length) next = page.cursor === null ? null : { ...initial(), refCursor: page.cursor, gameIndex: step + 1 };
       else {
-        const disposition = await this.source.disposition(page.items[0]);
-        if (disposition.kind === 'skip') next = page.cursor === null ? null : { ...initial(), refCursor: page.cursor, gameIndex: step + 1 };
+        const reference = page.items[0];
+        const disposition = await this.source.disposition(reference);
+        if (disposition.kind === 'skip' || !await this.source.isRosteredReference(reference, context.members))
+          next = page.cursor === null ? null : { ...initial(), refCursor: page.cursor, gameIndex: step + 1 };
         else {
           next.game = disposition.game; next.bytes = Buffer.byteLength(JSON.stringify(disposition.game)); next.phase = 'parts';
           if (next.bytes > MAX_BYTES) unavailable('Game source exceeds assembly byte budget.');
@@ -193,10 +196,10 @@ export class ResumableHistoryCollector {
     const result: Result = { matches, cursor: next ? this.cursor(binding, step + 1) : null };
     const receipt: Receipt = { binding, step, result, next };
     rows.push(historyRow(pk, receiptSk, 'playerHistoryCollectionReceipt', receipt));
-    const actions: TransactWriteItem[] = [...context.checks, ...rows.map(Item => ({ Put: {
+    const actions: TransactWriteItem[] = [...context.checks, historyStagingOpen(this.tableName, pk, this.generation), ...rows.map(Item => ({ Put: {
       TableName: this.tableName, Item, ConditionExpression: 'attribute_not_exists(pk)',
     } }))];
-    // Resolve commits at most 40 fences + 25 rows + 4 cache entries + 1 receipt.
+    // Resolve commits at most 41 fences + 25 rows + 4 cache entries + 1 receipt.
     if (actions.length > 100 || Buffer.byteLength(JSON.stringify(actions)) > 3_500_000)
       unavailable('Collection checkpoint exceeds transaction budget.');
     try { await this.client.send(new TransactWriteItemsCommand({ TransactItems: actions })); }

@@ -12,7 +12,7 @@ import { PlayerHistoryStore } from './player-history-store.js';
 import { historyBody, historyHash, historyKey, historyRow, historyPartition, PlayerHistoryError,
   type HistoryClient, type HistoryContext, type HistoryGeneration, type HistoryItem, type HistoryPublication } from './player-history-model.js';
 import { readHistoryReadiness } from './player-history-readiness.js';
-import { historyMutationItems, historyWorkSchema, sendHistoryTransaction } from './player-history-work.js';
+import { historyDirectoryWork, historyMutationItems, historyWorkSchema, sendHistoryTransaction } from './player-history-work.js';
 import { profileSeasonCandidateSchema, profileSeasonCandidateFromItem, latestProfileSeasonCandidate,
   type ProfileSeasonCandidate, type ProfileSeasonDefault } from './player-profile-season.js';
 
@@ -202,10 +202,10 @@ export class HistoryCoordinator {
       throw error;
     }
   }
-  /** Directory revisions commit with activation, including zero-appearance players.
+  /** Directory revisions trigger coverage reconciliation, including zero-appearance players.
    * Coalesce duplicate/old stream delivery against the CURRENT authoritative revision.
    * The receipt and ordinary work marker commit together; retries never invent another
-   * rebuild after a lost acknowledgement, and queue continuations drain that marker. */
+   * sweep after a lost acknowledgement. Existing match history stays current. */
   private async processDirectory(ref: HistoryQueueReference): Promise<{ done: boolean }> {
     const deleted = await this.deletedLeague(ref.leagueId);
     if (deleted) {
@@ -224,13 +224,14 @@ export class HistoryCoordinator {
     const receipt = prior ? directoryReceiptSchema(ref.leagueId).parse(historyBody(prior, pk, key, 'playerHistoryDirectoryReceipt')) : null;
     if (receipt && receipt.directoryData === directory!.data!.S && receipt.readinessRevision === readiness.value.revision)
       return this.processWork({ version: 1, kind: 'work', leagueId: ref.leagueId, key: receipt.workKey });
-    const actions = historyMutationItems(this.tableName, { leagueId: ref.leagueId, reason: 'history-rebuild' }, this.now());
+    const source = await this.get(pk, 'HISTORY_SOURCE');
+    const work = historyDirectoryWork(this.tableName, ref.leagueId, this.now(), source === null);
     await this.transact([identityCondition(this.tableName, readiness), identityCondition(this.tableName, control),
       this.check(league, pk, 'METADATA'), await this.identities.liveScope('league', [ref.leagueId]),
       this.check(directory, pk, 'PLAYER_DIRECTORY'), this.put(prior, pk, key, 'playerHistoryDirectoryReceipt', {
         version: 1, leagueId: ref.leagueId, directoryData: directory!.data!.S!, readinessRevision: readiness.value.revision,
-        workKey: actions[1].Put!.Item!.sk!.S!
-      }), ...actions]);
+        workKey: work.key
+      }), ...work.actions]);
     return { done: false };
   }
   private async processWork(ref: HistoryQueueReference): Promise<{ done: boolean }> {

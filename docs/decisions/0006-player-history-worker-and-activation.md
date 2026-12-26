@@ -25,6 +25,13 @@ changes fence enumeration. Deleted leagues terminate work only with a valid
 scope tombstone. Pending markers and failed jobs remain recoverable by keyed
 queries independently of the stream retention period.
 
+A directory revision schedules reconciliation against the current history source
+revision. A new eligible profile can publish an empty or played history while
+current publications stay current. On first activation, a directory event can
+conditionally initialise a missing history source. A concurrent match writer
+wins that initialization race. Finished-game changes, identity consolidation
+and requested rebuilds still advance the history source revision.
+
 Collection persists immutable receipts and raw source pages, then resolves up to
 25 consecutive rows with at most four uncached identities per step. Canonical
 mapping caches bind the generation, member and full source context. Resolved
@@ -33,6 +40,14 @@ fences. Every source partition must be exhausted before constructing a match.
 Oversized or malformed history fails explicitly: collection budgets are 10,000
 rows and 8 MiB per match, including resolved identity data. No truncation is
 reported as complete history.
+
+Before collecting a finished game, verify roster participation across the
+complete canonical identity group under the existing history source and
+identity checks. An unassigned registration can advance without staging match
+facts. A missing or contradictory roster read blocks completion. Collector
+writes also condition on the absence of a generation staging seal. This permits
+a future operator to retire the temporary rows of a verified superseded
+generation while preserving its published facts, summaries and awards.
 
 Each invocation advances up to eight durable steps or five seconds, retaining
 15 seconds of Lambda time for completion. A step settles before another starts.

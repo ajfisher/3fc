@@ -1,11 +1,13 @@
-import { GetItemCommand, QueryCommand, type QueryCommandOutput } from '@aws-sdk/client-dynamodb';
+import { GetItemCommand, QueryCommand, type GetItemCommandOutput, type QueryCommandOutput } from '@aws-sdk/client-dynamodb';
 import { z } from 'zod';
 import { TEAM_IDS, type TeamId } from '@3fc/contracts';
 import { leaders, type MatchFacts, type MatchGoal } from '../achievements/evaluate.js';
 import { matchFactsSchema } from '../achievements/facts.js';
-import { goalSk, goalAuditSk } from './keys.js';
+import { IdentityReadCache } from './identity-read-cache.js';
+import { gamePk, goalSk, goalAuditSk, playerPk, rosterSk } from './keys.js';
 import { readHistoryReadiness } from './player-history-readiness.js';
-import { PlayerIdentityPlanner, identityCondition, identityGameSk, identityTombstoneSk, type IdentitySnapshot } from './player-identity.js';
+import { IDENTITY_MAX_MEMBERS, PlayerIdentityError, PlayerIdentityPlanner, identityCondition, identityGameSk, identityTombstoneSk,
+  type IdentitySnapshot } from './player-identity.js';
 import { historyBody, historyHash, historyKey, historySourceKey, historySourceVersion,
   PlayerHistoryError, type HistoryClient, type HistoryContext, type HistoryItem, type HistoryPage } from './player-history-model.js';
 
@@ -19,6 +21,7 @@ const parts = { roster: ['ROSTER#', 'roster'], goals: ['GOAL#', 'goal'], audits:
 export type HistoryGamePart = keyof typeof parts;
 export interface HistoryGameReference { playerId: string; gameId: string; leagueId: string; seasonId: string; gameStartTs: string }
 const referenceSchema = z.object({ playerId: text, gameId: text, leagueId: text, seasonId: text, gameStartTs: instant });
+const rosterSchema = z.object({ gameId: text, playerId: text, teamId: team });
 
 /** Internal, strongly consistent source reader. Cursors are server checkpoints, not authorisation.
  * Each call issues at most one bounded query; callers must persist and exhaust every continuation. */
@@ -130,6 +133,47 @@ export class HistorySource {
       fail('Referenced game scope mismatch.');
     return value.status === 'finished' ? { kind: 'finished', game } : { kind: 'skip' };
   }
+
+  /** Only the rostered original's reverse reference collects the match. Source and identity
+   * conditions on the collection checkpoint fence the result against a concurrent correction. */
+  async isRosteredReference(reference: HistoryGameReference, members: readonly string[]): Promise<boolean> {
+    const { gameId, playerId, leagueId, seasonId } = referenceSchema.parse(reference);
+    if (members.length > IDENTITY_MAX_MEMBERS || !members.includes(playerId) || new Set(members).size !== members.length)
+      fail('Invalid history roster identity group.');
+    const pk = gamePk(gameId);
+    const candidates = members.flatMap(member => TEAM_IDS.map(teamId => ({
+      playerId: text.parse(member), teamId, pk, sk: rosterSk(teamId, member)
+    }))).filter(({ sk }) => Buffer.byteLength(sk) <= 1024);
+    // Legacy readable profiles can exceed the roster key budget and cannot have these rows.
+    const cache = new IdentityReadCache(this.client, this.tableName);
+    try { await cache.prefetch(candidates); }
+    catch (error) {
+      if (error instanceof PlayerIdentityError) fail('Finished game roster participation could not be verified.');
+      throw error;
+    }
+    let assigned: string | null = null;
+    for (const candidate of candidates) {
+      const { Item } = await cache.send(new GetItemCommand({ TableName: this.tableName, Key: historyKey(pk, candidate.sk),
+        ConsistentRead: true })) as GetItemCommandOutput;
+      if (!Item) continue;
+      const roster = rosterSchema.parse(historyBody(Item, pk, candidate.sk, 'roster'));
+      if (roster.gameId !== gameId || roster.teamId !== candidate.teamId || roster.playerId !== candidate.playerId)
+        fail('Malformed roster identity.');
+      if (assigned !== null) fail('Duplicate or conflicting canonical roster.');
+      assigned = roster.playerId;
+    }
+    if (assigned === null) return false;
+    if (assigned === playerId) return true;
+
+    const memberPk = playerPk(assigned), memberSk = identityGameSk(gameId);
+    const membership = await this.get(memberPk, memberSk);
+    if (!membership) fail('Rostered history identity is missing its reverse game reference.');
+    const other = referenceSchema.parse(historyBody(membership, memberPk, memberSk, 'playerGameMembership'));
+    if (other.playerId !== assigned || other.gameId !== gameId || other.leagueId !== leagueId || other.seasonId !== seasonId)
+      fail('Malformed rostered reverse game reference.');
+    return false;
+  }
+
   async gamePartitionPage(gameId: string, part: HistoryGamePart, cursor?: string, limit = 50): Promise<HistoryPage<HistoryItem>> {
     text.parse(gameId);
     if (!Object.hasOwn(parts, part)) fail('Unknown game source partition.');
@@ -162,8 +206,8 @@ export function assembleMatchFacts(input: {
   if (metadata.status !== 'finished') return null;
   const canonical = (id: string) => { const result = input.canonicalIds.get(id); if (!result?.trim()) fail('Unresolved canonical player.'); return result; };
   const roster = input.roster.map(item => {
-    const value = z.object({ gameId: text, playerId: text, teamId: team }).parse(historyBody(item, pk, item.sk!.S!, 'roster'));
-    if (value.gameId !== metadata.gameId || item.sk?.S !== `ROSTER#${value.teamId}#${value.playerId}`) fail('Malformed roster identity.');
+    const value = rosterSchema.parse(historyBody(item, pk, item.sk!.S!, 'roster'));
+    if (value.gameId !== metadata.gameId || item.sk?.S !== rosterSk(value.teamId, value.playerId)) fail('Malformed roster identity.');
     return { playerId: canonical(value.playerId), teamId: value.teamId };
   });
   const thirdSchema = z.object({ third: z.union([z.literal(1), z.literal(2), z.literal(3)]), startedAt: instant, finishedAt: instant });
