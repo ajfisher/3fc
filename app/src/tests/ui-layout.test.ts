@@ -687,7 +687,7 @@ test("game page retains game, roster and scoring hooks within the readable match
   assert.match(html, /data-testid="game-result-summary"/);
   assert.match(html, /data-testid="panel-game-final"/);
   assert.match(html, /data-testid="finalisation-board"/);
-  assert.match(html, />Match summary</);
+  assert.match(html, /aria-label="Match summary"/);
   assert.doesNotMatch(html, />Run game</);
   assert.doesNotMatch(html, /Record goals first/);
   assert.doesNotMatch(html, />Finalisation</);
@@ -729,7 +729,7 @@ test("game page retains game, roster and scoring hooks within the readable match
   assert.match(html, /id="goal-assists-summary"/);
   assert.match(html, /id="choose-assists" aria-expanded="false"/);
   assert.match(html, /data-testid="add-goal"/);
-  assert.match(html, /data-testid="undo-last-goal"/);
+  assert.doesNotMatch(html, /data-testid="undo-last-goal"/);
   assert.match(html, /data-testid="goal-timeline"/);
   assert.match(html, /data-testid="panel-game-roster"/);
   assert.match(html, /data-testid="quick-create-player"/);
@@ -781,9 +781,7 @@ test("scoring uses one score/clock surface and a labelled native goal form", () 
     assert.equal(save?.getAttribute("type"), "submit");
     assert.equal(save?.textContent, "Save goal");
     assert.equal(form?.querySelector('[data-testid="cancel-goal-edit"]')?.getAttribute("type"), "button");
-    assert.equal(document.querySelector('[data-testid="undo-last-goal"]')?.closest("form"), null);
-    assert.equal(document.querySelector('[data-testid="undo-last-goal"]')?.closest('[data-testid="run-latest-goals"]')?.tagName, "SECTION");
-    assert.equal(document.querySelector('[data-testid="undo-last-goal"]')?.textContent, "Undo last goal");
+    assert.equal(document.querySelector('[data-testid="undo-last-goal"]'), null);
     for (const action of ["retry-goal-operation", "refresh-game-state"]) {
       const button = document.querySelector(`[data-action="${action}"]`);
       assert.equal(button?.getAttribute("type"), "button");
@@ -798,7 +796,7 @@ test("scoring uses one score/clock surface and a labelled native goal form", () 
     const assists = form?.querySelector("#goal-assists-dropdown");
     assert.equal(assists?.tagName, "DETAILS");
     assert.equal(assists?.hasAttribute("open"), false);
-    assert.match(assists?.textContent ?? "", /Up to 3 players/);
+    assert.match(assists?.textContent ?? "", /Assists · 0 of 3/);
   } finally {
     dom.window.close();
   }

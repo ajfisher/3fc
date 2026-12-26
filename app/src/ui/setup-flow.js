@@ -763,12 +763,12 @@
     if (replacement instanceof HTMLElement) replacement.focus({ preventScroll: true });
   }
 
-  function renderClientActionMenu(id, label, content, attributes = {}) {
+  function renderClientActionMenu(id, label, content, attributes = {}, triggerAttributes = {}) {
     const wrapperAttributes = Object.entries(attributes)
       .map(([name, value]) => `${name}="${escapeHtml(String(value))}"`).join(" ");
     return `<div data-ui="action-menu" ${wrapperAttributes}>${renderClientIconButton({
       icon: "ellipsis-vertical", label: `Actions for ${label}`, variant: "ghost",
-      attributes: { "data-action": "toggle-action-menu", "aria-expanded": "false", "aria-controls": id },
+      attributes: { ...triggerAttributes, "data-action": "toggle-action-menu", "aria-expanded": "false", "aria-controls": id },
     })}<div data-ui="action-menu-surface" id="${escapeHtml(id)}" role="group" aria-label="${escapeHtml(`Actions for ${label}`)}" tabindex="-1" popover="manual" hidden>${content}</div></div>`;
   }
 
@@ -3338,7 +3338,6 @@
     const timerThirdLength = document.getElementById("timer-third-length");
     const timerStatus = document.getElementById("timer-status");
     const timerActiveThird = document.getElementById("timer-active-third");
-    const timerDisplayElement = document.getElementById("timer-display");
     const thirdStatusList = document.getElementById("third-status-list");
     const startThirdButton = root.querySelector('[data-action="start-active-third"]');
     const holdClock = root.querySelector('[data-action="hold-clock"]');
@@ -3361,7 +3360,7 @@
     const goalFormNote = document.getElementById("goal-form-note");
     const saveGoalButton = root.querySelector('[data-action="save-goal"]');
     const cancelGoalEditButton = root.querySelector('[data-action="cancel-goal-edit"]');
-    const undoLastGoalButton = root.querySelector('[data-action="undo-last-goal"]');
+
     const goalTimelineElement = document.getElementById("goal-timeline");
     const goalForm = document.getElementById("goal-form");
     const retryGoalButton = root.querySelector('[data-action="retry-goal-operation"]');
@@ -3518,7 +3517,7 @@
     }
 
     function syncGameCapabilities() {
-      if (currentLeagueRole !== "admin") closeActionMenu();
+      if (openActionMenu && (goalTimelineElement?.contains(openActionMenu.menu) ? !canScoreGame() : currentLeagueRole !== "admin")) closeActionMenu();
       const capabilities = {
         admin: !refreshAccountLocked && Boolean(currentGame) && currentLeagueRole === "admin",
         roster: !refreshWriteLocked && canManageRoster(),
@@ -3869,17 +3868,22 @@
       }
       syncStatusOptions(hasStarted);
 
+      const fullTime = allThirdsFinished || gameFinished;
+      scoreHeader.toggleAttribute("data-full-time", fullTime && !clockOperation?.uncertain);
       if (timerThirdLabel) {
+        timerThirdLabel.hidden = fullTime;
         timerThirdLabel.textContent = segment ? `Third ${segment.third}` : "Third 1";
       }
       if (timerDisplayValue) {
-        timerDisplayValue.textContent = display.displayTime;
+        timerDisplayValue.textContent = fullTime ? "FT" : display.displayTime;
+        timerDisplayValue.setAttribute("aria-hidden", String(fullTime));
       }
       if (timerPhaseLabel) {
-        const phase = clockOperation?.uncertain ? "Unconfirmed" : paused ? "Paused" :
+        const phase = clockOperation?.uncertain ? "Unconfirmed" : fullTime ? "Full time" : paused ? "Paused" :
           timer.status === "running" && display.phase === "stoppage"
             ? "Stoppage"
             : humanTimerStatus(timer.status);
+        timerPhaseLabel.classList.toggle("sr-only", phase === "Running" || phase === "Full time");
         if (timerPhaseLabel.textContent !== phase) timerPhaseLabel.textContent = phase;
       }
 
@@ -3979,7 +3983,6 @@
         goalFormNote instanceof HTMLElement &&
         saveGoalButton instanceof HTMLButtonElement &&
         cancelGoalEditButton instanceof HTMLButtonElement &&
-        undoLastGoalButton instanceof HTMLButtonElement &&
         goalTimelineElement instanceof HTMLElement &&
         goalForm instanceof HTMLFormElement &&
         retryGoalButton instanceof HTMLButtonElement
@@ -4393,10 +4396,7 @@
             : "The latest match result could not be loaded. Reload to try again.";
         gameResultSummaryElement.hidden = false;
         updateResultMarkup(`<section data-ui="result-board" data-state="unavailable">
-          <header>
-            <span>Final result</span>
-            <strong>${heading}</strong>
-          </header>
+          <h2>${heading}</h2>
           <p data-ui="empty-note">${message}</p>
         </section>`);
         syncGameModeState();
@@ -4415,11 +4415,9 @@
       const goalLogsLoaded = goalTimelineLoaded;
       gameResultSummaryElement.hidden = false;
       updateResultMarkup(`<section data-ui="result-board"${outcome ? ` data-outcome="${outcome.kind}"` : ' data-state="unavailable"'}>
-        <header>
-          ${outcome ? `<strong data-testid="game-result-outcome">${escapeHtml(outcome.text)}</strong>` : '<strong data-testid="result-unavailable">Result unavailable</strong><p data-ui="empty-note">The match result could not be loaded. Reload to try again.</p>'}
-        </header>
+        ${outcome ? `<h2 data-testid="game-result-outcome">${escapeHtml(outcome.text)}</h2>` : '<h2 data-testid="result-unavailable">Result unavailable</h2><p data-ui="empty-note">The match result could not be loaded. Reload to try again.</p>'}
         ${teams.length > 0 ? `<div data-ui="result-team-list" data-testid="game-result-teams">
-          ${teams.map(team => renderTeamTotal(team, "result-team")).join("")}
+          ${renderTeamTotals(teams, "result-team")}
         </div>` : ""}
         ${goalLogsLoaded ? `${renderFinalAggregateStats()}${renderFinalFullGoalLog()}` : renderFinalGoalSummariesUnavailable()}
       </section>`);
@@ -4507,8 +4505,12 @@
         return;
       }
 
-      liveScoreboardElement.innerHTML = '<div data-ui="score-axis" aria-hidden="true"><span>Conceded</span><span>Scored</span></div>'
-        + teams.map(team => renderTeamTotal(team, "score-team")).join("") + notice;
+      liveScoreboardElement.innerHTML = renderTeamTotals(teams, "score-team") + notice;
+    }
+
+    function renderTeamTotals(teams, context) {
+      return '<div data-ui="score-axis" aria-hidden="true"><span>Conceded</span><span>Scored</span></div>'
+        + teams.map(team => renderTeamTotal(team, context)).join("");
     }
 
     function selectedAssistPlayerIds() {
@@ -4599,7 +4601,10 @@
         (!selected && !goalAssistsDropdown.open);
       chooseAssists.textContent = goalAssistsDropdown.open ? "Back" : assists ? `Assists (${assists})` : "Assists";
       chooseAssists.setAttribute("aria-expanded", String(goalAssistsDropdown.open));
-      goalAssistsSummaryElement.hidden = !assists;
+      goalAssistsSummaryElement.hidden = !assists || goalAssistsDropdown.open;
+      const count = document.getElementById("assist-count");
+      const tally = "Assists · " + assists + " of 3";
+      if (count.textContent !== tally) count.textContent = tally;
       const against = teamName(selectedGoalTeam(goalConcedingTeamInput));
       document.getElementById("assist-context").textContent = selected
         ? playerNickname(selected) + " · " + (goalOwnGoalInput.checked ? `Own goal against ${against}` : `${teamName(selectedGoalTeam(goalScoringTeamInput))} against ${against}`) : "";
@@ -4673,16 +4678,9 @@
       saveGoalButton.textContent = editingGoalId ? "Save changes" : "Save goal";
       cancelGoalEditButton.hidden = goalPanel.hidden;
       cancelGoalEditButton.disabled = false;
-      undoLastGoalButton.disabled =
-        goalMutationInFlight ||
-        goalOperation !== null || timerMutationPending || clockOperation !== null ||
-        !goalTimelineLoaded ||
-        goalTimeline.length === 0 ||
-        !canScoreGame();
-      undoLastGoalButton.textContent = "Undo last goal";
       retryGoalButton.hidden = goalOperation?.uncertain !== true;
       retryGoalButton.disabled = goalMutationInFlight || timerMutationPending || clockOperation !== null || !canScoreGame() || goalOperation?.uncertain !== true;
-      retryGoalButton.textContent = goalOperation?.kind === "delete" ? "Retry goal deletion" : goalOperation?.kind === "undo" ? "Retry undo" : "Retry goal save";
+      retryGoalButton.textContent = goalOperation?.kind === "delete" || goalOperation?.kind === "undo" ? "Retry goal deletion" : "Retry goal save";
       const recovery = document.getElementById("goal-operation-recovery");
       if (recovery instanceof HTMLElement) recovery.hidden = retryGoalButton.hidden;
       const recoveryNote = document.getElementById("goal-operation-note");
@@ -4966,86 +4964,32 @@
         .join("");
     }
 
-    function incrementPlayerStat(stats, playerId) {
-      if (playerId === null || playerId === undefined || playerId === "") {
-        return;
-      }
-
-      const existing = stats.get(playerId) ?? 0;
-      stats.set(playerId, existing + 1);
-    }
-
-    function sortedPlayerStats(stats) {
-      return [...stats.entries()]
-        .map(([playerId, count]) => ({
-          playerId,
-          count,
-          name: playerNickname(playerId),
-        }))
-        .sort((left, right) => right.count - left.count || left.name.localeCompare(right.name));
-    }
-
-    function renderPlayerStatList(entries, emptyText) {
-      if (entries.length === 0) {
-        return `<p data-ui="empty-note">${escapeHtml(emptyText)}</p>`;
-      }
-
-      return `<ol data-ui="final-stat-list">
-        ${entries
-          .map(
-            (entry) => `<li>
-              <span>${playerProfileName(entry.playerId, entry.name)}</span>
-              <strong>${escapeHtml(String(entry.count))}</strong>
-            </li>`,
-          )
-          .join("")}
-      </ol>`;
-    }
-
-    function finalAggregateStats() {
-      const scorers = new Map();
-      const assists = new Map();
-      const ownGoals = new Map();
-
-      for (const goal of goalTimeline) {
-        if (goal.ownGoal) {
-          incrementPlayerStat(ownGoals, goal.scorerPlayerId);
-        } else {
-          incrementPlayerStat(scorers, goal.scorerPlayerId);
-        }
-
-        for (const assistPlayerId of Array.isArray(goal.assistPlayerIds) ? goal.assistPlayerIds : []) {
-          incrementPlayerStat(assists, assistPlayerId);
-        }
-      }
-
-      return {
-        scorers: sortedPlayerStats(scorers),
-        assists: sortedPlayerStats(assists),
-        ownGoals: sortedPlayerStats(ownGoals),
-      };
-    }
-
     function renderFinalAggregateStats() {
-      const stats = finalAggregateStats();
-      const ownGoalStats = stats.ownGoals.length > 0
-        ? `<section data-ui="final-stat-card" data-testid="final-own-goal-stats">
-          <h3>Own goals</h3>
-          ${renderPlayerStatList(stats.ownGoals, "No own goals.")}
-        </section>`
-        : "";
-
-      return `<section data-ui="final-aggregate-stats" data-testid="final-aggregate-stats" aria-label="Player statistics">
-        <section data-ui="final-stat-card" data-testid="final-scorer-stats">
-          <h3>Goals</h3>
-          ${renderPlayerStatList(stats.scorers, "No scorers recorded.")}
-        </section>
-        <section data-ui="final-stat-card" data-testid="final-assist-stats">
-          <h3>Assists</h3>
-          ${renderPlayerStatList(stats.assists, "No assists recorded.")}
-        </section>
-        ${ownGoalStats}
-      </section>`;
+      const players = new Map();
+      function credit(id, stat) {
+        if (id == null || id === "") return;
+        if (!players.has(id)) players.set(id, { id, name: playerNickname(id), goals: 0, assists: 0, own: 0 });
+        players.get(id)[stat]++;
+      }
+      for (const goal of goalTimeline) {
+        credit(goal.scorerPlayerId, goal.ownGoal ? "own" : "goals");
+        for (const id of goal.assistPlayerIds ?? []) credit(id, "assists");
+      }
+      if (!players.size) return '<p data-ui="empty-note">No goals recorded.</p>';
+      const rows = [...players.values()].sort((a, b) =>
+        b.goals - a.goals || b.assists - a.assists || a.name.localeCompare(b.name));
+      const own = rows.some(row => row.own);
+      return `<table data-ui="final-aggregate-stats" data-testid="final-aggregate-stats" aria-label="Player contributions">
+        <thead><tr><th scope="col">Player</th>
+          <th scope="col" aria-label="Goals">G<span>oals</span></th>
+          <th scope="col" aria-label="Assists">A<span>ssists</span></th>
+          ${own ? '<th scope="col" aria-label="Own goals">O<span>wn </span>G<span>oals</span></th>' : ""}
+        </tr></thead>
+        <tbody>${rows.map(row => `<tr ${playerIdentityAttribute(row.id)}>
+          <th scope="row">${playerProfileName(row.id, row.name)}</th>
+          <td>${row.goals}</td><td>${row.assists}</td>${own ? `<td>${row.own}</td>` : ""}
+        </tr>`).join("")}</tbody>
+      </table>`;
     }
 
     function renderFinalGoalSummariesUnavailable() {
@@ -5064,12 +5008,27 @@
       </details>`;
     }
 
+    // The expected-event API trims IDs. A padded legacy ID must instead
+    // use its exact URL, or remain read-only if that URL is unsafe.
+    function canUndoGoal(eventId) {
+      return goalTimeline.at(-1)?.eventId === eventId && eventId === eventId.trim();
+    }
+
+    function goalMenuId(eventId) {
+      // JSON preserves opaque IDs even when HTML would normalise them.
+      return "goal-actions-" + encodeURIComponent(JSON.stringify(eventId));
+    }
+
     function renderGoalTimeline() {
       if (!(goalTimelineElement instanceof HTMLElement)) {
         return;
       }
       showGoals.hidden = !goalTimelineLoaded || goalTimeline.length <= 3;
-      const patchTimeline = (markup) => patchReadOnlyMarkup(goalTimelineElement, markup);
+      const patchTimeline = (markup) => {
+        const menuOpen = openActionMenu && goalTimelineElement.contains(openActionMenu.menu);
+        patchReadOnlyMarkup(goalTimelineElement, markup);
+        if (menuOpen) restoreActionMenu();
+      };
 
       if (!goalTimelineLoaded) {
         patchTimeline(`<li data-ui="empty-note">Goal timeline unavailable.</li>`);
@@ -5087,18 +5046,22 @@
       patchTimeline([...goalTimeline]
         .reverse()
         .map((goal, index) => {
-          const assists =
-            Array.isArray(goal.assistPlayerIds) && goal.assistPlayerIds.length > 0
-              ? goal.assistPlayerIds.map((playerId) => playerNickname(playerId)).join(", ")
-              : "";
+          const assists = (goal.assistPlayerIds ?? []).map(id => playerProfileName(id)).join(", ");
           const latest = goal.eventId === latestEventId;
           const displayTime = goalDisplayTime(goal);
           const scorer = String(playerNickname(goal.scorerPlayerId));
           const eventId = String(goal.eventId ?? "");
           const addressable = goalEventControlAvailable(eventId);
-          const disabledAttribute = finishedActionsDisabled || !addressable ? " disabled" : "";
           const unavailableId = `goal-action-unavailable-${index}`;
-          const reasonAttribute = addressable ? "" : ` aria-describedby="${unavailableId}"`;
+          const trigger = { "data-event-id": addressable ? eventId : "", ...(finishedActionsDisabled || (!addressable && !canUndoGoal(eventId)) ? { disabled: "" } : {}) };
+          const label = `goal by ${scorer} at ${displayTime}`;
+          const actions = renderClientIconButton({
+            icon: "pencil", label: `Edit ${label}`, text: "Edit goal",
+            attributes: { ...trigger, "data-action": "edit-goal", ...(!addressable ? { disabled: "", "aria-describedby": unavailableId } : {}) },
+          }) + renderClientIconButton({
+            icon: "trash-2", label: `Delete ${label}`, text: "Delete goal", variant: "danger",
+            attributes: { ...trigger, "data-action": "delete-goal" },
+          });
           const scoringContext = goal.ownGoal
             ? `<span data-ui="own-goal-marker" aria-label="Own goal">OG</span>`
             : renderGoalTeamChip(goal.scoringTeamId, "Scoring team");
@@ -5115,21 +5078,10 @@
                 </span>
                 ${renderThirdIndicator(goal.third)}
               </div>
-              ${assists ? `<small>Assists: ${goal.assistPlayerIds.map(id => playerProfileName(id)).join(", ")}</small>` : ""}
+              ${assists ? `<small>Assists: ${assists}</small>` : ""}
               ${addressable ? "" : `<small id="${unavailableId}">Editing isn’t available for this goal.</small>`}
             </div>
-            <div data-ui="row-action-buttons">
-              <button data-ui="icon-button" type="button" data-action="edit-goal" data-event-id="${escapeHtml(
-                addressable ? eventId : "",
-              )}" aria-label="Edit ${escapeHtml(scorer)} goal at ${escapeHtml(displayTime)}" title="Edit goal"${reasonAttribute}${
-                disabledAttribute
-              }>${renderClientIcon("pencil")}</button>
-              <button data-ui="icon-button" data-variant="danger" type="button" data-action="delete-goal" data-event-id="${escapeHtml(
-                addressable ? eventId : "",
-              )}" aria-label="Delete ${escapeHtml(scorer)} goal at ${escapeHtml(displayTime)}" title="Delete goal"${reasonAttribute}${
-                disabledAttribute
-              }>${renderClientIcon("trash-2")}</button>
-            </div>
+            ${renderClientActionMenu(goalMenuId(eventId), label, actions, {}, trigger)}
           </li>`;
         })
         .join(""));
@@ -5416,20 +5368,19 @@
     }
 
     function focusGoalLogAction(operation) {
-      const action = operation.kind === "delete" ? "delete-goal" : "undo-last-goal";
-      const candidates = [...root.querySelectorAll('button[data-action]')].filter((button) =>
-        button.getAttribute("data-action") === action && !button.disabled && actionElementVisible(button));
+      const candidates = [...goalTimelineElement.querySelectorAll('[data-action="toggle-action-menu"]')]
+        .filter((button) => !button.disabled && actionElementVisible(button));
       const target = candidates.find((button) => button.getAttribute("data-event-id") === operation.eventId) ?? candidates[0];
       if (target instanceof HTMLElement) target.focus();
-      else if (!undoLastGoalButton.disabled && actionElementVisible(undoLastGoalButton)) undoLastGoalButton.focus();
       else focusNextGoal();
     }
 
     async function performGoalOperation(operation, initiator) {
       if (!operation || goalMutationInFlight || operation !== goalOperation || timerMutationPending || clockOperation || !canScoreGame()) return;
       const finishFocus = trackScoringOperationFocus(initiator);
-      const saved = operation.kind === "create" ? "Goal recorded" : operation.kind === "edit" ? "Goal updated" : operation.kind === "delete" ? "Goal deleted" : "Latest goal undone";
-      const progress = operation.kind === "delete" ? "Deleting goal" : operation.kind === "undo" ? "Undoing latest goal" : "Saving goal";
+      const saved = operation.kind === "create" ? "Goal recorded" : operation.kind === "edit" ? "Goal updated" : "Goal deleted";
+      const deleting = operation.kind === "delete" || operation.kind === "undo";
+      const progress = deleting ? "Deleting goal" : "Saving goal";
       goalMutationInFlight = true;
       scoreboardState = "refreshing";
       if (isGameFinished()) finishedResultState = "refreshing";
@@ -5450,17 +5401,17 @@
             document.getElementById("save-rejected").hidden = goalPanel.hidden;
             scoreboardState = operation.previousScoreboardState;
             finishedResultState = operation.previousFinishedResultState;
-            showError(error instanceof Error ? error.message : "The goal change was rejected.");
-            setStatus(operation.kind === "delete" ? "The goal was not deleted. Review the error and try again."
-              : operation.kind === "undo" ? "The latest goal was not undone. Review the error and try again."
-                : "Goal was not saved. Review the error and try again.", "error");
+            showError(operation.kind === "undo" && ["latest_goal_changed", "not_latest_goal"].includes(error.responseCode)
+              ? "The latest goal changed. Check the goal list before trying again."
+              : error instanceof Error ? error.message : "The goal change was rejected.");
+            setStatus(deleting ? "The goal was not deleted. Review the error and try again."
+              : "Goal was not saved. Review the error and try again.", "error");
           } else {
             operation.uncertain = true;
             scoreboardState = "uncertain";
             if (isGameFinished()) finishedResultState = "uncertain";
-            const message = operation.kind === "delete" ? "Could not confirm the deletion. Retry the same action."
-              : operation.kind === "undo" ? "Could not confirm the undo. Retry the same action."
-                : "Could not confirm whether the goal was saved. Retry with the same details.";
+            const message = deleting ? "Could not confirm the deletion. Retry the same action."
+              : "Could not confirm whether the goal was saved. Retry with the same details.";
             showError(message, { includesOutcome: true });
           }
           return;
@@ -5797,19 +5748,25 @@
       else renderRosterTeams();
       syncGameModeState();
       if (openActionMenu && (playerPoolElement?.contains(openActionMenu.menu) || rosterTeamsElement?.contains(openActionMenu.menu))) {
-        // Older browsers may close a native popover when its row moves. Keep
-        // the same surface/trigger and restore only its presentation state.
-        if (openActionMenu.topLayer) {
-          try {
-            if (!openActionMenu.surface.matches(":popover-open")) openActionMenu.surface.showPopover({ source: openActionMenu.trigger });
-          } catch {
-            openActionMenu.topLayer = false;
-            openActionMenu.surface.removeAttribute("popover");
-          }
-        }
-        positionActionMenu();
+        restoreActionMenu();
       } else if (openActionMenu && !openActionMenu.menu.isConnected) closeActionMenu();
       if (focus && !active.isConnected) restoreRosterFocus(focus);
+    }
+
+    function restoreActionMenu() {
+      if (!openActionMenu) return;
+      if (!openActionMenu.menu.isConnected) return closeActionMenu();
+      // Older browsers may close a native popover when its row moves. Keep
+      // the same surface/trigger and restore only its presentation state.
+      if (openActionMenu.topLayer) {
+        try {
+          if (!openActionMenu.surface.matches(":popover-open")) openActionMenu.surface.showPopover({ source: openActionMenu.trigger });
+        } catch {
+          openActionMenu.topLayer = false;
+          openActionMenu.surface.removeAttribute("popover");
+        }
+      }
+      positionActionMenu();
     }
 
     function captureRosterFocus() {
@@ -6631,9 +6588,10 @@
         const active = activeClock();
         if (active?.third !== operation.third) success = "Third " + operation.third + " ended. Check the match log.";
         else if (clockVersion(active) % 2) success = "Clock paused.";
-        else success = draftThird ? "Clock running. Check the goal before saving." : "Clock running.";
+        else success = draftThird ? "Check the goal before saving." : "";
       } else {
-        success = "Third " + operation.third + (operation.kind === "start" ? " started." : " finished.");
+        success = buildTimerState(currentGame).status === "complete" ? ""
+          : "Third " + operation.third + (operation.kind === "start" ? " started." : " finished.");
       }
       if (!resultAvailable) showError("Game finished. The latest result could not be loaded. Reload to try again.", { includesOutcome: true });
       else if (!accessAvailable) showError("Game finished. Player details could not be refreshed. Reload to try again.", { includesOutcome: true });
@@ -7212,30 +7170,27 @@
         focusNextGoal();
       });
 
-      undoLastGoalButton.addEventListener("click", () => {
-        if (goalMutationInFlight || goalOperation || timerMutationPending || clockOperation || !canScoreGame() || !goalTimelineLoaded) return;
-        const latest = goalTimeline.at(-1);
-        if (!latest) return;
-        goalOperation = newGoalOperation("undo", latest.eventId);
-        void performGoalOperation(goalOperation, undoLastGoalButton);
-      });
-
       root.addEventListener("click", (event) => {
         const target = event.target instanceof Element ? event.target.closest("button[data-action]") : null;
         if (!(target instanceof HTMLButtonElement)) return;
         const action = target.getAttribute("data-action");
         if (action !== "edit-goal" && action !== "delete-goal") return;
         if (target.disabled || goalMutationInFlight || goalOperation || timerMutationPending || clockOperation || !canScoreGame() || !goalTimelineLoaded) return;
-        const eventId = target.getAttribute("data-event-id");
-        const goal = goalTimeline.find((item) => item.eventId === eventId);
-        if (!goal || !goalEventControlAvailable(eventId)) return;
+        const menu = actionMenuParts(target.closest('[data-ui="action-menu"]'));
+        if (!menu || !goalTimelineElement.contains(menu.menu)) return;
+        const goal = goalTimeline.find((item) => goalMenuId(item.eventId) === menu.surface.id);
+        if (!goal) return;
+        const undo = action === "delete-goal" && canUndoGoal(goal.eventId);
+        if (!undo && !goalEventControlAvailable(goal.eventId)) return;
+        menu.trigger.focus({ preventScroll: true });
         if (action === "edit-goal") {
           populateGoalForm(goal);
           return;
         }
         if (!window.confirm("Delete " + playerNickname(goal.scorerPlayerId) + " goal at " + goalDisplayTime(goal) + "?")) return;
-        goalOperation = newGoalOperation("delete", eventId);
-        void performGoalOperation(goalOperation, target);
+        // Freeze the exact target and transport before a retry or a remote score.
+        goalOperation = newGoalOperation(undo ? "undo" : "delete", goal.eventId);
+        void performGoalOperation(goalOperation, menu.trigger);
       });
     }
 
@@ -7497,9 +7452,6 @@
         renderGoalTimeline();
         renderRosterSetup();
         renderPicker();
-        for (const button of goalTimelineElement?.querySelectorAll("button[data-event-id]") ?? []) {
-          button.disabled = !canScoreGame() || !goalTimeline.some((goal) => goal.eventId === button.getAttribute("data-event-id"));
-        }
       } finally {
         refreshingPresentation = false;
       }

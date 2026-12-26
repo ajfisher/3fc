@@ -1056,7 +1056,7 @@ test.describe("M2 local-stack smoke", () => {
 
       await selectGameMode(page, "run");
       await expect(page.locator("#open-goal")).toBeHidden();
-      await expect(page.getByTestId("undo-last-goal")).toBeVisible();
+      await expect(page.getByTestId("undo-last-goal")).toHaveCount(0);
       await startThird(page, 1);
       await page.locator("#open-goal").click();
       await page.locator('#goal-scoring-team input[type="radio"][value="red"]').locator("..").click();
@@ -1096,7 +1096,7 @@ test.describe("M2 local-stack smoke", () => {
 
       await expect(page.getByTestId("game-mode-final")).toBeVisible();
       await expect(page.getByTestId("game-result-summary")).toBeVisible();
-      await expect(page.getByTestId("panel-game-final").getByRole("heading", { name: "Match summary" })).toBeVisible();
+      await expect(page.getByTestId("panel-game-final").getByRole("heading", { name: "Red win" })).toBeVisible();
       await expect(page.getByTestId("finalisation-context")).toBeHidden();
       await expect(page.getByTestId("finalisation-context")).not.toContainText(/Game|Timeline/);
       await expect(page.getByTestId("game-result-outcome")).toHaveText("Red win");
@@ -1107,8 +1107,8 @@ test.describe("M2 local-stack smoke", () => {
       await expect(resultTeams.locator('[data-ui="result-team"][data-team-id="blue"]')).toContainText(/Conceded\s*1/);
       await expect(resultTeams.locator('[data-ui="result-team"][data-team-id="blue"]')).toContainText(/Scored\s*0/);
       await expect(page.locator('[data-ui="final-team-log"]')).toHaveCount(0);
-      await expect(page.getByTestId("final-scorer-stats").locator("li").filter({ hasText: ariNickname })).toContainText("1");
-      await expect(page.getByTestId("final-assist-stats").locator("li").filter({ hasText: beaNickname })).toContainText("1");
+      await expect(page.getByTestId("final-aggregate-stats").locator("tbody tr").filter({ hasText: ariNickname }).locator("td").nth(0)).toHaveText("1");
+      await expect(page.getByTestId("final-aggregate-stats").locator("tbody tr").filter({ hasText: beaNickname }).locator("td").nth(1)).toHaveText("1");
       const fullGoalLog = page.getByTestId("final-full-goal-log");
       await expect(fullGoalLog).toContainText(ariNickname);
       await fullGoalLog.locator("summary").click();
@@ -1142,7 +1142,7 @@ test.describe("M2 local-stack smoke", () => {
       await expect(page.locator("#goal-form-note")).not.toContainText("final whistle");
       await expect(page.locator('[data-action="edit-goal"]').first()).toBeEnabled();
       await expect(page.locator('[data-action="delete-goal"]').first()).toBeEnabled();
-      await expect(page.getByTestId("undo-last-goal")).toBeEnabled();
+      await expect(page.locator('#goal-timeline [data-action="toggle-action-menu"]').first()).toBeEnabled();
     } catch (error) {
       testFailed = true;
       throw error;

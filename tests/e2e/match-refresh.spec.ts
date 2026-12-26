@@ -282,6 +282,7 @@ for (const [width, theme] of [[320, "light"], [390, "dark"]] as const) {
       await expect(observer.locator('#live-scoreboard [data-team-id="red"] dl div').filter({ has: observer.locator("dt", { hasText: "Scored" }) }).locator("dd")).toHaveText("2");
       await expect(observer).toHaveURL(`${origin}${gamePath}#score`);
       const latest = backend.goals.at(-1)!;
+      await author.locator(`[data-action="toggle-action-menu"][data-event-id="${latest.eventId}"]`).click();
       await author.locator(`[data-action="edit-goal"][data-event-id="${latest.eventId}"]`).click();
       await author.locator(`#scorer-choices [data-player-id="${backend.players[1].playerId}"]`).click();
       await author.getByTestId("add-goal").click();
@@ -289,6 +290,7 @@ for (const [width, theme] of [[320, "light"], [390, "dark"]] as const) {
       await refresh(observer);
       await expect(observer.locator(`[data-ui="goal-event"][data-event-id="${latest.eventId}"] [data-ui="goal-scorer"]`)).toHaveText("Sam");
       author.once("dialog", dialog => dialog.accept());
+      await author.locator(`[data-action="toggle-action-menu"][data-event-id="${latest.eventId}"]`).click();
       await author.locator(`[data-action="delete-goal"][data-event-id="${latest.eventId}"]`).click();
       await expect(events(author)).toHaveCount(1);
       await refresh(observer); await expect(events(observer)).toHaveCount(1);
@@ -325,6 +327,31 @@ for (const [width, theme] of [[320, "light"], [390, "dark"]] as const) {
   });
 }
 
+test("a scorer keeps the same goal menu through remote additions and deletions", async ({ browser }) => {
+  const backend = sharedBackend();
+  const pair = await clients(browser, backend, 320, "dark", "scorekeeper");
+  const { author, observer } = pair;
+  try {
+    await open(author); await open(observer);
+    const first = events(observer).filter({ has: observer.locator('[data-action="toggle-action-menu"][data-event-id="fictional-refresh-goal-1"]') });
+    const trigger = first.locator('[data-action="toggle-action-menu"]');
+    await trigger.click();
+    await recordGoal(author, backend);
+    await refresh(observer); await expect(events(observer)).toHaveCount(2);
+    await expect(first.getByRole("button", { name: /^Delete goal by/ })).toBeVisible();
+    await observer.evaluate(() => Object.defineProperty(Element.prototype, "moveBefore", { value: undefined }));
+    author.once("dialog", dialog => dialog.accept());
+    await events(author).first().locator('[data-action="toggle-action-menu"]').click();
+    await events(author).first().locator('[data-action="delete-goal"]').click();
+    await expect(events(author)).toHaveCount(1);
+    await refresh(observer); await expect(events(observer)).toHaveCount(1);
+    await expect(first.getByRole("button", { name: /^Edit goal by/ })).toBeVisible();
+    await observer.keyboard.press("Escape");
+    await expect(trigger).toBeFocused();
+    expect(backend.writes("observer")).toHaveLength(0); clean(backend);
+  } finally { await pair.close(); }
+});
+
 test("two refs share a paused clock without losing the scorer, keyboard focus or assists", async ({ browser }) => {
   const backend = sharedBackend();
   backend.game.thirds[0].startedAt = new Date(Date.parse(now) - 1_190_000).toISOString();
@@ -358,6 +385,7 @@ test("two refs share a paused clock without losing the scorer, keyboard focus or
     expect(backend.writes("observer")).toHaveLength(0);
     await toggle.press("Enter");
     await expect(toggle).toHaveText("Pause");
+    await expect(author.locator("#setup-status")).toBeHidden();
     // Ninety seconds of wall time were paused. Ten seconds of play take both
     // phones to regulation, then one further second starts stoppage.
     for (const page of [author, observer]) {
@@ -580,6 +608,7 @@ test("a remotely edited goal does not replace the open correction draft", async 
   try {
     await open(author); await open(observer);
     const id = backend.goals[0].eventId;
+    await observer.locator(`[data-action="toggle-action-menu"][data-event-id="${id}"]`).click();
     await observer.locator(`[data-action="edit-goal"][data-event-id="${id}"]`).click();
     await observer.locator("#choose-assists").click();
     const assist = observer.locator(`#goal-assists input[value="${backend.players[6].playerId}"]`);
@@ -590,6 +619,7 @@ test("a remotely edited goal does not replace the open correction draft", async 
     await expect(observer.locator("#timer-phase-label")).toHaveText("Paused");
     await expect(observer.locator("#goal-form-note")).toHaveText("Editing keeps the original time.");
     await expect(observer.getByTestId("add-goal")).toBeEnabled();
+    await author.locator(`[data-action="toggle-action-menu"][data-event-id="${id}"]`).click();
     await author.locator(`[data-action="edit-goal"][data-event-id="${id}"]`).click();
     await author.locator(`#scorer-choices [data-player-id="${backend.players[1].playerId}"]`).click();
     await author.getByTestId("add-goal").click();
@@ -654,6 +684,30 @@ test("an observed committed goal never confirms another client's unresolved save
     expect(backend.goals).toHaveLength(2);
     const writes = backend.writes("author"); expect(writes).toHaveLength(2);
     expect(writes[1].key).toBe(original.key); expect(writes[1].serialized).toBe(original.serialized);
+    expect(backend.writes("observer")).toHaveLength(0); clean(backend);
+  } finally { await pair.close(); }
+});
+
+test("a contribution follows the same player when a correction reorders the table", async ({ browser }) => {
+  const backend = sharedBackend("finished");
+  backend.goals[0].assistPlayerIds = [backend.players[1].playerId];
+  const pair = await clients(browser, backend, 390, "dark", "viewer");
+  const { author, observer } = pair;
+  try {
+    await open(observer, "results"); await open(author, "results");
+    const rows = observer.getByTestId("final-aggregate-stats").locator("tbody tr");
+    const sam = await rows.nth(1).elementHandle();
+    await expect(rows.nth(1).locator("th")).toHaveText("Sam");
+    await author.locator('[data-action="correct-finished-result"]').click();
+    for (let i = 0; i < 2; i++) {
+      await draft(author, backend, 1);
+      await author.getByTestId("add-goal").click();
+      await expect(events(author)).toHaveCount(i + 2);
+    }
+    await refresh(observer, 15_100);
+    await expect(rows.first().locator("th")).toHaveText("Sam");
+    expect(await sam!.evaluate(row => row === row.parentElement?.firstElementChild)).toBe(true);
+    await expect(rows.first().locator("td")).toHaveText(["2", "1"]);
     expect(backend.writes("observer")).toHaveLength(0); clean(backend);
   } finally { await pair.close(); }
 });

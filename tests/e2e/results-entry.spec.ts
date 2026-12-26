@@ -317,7 +317,7 @@ async function expectGeometry(page: Page) {
     const visible = [...document.querySelectorAll<HTMLElement>("button, a[href], input:not([type=hidden]), select, summary")]
       .filter(element => element.checkVisibility({ checkVisibilityCSS: true }));
     const targets = [...new Set(visible.map(element => element.matches('input[type="radio"], input[type="checkbox"]') ? element.closest("label") ?? element : element))];
-    const names = [...document.querySelectorAll<HTMLElement>('[data-ui="final-goal-item"] strong, [data-ui="final-stat-list"] span, #join-result-player, #auth-status')]
+    const names = [...document.querySelectorAll<HTMLElement>('[data-ui="final-goal-item"] strong, [data-ui="final-aggregate-stats"] th[scope="row"], #join-result-player, #auth-status')]
       .filter(element => element.checkVisibility({ checkVisibilityCSS: true }));
     return { width: innerWidth, scroll: Math.max(document.documentElement.scrollWidth, document.body.scrollWidth),
       targets: targets.flatMap(element => {
@@ -336,7 +336,8 @@ async function expectGeometry(page: Page) {
 async function expectResultLabelsFit(page: Page) {
   await expectTeamTotalAlignment(page, '[data-ui="result-team"]');
   const measurements = await page.locator('[data-ui="result-team-list"]').evaluate(list => {
-    const labels = [...list.querySelectorAll("dt")].map(label => {
+    const shared = list.querySelector('[data-ui="score-axis"]')?.getBoundingClientRect().height;
+    const labels = [...list.querySelectorAll(shared ? '[data-ui="score-axis"] span' : "dt")].map(label => {
       const range = document.createRange();
       range.selectNodeContents(label);
       const rectangles = [...range.getClientRects()].filter(rect => rect.width > 0 && rect.height > 0);
@@ -354,9 +355,9 @@ async function expectResultLabelsFit(page: Page) {
         }
       }
     }
-    return { labels, overlaps };
+    return { labels, overlaps, shared };
   });
-  expect(measurements.labels).toHaveLength(6);
+  expect(measurements.labels).toHaveLength(measurements.shared ? 2 : 6);
   for (const label of measurements.labels) {
     // Element boxes alone can fit while their text spills into the next column.
     expect(label.rectangles, `${label.text} remains a complete, unfragmented label`).toHaveLength(1);
@@ -445,7 +446,7 @@ for (const colorScheme of ["light", "dark"] as const) {
       await page.emulateMedia({ colorScheme });
       const fixture = await installFixture(page);
       await openResults(page);
-      await expect(page.getByRole("heading", { name: "Match summary", exact: true })).toBeVisible();
+      await expect(page.getByRole("heading", { name: "Red win", exact: true })).toBeVisible();
       await expect(page.getByTestId("game-result-outcome")).toHaveText("Red win");
       await expect(page.locator('[data-ui="result-team"]')).toHaveCount(3);
       expect(await page.locator('[data-ui="result-team"]').evaluateAll(elements => elements.map(element => element.getAttribute("data-team-id")))).toEqual(teamIds);
@@ -580,11 +581,14 @@ for (const result of ["tiebreak", "two-draw", "draw", "zero"] as const) {
     const log = await openFullLog(page);
     if (result === "zero") {
       await expect(log).toContainText("No goals recorded.");
-      await expect(page.getByTestId("final-own-goal-stats")).toHaveCount(0);
+      await expect(page.getByTestId("final-aggregate-stats")).toHaveCount(0);
     } else {
-      await expect(page.getByTestId("final-scorer-stats").getByText("Sam", { exact: true })).toHaveCount(2);
-      await expect(page.getByTestId("final-own-goal-stats")).toContainText(fixture.players[13].nickname);
-      await expect(page.getByTestId("final-scorer-stats")).not.toContainText(fixture.players[13].nickname);
+      await expect(page.getByTestId("final-aggregate-stats").getByText("Sam", { exact: true })).toHaveCount(2);
+      const contributions = page.getByRole("table", { name: "Player contributions" });
+      await expect(contributions.getByRole("columnheader")).toHaveCount(4);
+      const own = contributions.locator("tbody tr").filter({ hasText: fixture.players[13].nickname });
+      await expect(own.locator("td").first()).toHaveText("0");
+      await expect(own.locator("td").last()).toHaveText("1");
       await expect(log).toContainText(fixture.players[18].nickname);
     }
     expectClean(fixture);

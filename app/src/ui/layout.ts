@@ -1271,8 +1271,10 @@ export function renderGamePage(apiBaseUrl: string, input: GameContextPageInput):
         </fieldset>
         <details id="goal-assists-dropdown" data-ui="run-secondary-scoring" data-testid="goal-assists-dropdown">
           <summary>Assists</summary>
-          <p id="assist-context"></p>
-          <p data-ui="field-hint">Up to 3 players</p>
+          <div data-ui="assist-heading">
+            <p id="assist-context"></p>
+            <span id="assist-count" role="status">Assists · 0 of 3</span>
+          </div>
           <div id="goal-assists" data-ui="assist-list" data-testid="goal-assists"></div>
         </details>
         <span id="goal-assists-summary" data-ui="assist-summary"></span>
@@ -1287,36 +1289,28 @@ export function renderGamePage(apiBaseUrl: string, input: GameContextPageInput):
     </section>
   </div>`;
   const latestGoalsPanel = `<section data-ui="run-latest-goals" data-testid="run-latest-goals" aria-labelledby="latest-goals-heading">
-      <header data-ui="latest-goals-heading">
-        <h2 id="latest-goals-heading">Latest goals</h2>
-        ${renderButton("Undo last goal", "secondary", {
-          type: "button", "data-action": "undo-last-goal", "data-testid": "undo-last-goal",
-        })}
-      </header>
+      <h2 id="latest-goals-heading">Latest goals</h2>
       <ol id="goal-timeline" data-ui="goal-timeline" data-testid="goal-timeline"></ol>
       ${renderButton("Show all goals", "secondary", { type: "button", id: "show-goals", hidden: "", "aria-controls": "goal-timeline", "aria-expanded": "false" })}
     </section>`;
-  const finalPanel = renderPanel(
-    "Match summary",
-    "",
-    `<div data-ui="finalisation-board" data-testid="finalisation-board">
+  const finalPanel = `<article data-ui="panel" data-testid="panel-game-final">
+    <div data-ui="finalisation-board" data-testid="finalisation-board">
       <dl data-ui="final-summary-status" data-testid="finalisation-context" hidden>
         <div><dt>Status</dt><dd id="final-game-status">Loading…</dd></div>
       </dl>
       <div data-ui="game-result-summary" id="game-result-summary" data-testid="game-result-summary" hidden></div>
-    </div>`,
-    `<div data-ui="mode-actions">
+    </div>
+    <footer data-ui="mode-actions">
       ${renderIconButton({
         icon: "pencil", label: "Correct result", text: "Correct result",
         attributes: {
-        "data-action": "correct-finished-result",
-        "data-game-capability": "correct", hidden: "", disabled: "",
-        "data-testid": "game-mode-back-run",
+          "data-action": "correct-finished-result",
+          "data-game-capability": "correct", hidden: "", disabled: "",
+          "data-testid": "game-mode-back-run",
         },
       })}
-    </div>`,
-    "panel-game-final",
-  );
+    </footer>
+  </article>`;
 
   return `<!doctype html>
 <html lang="en">

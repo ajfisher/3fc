@@ -7,7 +7,7 @@ export async function expectTeamTotalAlignment(page: Page, selector: string) {
       const range = document.createRange(); range.selectNodeContents(element);
       return { rect: range.getBoundingClientRect(), fragments: range.getClientRects().length };
     };
-    const axis = [...document.querySelectorAll('[data-ui="score-axis"] span')].filter(span => span.getBoundingClientRect().height && elements[0]?.closest("#live-scoreboard"));
+    const axis = [...elements[0].parentElement!.querySelectorAll('[data-ui="score-axis"] span')].filter(span => span.getBoundingClientRect().height);
     const middle = (rect: DOMRect) => rect.top + rect.height / 2;
     return { axis: axis.map(span => span.textContent), zoom: Number.parseFloat(getComputedStyle(document.documentElement).zoom) || 1,
       teams: elements.map(team => {
