@@ -1,17 +1,21 @@
 # Live-scoring presentation and recovery ownership
 
-Scope: UX-04 (#135), based on the gated action-menu PR #148 at
-`ce429963d4b667a67a0123e5c1ff3094aa43dc7f`. This slice changes the existing
-frontend, not scoring rules, API contracts, server authority or durable storage.
-
 ## Presentation and actors
 
-A single document-flow surface coordinates the scoreboard and server-owned
-clock. Red, Blue and Yellow remain in order. Conceded is primary and Scored is
-separately labelled; changing visual order or emphasis never changes arithmetic.
-Goal entry is a native form with labelled team radio groups, a roster scorer
-select and optional assist checkboxes. The latest log retains dot-only team
-relationships with accessible names, full player names and thirds indicators.
+Score keeps the last confirmed totals and server-owned clock visible in a
+compact header. A stale or pending read is labelled. Narrow or short windows
+allow the header to scroll to leave controls accessible. The match log initially
+shows three events. Third history lives in Overview. Results owns the final
+outcome, contributions and full match log.
+
+Add goal opens a native form. Select the scoring team, who they scored against,
+then the scorer. The named buttons use the existing roster and exact player IDs.
+Own goals require only the conceding team. A–Z assists span every team and
+preserve the original order on unchanged edits. Switching destinations keeps the
+draft. End third is blocked during entry and a remote third change requires
+cancelling that draft. An explicit final confirmation opens Results. The site
+uses the same profile, achievement and history flags as the API to describe
+asynchronous processing only where enabled.
 
 Existing league-scoped scorers and organisers may score unfinished games.
 Finished corrections still require an organiser and explicit correction entry.

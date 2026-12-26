@@ -229,13 +229,14 @@ async function openScoring(page: Page, fixture: Awaited<ReturnType<typeof instal
     await page.locator('[data-action="correct-finished-result"]').click();
   }
   await expect(page.getByTestId("game-mode-run")).toBeVisible();
-  await expect(page.locator("#goal-form")).toBeVisible();
+  await expect(page.locator("#goal-form")).toBeHidden();
 }
 
 async function normalDraft(page: Page, fixture: Awaited<ReturnType<typeof installScoringFixture>>) {
+  await page.locator("#open-goal").click();
   await teamRadio(page, "scoring", "red").locator("..").click();
   await teamRadio(page, "conceding", "blue").locator("..").click();
-  await page.locator("#goal-scorer").selectOption(fixture.players[0].playerId);
+  await page.locator(`#scorer-choices [data-player-id="${fixture.players[0].playerId}"]`).click();
   await expect(page.getByTestId("add-goal")).toBeEnabled();
 }
 
@@ -292,6 +293,7 @@ test.use({ timezoneId: "Australia/Melbourne", locale: "en-AU" });
 test("team choices hide radio chrome but retain native keyboard and disabled behaviour", async ({ page }) => {
   const fixture = await installScoringFixture(page);
   await openScoring(page, fixture);
+  await page.locator("#open-goal").click();
   const red = teamRadio(page, "scoring", "red"), blue = teamRadio(page, "scoring", "blue");
   await red.focus(); await page.keyboard.press("Space"); await expect(red).toBeChecked();
   await page.keyboard.press("ArrowRight"); await expect(blue).toBeChecked(); await expect(blue).toBeFocused();
@@ -325,10 +327,10 @@ for (const width of [320, 390, 430, 768, 1280]) test(`scheduled totals share ali
 test("scoring is a stable native navigation destination with no redundant return action", async ({ page }) => {
   const fixture = await installScoringFixture(page, { status: "scheduled" });
   await page.goto(`${origin}${gamePath}#overview`);
-  const entry = page.getByTestId("game-mode-nav").getByRole("link", { name: "Score game", exact: true });
+  const entry = page.getByTestId("game-mode-nav").getByRole("link", { name: "Score", exact: true });
   const overview = page.getByTestId("game-mode-structure-tab");
   await expect(entry).toHaveAttribute("href", "#score");
-  await expect(page.getByRole("button", { name: "Score game", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Score", exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Back to game", exact: true })).toHaveCount(0);
   await entry.click();
   await expect(page.getByTestId("game-mode-run")).toBeVisible();
@@ -356,7 +358,7 @@ for (const colorScheme of ["light", "dark"] as const) {
       await page.emulateMedia({ colorScheme });
       const fixture = await installScoringFixture(page, { malformedColors: true, stoppage: true });
       await openScoring(page, fixture);
-      for (const [group, legend] of [["scoring", "Scoring team"], ["conceding", "Conceding team"]] as const) {
+      for (const [group, legend] of [["scoring", "Scoring team"], ["conceding", "Against"]] as const) {
         const fieldset = page.locator(`#goal-${group}-team`);
         await expect(fieldset).toHaveJSProperty("tagName", "FIELDSET");
         await expect(fieldset.locator("legend")).toHaveText(legend);
@@ -367,7 +369,7 @@ for (const colorScheme of ["light", "dark"] as const) {
       await expect(page.getByTestId("run-match-summary").getByTestId("live-scoreboard")).toBeVisible();
       await expect(page.getByTestId("run-match-summary").getByTestId("timer-display")).toBeVisible();
       await expect(page.getByTestId("add-goal")).toHaveAttribute("type", "submit");
-      await expect(page.getByTestId("add-goal")).toHaveText("Record goal");
+      await expect(page.getByTestId("add-goal")).toHaveText("Save goal");
       await expect(page.getByTestId("run-latest-goals")).toHaveJSProperty("tagName", "SECTION");
       await expect(page.getByTestId("run-latest-goals").getByTestId("undo-last-goal")).toHaveText("Undo last goal");
       expect(await page.locator('#live-scoreboard [data-ui="score-team"]').evaluateAll(elements => elements.map(element => element.getAttribute("data-team-id")))).toEqual(teamIds);
@@ -381,7 +383,7 @@ for (const colorScheme of ["light", "dark"] as const) {
       }
       await expect(page.locator('#goal-timeline [data-ui="third-indicator"][aria-label="Third 1 of 3"]')).toBeVisible();
       await normalDraft(page, fixture);
-      await page.getByTestId("goal-assists-dropdown").locator("summary").click();
+      await page.locator("#choose-assists").click();
       await assist(page, fixture.players[6].playerId).check();
       await assist(page, fixture.players[12].playerId).check();
       await expectGeometry(page);
@@ -397,21 +399,24 @@ for (const colorScheme of ["light", "dark"] as const) {
     await openScoring(page, fixture);
     await page.locator("html").evaluate(element => { element.style.zoom = "2"; });
     await normalDraft(page, fixture);
-    await page.getByTestId("goal-assists-dropdown").locator("summary").click();
+    await page.locator("#choose-assists").click();
     await assist(page, fixture.players[12].playerId).check();
     await expectGeometry(page);
     await expectScoreAndGoalAlignment(page);
     await capture(page, testInfo, `live-scoring-simulated-css-zoom-200-${colorScheme}-768`);
     await page.locator("html").evaluate(element => { element.style.zoom = "1"; });
     await page.setViewportSize({ width: 640, height: 360 });
-    await page.locator("#goal-scorer").focus();
-    await expect(page.locator("#goal-scorer")).toBeFocused();
-    const unobscured = await page.locator("#goal-scorer").evaluate(element => {
+    await page.locator("#choose-assists").click();
+    await page.locator("#scorer-choices button").first().focus();
+    await expect(page.locator("#scorer-choices button").first()).toBeFocused();
+    const unobscured = await page.locator("#scorer-choices button").first().evaluate(element => {
       const rect = element.getBoundingClientRect();
       const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
-      return rect.top >= 0 && rect.bottom <= innerHeight && (hit === element || element.contains(hit));
+      return { top: rect.top, bottom: rect.bottom, height: innerHeight, hit: hit === element || element.contains(hit) };
     });
-    expect(unobscured, "Short-viewport focus is not covered by score/clock content").toBe(true);
+    expect(unobscured.top).toBeGreaterThanOrEqual(0);
+    expect(unobscured.bottom).toBeLessThanOrEqual(unobscured.height);
+    expect(unobscured.hit, "Short-viewport focus is not covered by score/clock content").toBe(true);
     await expectGeometry(page);
     expect(fixture.unexpected).toEqual([]);
   });
@@ -420,13 +425,14 @@ for (const colorScheme of ["light", "dark"] as const) {
 test("keyboard native submission records cross-team assists, enforces three and resets focus", async ({ page }) => {
   const fixture = await installScoringFixture(page, { emptyGoals: true, role: "scorekeeper" });
   await openScoring(page, fixture);
-  await teamRadio(page, "scoring", "red").focus();
+  await page.locator("#open-goal").press("Enter");
+  await expect(teamRadio(page, "scoring", "red")).toBeFocused();
   await page.keyboard.press("Space");
   await expect(teamRadio(page, "scoring", "red")).toBeChecked();
   await teamRadio(page, "conceding", "blue").focus();
   await page.keyboard.press("Space");
-  await page.locator("#goal-scorer").selectOption(fixture.players[0].playerId);
-  const summary = page.getByTestId("goal-assists-dropdown").locator("summary");
+  await page.locator(`#scorer-choices [data-player-id="${fixture.players[0].playerId}"]`).press("Space");
+  const summary = page.locator("#choose-assists");
   await summary.focus(); await page.keyboard.press("Enter");
   const chosen = [fixture.players[1], fixture.players[6], fixture.players[12]];
   for (const player of chosen) { await assist(page, player.playerId).focus(); await page.keyboard.press("Space"); }
@@ -435,23 +441,26 @@ test("keyboard native submission records cross-team assists, enforces three and 
   await expect(assist(page, fixture.players[0].playerId)).toHaveCount(0);
   await page.keyboard.press("Escape");
   await expect(summary).toBeFocused();
-  await page.getByTestId("add-goal").focus(); await page.keyboard.press("Enter");
+  await page.keyboard.press("Tab");
+  await expect(page.getByTestId("add-goal")).toBeFocused();
+  await page.keyboard.press("Enter");
   await expect(latestGoals(page)).toHaveCount(1);
   expect(fixture.mutations()).toHaveLength(1);
-  expect(fixture.mutations()[0].body).toEqual({ scoringTeamId: "red", concedingTeamId: "blue", scorerPlayerId: fixture.players[0].playerId, ownGoal: false, assistPlayerIds: chosen.map(player => player.playerId) });
+  expect(fixture.mutations()[0].body).toEqual({ scoringTeamId: "red", concedingTeamId: "blue", scorerPlayerId: fixture.players[0].playerId, ownGoal: false, assistPlayerIds: [...chosen].sort((a, b) => a.nickname.localeCompare(b.nickname)).map(player => player.playerId) });
   await expectReset(page);
-  await expect(teamRadio(page, "scoring", "red")).toBeFocused();
+  await expect(page.locator("#open-goal")).toBeFocused();
   expect(fixture.unexpected).toEqual([]);
 });
 
 test("own goal records a null scoring team and only the conceding tally", async ({ page }) => {
   const fixture = await installScoringFixture(page, { emptyGoals: true });
   await openScoring(page, fixture);
+  await page.locator("#open-goal").click();
   await page.locator("#goal-own-goal").check();
   await expect(page.locator('#goal-scoring-team input:enabled')).toHaveCount(0);
   await teamRadio(page, "conceding", "blue").locator("..").click();
-  await page.locator("#goal-scorer").selectOption(fixture.players[6].playerId);
-  await page.getByTestId("goal-assists-dropdown").locator("summary").click();
+  await page.locator(`#scorer-choices [data-player-id="${fixture.players[6].playerId}"]`).click();
+  await page.locator("#choose-assists").click();
   await assist(page, fixture.players[12].playerId).check();
   await page.getByTestId("add-goal").click();
   await expect(latestGoals(page)).toHaveCount(1);
@@ -462,6 +471,41 @@ test("own goal records a null scoring team and only the conceding tally", async 
   await expect(latestGoals(page).locator('[data-ui="own-goal-marker"]')).toBeVisible();
   await expectReset(page);
   expect(fixture.unexpected).toEqual([]);
+});
+
+for (const width of [320, 390, 430]) test(`the ref can read the clock throughout entry, save and return at ${width}`, async ({ page }, testInfo) => {
+  await page.setViewportSize({ width, height: width === 320 ? 568 : 800 });
+  const fixture = await installScoringFixture(page);
+  await openScoring(page, fixture);
+  await normalDraft(page, fixture);
+  await expect(page.getByTestId("finish-third")).toBeHidden();
+  await capture(page, testInfo, `entry-${width}`);
+  await page.locator("#choose-assists").click();
+  const rows = page.locator("#goal-assists label");
+  const names = await rows.evaluateAll(labels => labels.map(label => label.querySelector("span")!.firstChild!.textContent!.trim()));
+  expect(names).toEqual([...names].sort((a,b) => a.localeCompare(b, "en", { sensitivity: "base" })));
+  await rows.last().click();
+  await expect(page.locator("#timer-display")).toBeInViewport();
+  await expect(page.locator("#live-scoreboard")).toBeInViewport();
+  await page.goBack();
+  await expect(page.locator("#scorer-choices")).toBeVisible();
+  await expect(page.locator("#goal-assists input:checked")).toHaveCount(1);
+  const gate = deferred();
+  fixture.plans.push({ kind: "goal", gate });
+  try {
+    await page.getByTestId("add-goal").click();
+    await expect(page.locator("#live-scoreboard")).toContainText("Last confirmed score");
+    await expect(page.locator("#live-scoreboard dd").last()).toBeInViewport();
+  } finally { gate.release(); }
+  await expect(page.locator("#open-goal")).toBeEnabled();
+  await expect(page.locator("#timer-display")).toBeInViewport();
+  await expect(page.locator("#live-scoreboard")).toBeInViewport();
+  await expect(page.locator('#goal-timeline [data-ui="goal-event"]:visible')).toHaveCount(3);
+  await page.locator("#show-goals").click();
+  await expect(latestGoals(page).last()).toBeVisible();
+  await expect(page.locator("#open-goal")).toBeInViewport();
+  await page.screenshot({ path: testInfo.outputPath(`saved-${width}.png`), scale: "css" });
+  expect(fixture.mutations()).toHaveLength(1);
 });
 
 test("pending submit is latched and a later navigation keeps its focus", async ({ page }) => {
@@ -541,7 +585,7 @@ test("older goal edit, deletion cancel/confirm and undo retain their event targe
   const oldest = fixture.goals[0].eventId;
   await page.locator(`[data-action="edit-goal"][data-event-id="${oldest}"] [data-ui="icon"]`).click();
   await expect(page.getByTestId("add-goal")).toHaveText("Save changes");
-  await page.locator("#goal-scorer").selectOption(fixture.players[1].playerId);
+  await page.locator(`#scorer-choices [data-player-id="${fixture.players[1].playerId}"]`).click();
   await page.getByTestId("add-goal").click();
   await expect(page.locator(`#goal-timeline [data-event-id="${oldest}"] [data-ui="goal-scorer"]`)).toHaveText("Sam");
   expect(fixture.mutations()[0].path).toBe(`${apiPath}/goals/${oldest}`);
@@ -588,7 +632,7 @@ test("finished correction has an explicit zero-write exit and cannot be rearmed 
   await expect(correction).toHaveAttribute("href", "#score");
   await expect(correction).toHaveAttribute("aria-current", "page");
   await expect(page.locator("#finished-correction-actions").getByRole("heading", { name: "Correct result", exact: true })).toBeVisible();
-  await expect(page.getByRole("link", { name: "Score game", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "Score", exact: true })).toHaveCount(0);
   await page.getByTestId("game-mode-players-tab").click();
   await expect(correction).toBeVisible();
   await correction.click();
@@ -658,7 +702,7 @@ test("pending and uncertain correction protects retry ownership until a confirme
 test("fresh finished correction permits assists and clears a committed draft when reads fail", async ({ page }) => {
   const fixture = await installScoringFixture(page, { status: "finished" });
   await openScoring(page, fixture); await normalDraft(page, fixture);
-  await page.getByTestId("goal-assists-dropdown").locator("summary").click();
+  await page.locator("#choose-assists").click();
   await expect(assist(page, fixture.players[12].playerId)).toBeEnabled();
   await assist(page, fixture.players[12].playerId).check();
   fixture.plans.push({ kind: "goal", failGoalRead: true, failGameRead: true });
@@ -680,11 +724,13 @@ test("third controls preserve explicit game finalisation and browser history", a
     await page.getByTestId("start-third").click();
     await expect(page.locator("#timer-third-label")).toContainText(String(third));
     await expect(page.getByTestId("finish-third")).toBeEnabled();
+    page.once("dialog", dialog => dialog.accept());
     await page.getByTestId("finish-third").click();
     await expect(page.getByTestId(third === 3 ? "finish-game" : "start-third")).toBeEnabled();
   }
   await expect(page.getByTestId("game-mode-run")).toBeVisible();
   await expect(page.getByTestId("game-mode-final-tab")).toBeHidden();
+  page.once("dialog", dialog => dialog.accept());
   await page.getByTestId("finish-game").click();
   await expect(page.getByTestId("game-mode-final")).toBeVisible();
   await expect(page.getByTestId("game-mode-final-tab")).toBeVisible();

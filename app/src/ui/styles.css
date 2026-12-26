@@ -293,6 +293,7 @@ body {
 
 [data-ui="site-header"] {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
   gap: 1rem;
@@ -1105,19 +1106,21 @@ body {
 
 [data-ui="run-console"] {
   display: grid;
-  /* Tablet stacks; form and log pair only with room for names and touch targets. */
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, max(26rem, calc((100% - 1rem) / 2))), 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 1rem;
   min-width: 0;
 }
 
 [data-ui="run-match-summary"] {
   container-type: inline-size;
-  grid-column: 1 / -1;
+  position: sticky;
+  align-self: start;
+  top: var(--nav-height);
+  z-index: 3;
   display: grid;
-  gap: 1rem;
+  gap: .4rem;
   min-width: 0;
-  padding: 1rem;
+  padding: .5rem;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
@@ -1158,6 +1161,7 @@ body {
 }
 
 [data-ui="run-scoring-panel"] {
+  container-type: inline-size;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 1rem;
@@ -1170,7 +1174,7 @@ body {
 
 [data-ui="run-timer-panel"] {
   min-width: 0;
-  padding-top: 1rem;
+  padding-top: .4rem;
   border-top: 1px solid var(--line);
 }
 
@@ -1267,10 +1271,53 @@ body {
   }
 }
 
+#live-scoreboard {
+  grid-template-columns: auto repeat(3, minmax(0, 1fr));
+  gap: .2rem;
+  font-variant-numeric: tabular-nums;
+  [data-ui="score-axis"], article {
+    grid-row: span 3;
+    display: grid;
+    grid-template-rows: subgrid;
+    gap: .15rem;
+    align-items: center;
+  }
+  [data-ui="score-axis"] {
+    font-size: .8125rem;
+    color: var(--ink-soft);
+    span:first-child { grid-row: 2; }
+    span:last-child { grid-row: 3; }
+  }
+  header { gap: .15rem; }
+  header strong { font-size: .8125rem; overflow-wrap: anywhere; }
+  dl, dl > div { display: contents; }
+  dt { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  dl > div:first-child dd { font-size: 1.85rem; }
+  p { margin: 0; font-weight: 700; }
+}
+#score-feedback, #scores-stale { margin: 0; font-size: .875rem; }
+[data-page="game"] #game-mode-run [data-ui="run-console"] :is(label, summary, input, button, a) {
+  scroll-margin-block: calc(var(--nav-height) + var(--score-height, 13rem) + .5rem) 6rem;
+}
+[data-page="game"][data-short-score] [data-ui="run-match-summary"] { position: static; }
+@media (max-height: 440px) {
+  [data-ui="run-match-summary"], #goal-form [data-ui="goal-footer"] { position: static; }
+  [data-page="game"] #game-mode-run [data-ui="run-console"] :is(label, input, button, a) { scroll-margin-block: .5rem; }
+}
+@container (max-width: 16rem) {
+  #live-scoreboard {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    [data-ui="score-axis"] { display: none; }
+    dt { position: static; width: auto; height: auto; clip-path: none; overflow-wrap: anywhere; }
+    dl > div { display: grid; }
+    header { display: flex; flex-direction: column; }
+  }
+}
+
 /* Enlarged type/zoom may leave less room than three readable labelled totals. */
 @container (max-width: 15rem) {
-  :is([data-ui="live-scoreboard"], [data-ui="result-team-list"]) { grid-template-columns: minmax(0, 1fr); }
-  :is([data-ui="score-team"], [data-ui="result-team"]) {
+  [data-ui="result-team-list"] { grid-template-columns: minmax(0, 1fr); }
+  [data-ui="result-team"] {
     padding-block: 0.5rem;
     dl { grid-template-columns: minmax(0, 1fr); }
   }
@@ -1425,45 +1472,71 @@ body {
   }
 }
 
-[data-ui="run-secondary-scoring"] {
-  border: 1px solid var(--line);
-  border-radius: var(--radius-lg);
-  padding: 0.5rem 0.75rem;
+[data-ui="run-secondary-scoring"] > summary { display: none; }
+#assist-context { margin: 0; font-weight: 700; overflow-wrap: anywhere; }
+#goal-form:has(details[open]) > :is(fieldset, [data-ui="goal-kind"]) { display: none; }
+
+[data-ui="goal-footer"] {
+  position: sticky;
+  bottom: 0;
+  #save-rejected { grid-column: 1 / -1; margin: 0; font-size: .875rem; }
   background: var(--surface);
+  display: grid;
+  grid-template-columns: 1fr 1fr 1.25fr;
+  gap: .35rem;
+  padding-block: .5rem max(.5rem, env(safe-area-inset-bottom));
+  z-index: 1;
+  button { min-width: 0; padding-inline: .15rem; font-size: .875rem; overflow-wrap: anywhere; }
 
-  > summary {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
+}
+@container (max-width: 15rem) {
+  #goal-form [data-ui="goal-footer"] { position: static; grid-template-columns: 1fr; }
+  #goal-form [data-ui="goal-kind"] { grid-template-columns: 1fr; }
+}
+[data-ui="goal-kind"], [data-ui="scorer-options"] {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 6.5rem), 1fr));
+  gap: .4rem;
+  :is(button, label) {
+    display: flex;
+    justify-content: center;
     align-items: center;
-    gap: 0.65rem;
+    position: relative;
+    min-width: 0;
     min-height: 3rem;
-    list-style: none;
-
-    &::-webkit-details-marker {
-      display: none;
-    }
-
-    [data-icon="chevron-down"] {
-      grid-column: 2;
-      grid-row: 1;
-      width: 1rem;
-      height: 1rem;
-      transition: transform 160ms ease;
-    }
+    padding: .35rem;
+    overflow-wrap: anywhere;
+    font: inherit;
+    font-size: .9rem;
+    font-weight: 700;
+    color: var(--ink-strong);
+    background: var(--surface);
+    border-radius: var(--radius-control);
+    border: 1px solid var(--control-line);
+    cursor: pointer;
   }
-
-  &[open] > summary {
-    margin-bottom: 0.45rem;
-
-    [data-icon="chevron-down"] {
-      transform: rotate(180deg);
-    }
+  :is(button[aria-pressed="true"], label:has(:checked)) {
+    border: 2px solid var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent-strong);
   }
+  label:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+  input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+}
+[data-ui="goal-kind"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+[data-ui="goal-team-choice"] { justify-content: center; }
+#goal-timeline:has(+ [aria-expanded="false"]) > li:nth-child(n+4) { display: none; }
+#game-mode-final a, #goal-timeline a {
+  display: inline-flex;
+  max-width: 100%;
+  min-height: 3rem;
+  min-width: min(3rem, 100%);
+  align-items: center;
+  overflow-wrap: anywhere;
 }
 
 [data-ui="assist-summary"] {
   grid-column: 1 / -1;
-  grid-row: 2;
   min-width: 0;
   overflow-wrap: anywhere;
   text-align: left;
@@ -1500,19 +1573,13 @@ body {
 }
 
 [data-ui="run-timer-bar"] {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  display: flex;
+  flex-wrap: wrap;
   min-width: 0;
-  gap: 1rem;
+  gap: .4rem;
   align-items: center;
-}
-
-[data-ui="button-row"][data-priority="scoring"] {
-  [data-ui="button"][data-variant="primary"] {
-    flex: 1 1 100%;
-    min-height: 3rem;
-    font-size: 1rem;
-  }
+  justify-content: space-between;
+  [data-ui="button-row"] button { font-size: .875rem; padding-inline: .45rem; }
 }
 
 [data-ui="button-row"][data-density="compact"] {
@@ -1721,21 +1788,17 @@ body {
 
 [data-ui="timer-display"] {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: auto auto;
   min-width: 0;
-  gap: 0.2rem;
-
-  span {
-    color: var(--ink-soft);
-    font-weight: 700;
-    font-size: 0.875rem;
-  }
-
+  align-items: center;
+  column-gap: .45rem;
+  span { color: var(--ink-soft); font-weight: 700; font-size: .8125rem; }
   strong {
-    font-family: var(--font-display);
-    font-size: 2.5rem;
+    font-size: 1.65rem;
     line-height: 1;
     font-variant-numeric: tabular-nums;
+    grid-row: 1 / 3;
+    grid-column: 2;
   }
 }
 
@@ -2025,9 +2088,7 @@ body {
   display: grid;
   gap: 0.35rem;
   min-width: 0;
-  max-block-size: min(20rem, 55dvh);
-  overflow-y: auto;
-  overscroll-behavior: contain;
+
   padding: 0.25rem;
 
   [data-ui="check-row"] { min-height: 3rem; }
@@ -2336,7 +2397,7 @@ body {
 
   [data-ui="site-header"] {
     gap: 0.75rem;
-    [data-ui="account-actions"] { flex: 1; }
+    [data-ui="account-actions"] { flex: 1 0 6rem; }
   }
 
   [data-ui="management-form"] [data-ui="button-row"] {

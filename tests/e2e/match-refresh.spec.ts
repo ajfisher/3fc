@@ -231,8 +231,9 @@ async function refresh(page: Page, milliseconds = 5_100) {
 const radio = (page: Page, group: "scoring" | "conceding", team: TeamId) => page.locator(`#goal-${group}-team input[value="${team}"]`);
 const events = (page: Page) => page.locator('#goal-timeline [data-ui="goal-event"]');
 async function draft(page: Page, backend: Backend, scorerIndex = 0) {
+  await page.locator("#open-goal").click();
   await radio(page, "scoring", "red").locator("..").click(); await radio(page, "conceding", "blue").locator("..").click();
-  await page.locator("#goal-scorer").selectOption(backend.players[scorerIndex].playerId);
+  await page.locator(`#scorer-choices [data-player-id="${backend.players[scorerIndex].playerId}"]`).click();
   await expect(page.getByTestId("add-goal")).toBeEnabled();
 }
 async function recordGoal(page: Page, backend: Backend) {
@@ -273,7 +274,7 @@ for (const [width, theme] of [[320, "light"], [390, "dark"]] as const) {
       await expect(observer).toHaveURL(`${origin}${gamePath}#score`);
       const latest = backend.goals.at(-1)!;
       await author.locator(`[data-action="edit-goal"][data-event-id="${latest.eventId}"]`).click();
-      await author.locator("#goal-scorer").selectOption(backend.players[1].playerId);
+      await author.locator(`#scorer-choices [data-player-id="${backend.players[1].playerId}"]`).click();
       await author.getByTestId("add-goal").click();
       await expect(author.locator("#goal-scorer")).toHaveValue("");
       await refresh(observer);
@@ -283,6 +284,7 @@ for (const [width, theme] of [[320, "light"], [390, "dark"]] as const) {
       await expect(events(author)).toHaveCount(1);
       await refresh(observer); await expect(events(observer)).toHaveCount(1);
       for (const third of [1, 2, 3]) {
+        author.once("dialog", dialog => dialog.accept());
         await author.locator('[data-action="finish-active-third"]').click();
         await expect(author.locator('[data-action="finish-active-third"]')).toBeDisabled();
         await refresh(observer); await expect(observer.locator('[data-action="finish-active-third"]')).toBeDisabled();
@@ -292,6 +294,7 @@ for (const [width, theme] of [[320, "light"], [390, "dark"]] as const) {
           await refresh(observer); await expect(observer.locator("#timer-third-label")).toHaveText(`Third ${third + 1}`);
         }
       }
+      author.once("dialog", dialog => dialog.accept());
       await author.locator('[data-action="finish-game"]').click();
       await expect(author.getByTestId("game-mode-final")).toBeVisible();
       await refresh(observer); await expect(observer.locator('[data-action="finish-game"]')).toHaveText("Game finished");
@@ -313,27 +316,47 @@ for (const [width, theme] of [[320, "light"], [390, "dark"]] as const) {
   });
 }
 
+test("an unsaved goal cannot carry over when another scorer advances the clock", async ({ browser }) => {
+  const backend = sharedBackend(); const pair = await clients(browser, backend);
+  const { author, observer } = pair;
+  try {
+    await open(author); await open(observer); await draft(observer, backend);
+    author.once("dialog", dialog => dialog.accept());
+    await author.getByTestId("finish-third").click();
+    await author.getByTestId("start-third").click();
+    await expect(author.locator("#timer-third-label")).toHaveText("Third 2");
+    await refresh(observer);
+    await expect(observer.locator("#goal-form-note")).toContainText("Third 1 ended");
+    await expect(observer.getByTestId("add-goal")).toBeDisabled();
+    await observer.locator("#goal-form").dispatchEvent("submit");
+    expect(backend.writes("observer")).toHaveLength(0);
+    await observer.getByTestId("cancel-goal-edit").click();
+    await expect(observer.locator("#open-goal")).toBeEnabled();
+    clean(backend);
+  } finally { await pair.close(); }
+});
+
 test("remote reads preserve actual goal controls open assists focus and scroll", async ({ browser }, testInfo) => {
   const backend = sharedBackend(); const pair = await clients(browser, backend);
   const { author, observer } = pair;
   try {
     await open(author); await open(observer); await draft(observer, backend);
-    await observer.locator("#goal-assists-dropdown > summary").click();
+    await observer.locator("#choose-assists").click();
     const selectedAssist = observer.locator(`#goal-assists input[value="${backend.players[6].playerId}"]`);
     await selectedAssist.check(); await selectedAssist.focus();
     const preserved = await observer.evaluateHandle(() => {
       const list = document.getElementById("goal-assists")!;
-      list.scrollTop = 100;
+      document.activeElement?.scrollIntoView({ block: "center" });
       return { scorer: document.getElementById("goal-scorer"), radio: document.querySelector('#goal-scoring-team input:checked'),
-        assist: document.activeElement, list, scroll: list.scrollTop, dropdown: document.getElementById("goal-assists-dropdown"), windowScroll: scrollY };
+        assist: document.activeElement, list, top: document.activeElement!.getBoundingClientRect().top, dropdown: document.getElementById("goal-assists-dropdown"), windowScroll: scrollY };
     });
-    expect(await preserved.evaluate(value => value.scroll)).toBeGreaterThan(0);
+    expect(await preserved.evaluate(value => value.windowScroll)).toBeGreaterThan(0);
     await recordGoal(author, backend); await refresh(observer, 15_100);
     await expect(events(observer)).toHaveCount(2);
     expect(await preserved.evaluate(value => ({ scorer: value.scorer === document.getElementById("goal-scorer"),
       radio: value.radio === document.querySelector('#goal-scoring-team input:checked'), focus: value.assist === document.activeElement,
       assistConnected: value.assist?.isConnected, list: value.list === document.getElementById("goal-assists"),
-      scroll: value.list.scrollTop === value.scroll, windowScroll: Math.abs(scrollY - value.windowScroll) < 2,
+      scroll: Math.abs(value.assist!.getBoundingClientRect().top - value.top) < 2, windowScroll: Math.abs(scrollY - value.windowScroll) < 2,
       open: (value.dropdown as HTMLDetailsElement).open }))).toEqual({ scorer: true, radio: true, focus: true, assistConnected: true, list: true, scroll: true, windowScroll: true, open: true });
     await expect(observer.locator("#goal-scorer")).toHaveValue(backend.players[0].playerId);
     await expect(selectedAssist).toBeChecked(); await expect(observer.locator("#setup-status")).toBeHidden();
@@ -442,7 +465,7 @@ test("a remote transfer retains the drafted scorer and assists but blocks an inv
   const { author, observer } = pair;
   try {
     await open(author, "teams"); await open(observer); await draft(observer, backend);
-    await observer.locator("#goal-assists-dropdown > summary").click();
+    await observer.locator("#choose-assists").click();
     const assist = observer.locator(`#goal-assists input[value="${backend.players[6].playerId}"]`);
     await assist.check(); await assist.focus();
     const assistNode = await assist.elementHandle();
@@ -469,11 +492,11 @@ test("a remotely edited goal does not replace the open correction draft", async 
     await open(author); await open(observer);
     const id = backend.goals[0].eventId;
     await observer.locator(`[data-action="edit-goal"][data-event-id="${id}"]`).click();
-    await observer.locator("#goal-assists-dropdown > summary").click();
+    await observer.locator("#choose-assists").click();
     const assist = observer.locator(`#goal-assists input[value="${backend.players[6].playerId}"]`);
     await assist.check(); await assist.focus();
     await author.locator(`[data-action="edit-goal"][data-event-id="${id}"]`).click();
-    await author.locator("#goal-scorer").selectOption(backend.players[1].playerId);
+    await author.locator(`#scorer-choices [data-player-id="${backend.players[1].playerId}"]`).click();
     await author.getByTestId("add-goal").click();
     await expect(author.locator("#goal-scorer")).toHaveValue("");
     await refresh(observer);
@@ -501,6 +524,7 @@ for (const width of [320, 390]) for (const theme of ["light", "dark"] as const) 
       await expect(observer.locator("#game-refresh-message")).toContainText(/updates.*unavailable|last loaded|out of date/i);
       await expect(observer.locator("#game-refresh-message")).toHaveAttribute("role", "status");
       expect(await observer.locator("#live-scoreboard").innerText()).toBe(scoreText);
+      await expect(observer.locator("#scores-stale")).toBeVisible();
       expect(await events(observer).allTextContents()).toEqual(logText);
       await expect(observer).toHaveURL(`${origin}${gamePath}#score`);
       await expect(observer.locator("#setup-status")).toBeHidden();

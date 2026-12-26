@@ -3389,13 +3389,28 @@
     const assignPlayers = document.getElementById("assign-players");
     const assignmentDone = document.getElementById("assignment-done");
     const modePositions = new Map();
+    // Each mode restores its own offset. Native restoration would then scroll a
+    // second time, past the focused control on Back or after device rotation.
+    if ("scrollRestoration" in window.history) window.history.scrollRestoration = "manual";
     const gameNav = root.querySelector('[data-ui="game-mode-nav"]');
+    const goalPanel = root.querySelector('[data-ui="run-scoring-panel"]');
+    const scoreHeader = root.querySelector('[data-ui="run-match-summary"]');
+    const openGoal = document.getElementById("open-goal");
+    const regularGoal = document.getElementById("regular-goal");
+    const chooseAssists = document.getElementById("choose-assists");
+    const scorerOptions = root.querySelector('[data-ui="scorer-options"]');
+    const showGoals = document.getElementById("show-goals");
     const assignmentBar = document.getElementById("assignment-bar");
     if (window.ResizeObserver) {
+      const fitScore = () => root.toggleAttribute("data-short-score", (gameNav.offsetHeight + scoreHeader.offsetHeight) * 1.8 > window.innerHeight);
+      window.addEventListener("resize", fitScore);
       const resize = new ResizeObserver(() => {
+        root.style.setProperty("--score-height", scoreHeader.offsetHeight + "px");
+        fitScore();
         root.style.setProperty("--nav-height", gameNav.offsetHeight + "px");
         root.style.setProperty("--allocation-height", assignmentBar.offsetHeight + "px");
       });
+      resize.observe(scoreHeader);
       resize.observe(gameNav);
       resize.observe(assignmentBar);
     }
@@ -3407,6 +3422,8 @@
     let goalTimelineLoaded = false;
     let finishedResultState = "authoritative";
     let editingGoalId = null;
+    let draftThird = null;
+    let goalTask = 0;
     let goalMutationInFlight = false;
     let currentLeagueRole = null;
     let currentLeagueName = "League";
@@ -3532,7 +3549,7 @@
       const correctionResult = root.querySelector('[data-action="correct-finished-result"]');
       if (correctionResult instanceof HTMLElement) correctionResult.hidden = !capabilities.correct || finishedResultEditing;
       if (correctionResult instanceof HTMLButtonElement) correctionResult.disabled = refreshWriteLocked;
-      setModeLabel("run", isGameFinished() && finishedResultEditing ? "Correction" : "Score game");
+      setModeLabel("run", isGameFinished() && finishedResultEditing ? "Correction" : "Score");
       // A remotely finished game must not remove the current destination or
       // silently enter correction mode. The draft remains here until navigation.
       const scoreTab = document.getElementById("game-mode-tab-run");
@@ -3595,13 +3612,17 @@
       if (previousMode && previousMode !== mode && options.focusPanel) {
         modePositions.set(previousMode, Math.max(0, window.scrollY - gameNavTop()));
       }
-      if (previousMode !== mode && statusElement?.getAttribute("data-state") === "success" && (!errorElement || errorElement.hidden)) setStatus("");
+      if (previousMode !== mode && !(mode === "final" && options.finishedHere) && statusElement?.getAttribute("data-state") === "success" && (!errorElement || errorElement.hidden)) setStatus("");
       const hashes = { structure: "overview", players: "teams", run: "score", final: "results" };
       if (options.history !== false) {
         const hash = `#${hashes[mode]}`;
         if (window.location.hash !== hash) {
           const url = `${window.location.pathname}${window.location.search}${hash}`;
           window.history[options.history === "replace" ? "replaceState" : "pushState"](null, "", url);
+          if (mode === "run" && !goalPanel.hidden && gameNav.offsetHeight) {
+            window.history.pushState({ goalTask }, "");
+            if (goalAssistsDropdown.open) window.history.pushState({ goalTask, assists: true }, "");
+          }
         }
       }
       lastHandledGameHash = window.location.hash;
@@ -3707,6 +3728,13 @@
         setGameMode(gameModeFromHash() ?? (isGameFinished() ? "final" : "structure"), { history: "replace", focusPanel: true });
       }
       restoreRosterTask();
+      if (gameModeFromHash() === "run" && !goalPanel.hidden && !goalOperation && !goalMutationInFlight) {
+        const state = window.history.state;
+        if (state?.goalTask !== goalTask) {
+          resetGoalForm();
+          focusNextGoal();
+        } else if (goalAssistsDropdown.open !== Boolean(state.assists)) toggleAssistView();
+      }
     };
     window.addEventListener("popstate", handleGameHistory);
     window.addEventListener("hashchange", handleGameHistory);
@@ -3866,13 +3894,17 @@
           .join("");
       }
 
-      const clockBlocked = timerMutationPending || goalMutationInFlight || goalOperation !== null;
+      const clockBlocked = !goalPanel.hidden || timerMutationPending || goalMutationInFlight || goalOperation !== null;
       startThirdButton.disabled = clockBlocked || clockOperation !== null || !canScoreGame() || gameFinished || nextThird === null;
       finishThirdButton.disabled = clockBlocked || clockOperation !== null || !canScoreGame() || gameFinished || !activeSegment;
       finishGameButton.disabled = clockBlocked || (clockOperation !== null && clockOperation.kind !== "finish-game") || !canScoreGame() || gameFinished || !allThirdsFinished;
       startThirdButton.textContent = nextThird ? `Start Third ${nextThird}` : "Start Third";
-      finishThirdButton.textContent = activeSegment ? `Finish Third ${activeSegment.third}` : "Finish Third";
-      finishGameButton.textContent = gameFinished ? "Game finished" : clockOperation?.kind === "finish-game" ? "Retry finish game" : "Finish game";
+      finishThirdButton.textContent = "End third";
+      startThirdButton.hidden = !nextThird || gameFinished;
+      finishThirdButton.hidden = !activeSegment || gameFinished || !goalPanel.hidden;
+      finishGameButton.hidden = !allThirdsFinished || gameFinished || !canScoreGame();
+      finishGameButton.textContent = gameFinished ? "Game finished" : clockOperation?.kind === "finish-game" ? "Retry finish game"
+        : root.dataset.awards === "true" ? "Finish game and award achievements" : "Finish game";
       if (refreshGameStateButton instanceof HTMLButtonElement) {
         refreshGameStateButton.hidden = !clockOperation?.uncertain;
         refreshGameStateButton.disabled = refreshAccountLocked || refreshWriteLocked || timerMutationPending || !clockOperation?.uncertain;
@@ -4434,6 +4466,7 @@
         return;
       }
 
+      let notice = "";
       if (scoreboardState !== "authoritative") {
         const message = scoreboardState === "unavailable"
           ? "Scores unavailable. Reload to try again."
@@ -4442,17 +4475,17 @@
           : scoreboardState === "refreshing"
             ? "Refreshing scores…"
             : "Loading scores…";
-        liveScoreboardElement.innerHTML = `<p data-ui="empty-note" data-testid="live-scoreboard-${escapeHtml(scoreboardState)}">${message}</p>`;
-        return;
+        notice = `<p data-ui="empty-note" data-testid="live-scoreboard-${escapeHtml(scoreboardState)}">${scoreboardTeams.length ? "Last confirmed score. " : ""}${message}</p>`;
       }
 
       const teams = scoreboardTeamsInRosterOrder();
       if (teams.length === 0) {
-        liveScoreboardElement.innerHTML = `<p data-ui="empty-note">Teams load before scoring.</p>`;
+        liveScoreboardElement.innerHTML = notice || `<p data-ui="empty-note">Teams load before scoring.</p>`;
         return;
       }
 
-      liveScoreboardElement.innerHTML = teams.map(team => renderTeamTotal(team, "score-team")).join("");
+      liveScoreboardElement.innerHTML = '<div data-ui="score-axis" aria-hidden="true"><span>Conceded</span><span>Scored</span></div>'
+        + teams.map(team => renderTeamTotal(team, "score-team")).join("") + notice;
     }
 
     function selectedAssistPlayerIds() {
@@ -4465,6 +4498,9 @@
         .filter((value) => value.length > 0)
         .slice(0, 3);
     }
+
+    const byPlayerName = (a, b) => a.nickname.localeCompare(b.nickname, "en", { sensitivity: "base" })
+      || a.teamId.localeCompare(b.teamId) || a.playerId.localeCompare(b.playerId);
 
     function renderGoalAssistChoices(scorerPlayerId, seedAssistPlayerIds = null) {
       if (!(goalAssistsElement instanceof HTMLElement) || !(goalAssistsSummaryElement instanceof HTMLElement)) {
@@ -4486,6 +4522,7 @@
         }
       }
 
+      rostered.sort(byPlayerName);
       if (rostered.length === 0) {
         goalAssistsElement.innerHTML = `<p data-ui="empty-note">No assist options yet.</p>`;
         goalAssistsSummaryElement.textContent = "No options";
@@ -4524,6 +4561,36 @@
     }
 
     function renderGoalControls(seed = {}, preserveNodes = false) {
+      refreshGoalFields(seed, preserveNodes);
+      regularGoal.disabled = goalOwnGoalInput.disabled;
+      regularGoal.setAttribute("aria-pressed", String(!goalOwnGoalInput.checked));
+      goalScoringTeamInput.hidden = goalOwnGoalInput.checked;
+      goalConcedingTeamInput.querySelector("legend").textContent = goalOwnGoalInput.checked ? "Conceding team" : "Against";
+      const selected = goalScorerInput.value;
+      const options = [...goalScorerInput.options].filter(option => option.value);
+      patchReadOnlyMarkup(scorerOptions, options.map(option =>
+        `<button type="button" data-ui="button" data-variant="secondary" ${playerIdentityAttribute(option.value)} aria-pressed="${selected === option.value}"${goalScorerInput.disabled || option.disabled ? " disabled" : ""}>${escapeHtml(option.textContent)}</button>`
+      ).join("") || (selectedGoalTeam(goalConcedingTeamInput) ? '<p>No players on this team.</p>' : ""));
+      const assists = selectedAssistPlayerIds().length;
+      chooseAssists.disabled = !selected && !goalAssistsDropdown.open;
+      chooseAssists.textContent = goalAssistsDropdown.open ? "Back" : assists ? `Assists (${assists})` : "Assists";
+      chooseAssists.setAttribute("aria-expanded", String(goalAssistsDropdown.open));
+      goalAssistsSummaryElement.hidden = !assists;
+      const against = teamName(selectedGoalTeam(goalConcedingTeamInput));
+      document.getElementById("assist-context").textContent = selected
+        ? playerNickname(selected) + " · " + (goalOwnGoalInput.checked ? `Own goal against ${against}` : `${teamName(selectedGoalTeam(goalScoringTeamInput))} against ${against}`) : "";
+      const eligible = activeThirdNumber() || canCorrectFinishedGoals();
+      const heading = document.getElementById("run-goal-form-heading");
+      heading.classList.toggle("sr-only", !editingGoalId);
+      heading.textContent = editingGoalId ? "Edit goal" : "Add goal";
+      openGoal.hidden = !goalPanel.hidden || !eligible || !canScoreGame();
+      openGoal.disabled = goalOwnGoalInput.disabled || !rosteredPlayers().length;
+      const note = document.getElementById("score-feedback");
+      note.hidden = !goalPanel.hidden || !eligible || !openGoal.disabled || !goalFormNote.textContent;
+      note.textContent = note.hidden ? "" : goalFormNote.textContent;
+    }
+
+    function refreshGoalFields(seed, preserveNodes) {
       if (!liveControlsAvailable()) {
         return;
       }
@@ -4579,9 +4646,9 @@
       const gameFinished = isGameFinished();
       const finishedCorrectionsAllowed = canCorrectFinishedGoals();
       const creatingFinishedCorrection = gameFinished && finishedCorrectionsAllowed && !isEditingGoal();
-      saveGoalButton.textContent = editingGoalId ? "Save changes" : "Record goal";
-      cancelGoalEditButton.hidden = editingGoalId === null;
-      cancelGoalEditButton.disabled = editingGoalId === null;
+      saveGoalButton.textContent = editingGoalId ? "Save changes" : "Save goal";
+      cancelGoalEditButton.hidden = goalPanel.hidden;
+      cancelGoalEditButton.disabled = false;
       undoLastGoalButton.disabled =
         goalMutationInFlight ||
         goalOperation !== null || timerMutationPending || clockOperation !== null ||
@@ -4744,7 +4811,9 @@
         if (!players.has(input.value) && !input.checked && input !== document.activeElement) input.closest("label")?.remove();
       }
       if (players.size) goalAssistsElement.querySelector('[data-ui="empty-note"]')?.remove();
-      for (const player of players.values()) {
+      const focused = document.activeElement;
+      let index = 0;
+      for (const player of [...players.values()].sort(byPlayerName)) {
         let input = [...goalAssistsElement.querySelectorAll("input")].find((candidate) => candidate.value === player.playerId);
         if (!input) {
           const label = document.createElement("label");
@@ -4756,7 +4825,15 @@
           goalAssistsElement.append(label);
         }
         const label = input.closest("label")?.querySelector("span");
-        if (label) label.textContent = `${player.nickname} ${teamName(player.teamId)}`;
+        if (label) {
+          const team = document.createElement("small");
+          team.textContent = teamName(player.teamId);
+          label.replaceChildren(player.nickname + " ", team);
+        }
+        const row = input.closest("label");
+        const at = goalAssistsElement.children[index++];
+        if (row !== at) goalAssistsElement.insertBefore(row, at ?? null);
+        if (input === focused && input !== document.activeElement) input.focus({ preventScroll: true });
       }
       const selectedNames = selectedAssistPlayerIds().map((id) => playerNickname(id));
       goalAssistsSummaryElement.textContent = selectedNames.length ? `${selectedNames.length} selected: ${selectedNames.join(", ")}` : "Choose assists";
@@ -4967,6 +5044,7 @@
       if (!(goalTimelineElement instanceof HTMLElement)) {
         return;
       }
+      showGoals.hidden = !goalTimelineLoaded || goalTimeline.length <= 3;
       const patchTimeline = (markup) => patchReadOnlyMarkup(goalTimelineElement, markup);
 
       if (!goalTimelineLoaded) {
@@ -5062,18 +5140,33 @@
       if (target instanceof HTMLElement && !target.matches(":disabled") && actionElementVisible(target)) target.focus({ preventScroll: true });
     }
 
-    function applyGoalMutationResult(result) {
+    function applyGoalMutationResult() {
       scoreboardState = "refreshing";
-      const teams = normalizeScoreboardTeams(result?.scoreboard?.teams);
-      if (teams.length) scoreboardTeams = teams;
-      const timeline = decodeGoalTimeline(result?.timeline);
-      goalTimelineLoaded = timeline !== null;
-      goalTimeline = timeline ?? [];
-
+      // A replay receipt may predate another scorer's goal. Keep the last read
+      // visible and labelled until the authoritative timeline arrives.
+      goalTimelineLoaded = false;
       renderLiveScoring();
     }
 
+    function displayEditor(open) {
+      if (open && goalPanel.hidden) {
+        ++goalTask;
+        if (gameNav.offsetHeight && gameModeFromHash() === "run") window.history.pushState({ goalTask }, "");
+      }
+      if (!open && !goalPanel.hidden && window.history.state?.goalTask === goalTask) {
+        window.history.go(window.history.state.assists ? -2 : -1);
+      }
+      goalPanel.hidden = !open;
+      cancelGoalEditButton.hidden = !open;
+      goalTimelineElement.closest("section").hidden = open;
+      openGoal.hidden = open;
+      renderTimer();
+    }
+
     function resetGoalForm() {
+      displayEditor(false);
+      draftThird = null;
+      document.getElementById("save-rejected").hidden = true;
       editingGoalId = null;
       editingGoalSnapshot = null;
       editingGoalChanged = false;
@@ -5103,6 +5196,9 @@
     }
 
     function goalDraftConflict() {
+      if (draftThird && (isGameFinished() || draftThird !== activeThirdNumber())) {
+        return `Third ${draftThird} ended. Cancel this goal and check the match log before continuing.`;
+      }
       if (editingGoalChanged) return "This goal changed in another session. Cancel this edit and open the latest goal.";
       if (!draftRosterChanged) return null;
       const scorer = goalScorerInput.value;
@@ -5121,6 +5217,7 @@
     }
 
     function populateGoalForm(goal) {
+      displayEditor(true);
       editingGoalId = goal.eventId;
       editingGoalSnapshot = JSON.stringify(goal);
       editingGoalChanged = false;
@@ -5132,7 +5229,7 @@
         scorerPlayerId: goal.scorerPlayerId,
         assistPlayerIds: Array.isArray(goal.assistPlayerIds) ? goal.assistPlayerIds : [],
       });
-      goalScorerInput?.focus();
+      focusEditor();
     }
 
     function buildGoalPayload() {
@@ -5157,7 +5254,9 @@
       const scoringTeamId = ownGoal ? null : selectedGoalTeam(goalScoringTeamInput);
       const concedingTeamId = selectedGoalTeam(goalConcedingTeamInput);
       const scorerPlayerId = goalScorerInput.value;
-      const assistPlayerIds = selectedAssistPlayerIds().filter((playerId) => playerId !== scorerPlayerId).slice(0, 3);
+      const selected = selectedAssistPlayerIds().filter((playerId) => playerId !== scorerPlayerId).slice(0, 3);
+      const previous = editingGoalId && goalTimeline.find(goal => goal.eventId === editingGoalId)?.assistPlayerIds;
+      const assistPlayerIds = previous && previous.length === selected.length && previous.every(id => selected.includes(id)) ? previous : selected;
 
       if (!concedingTeamId) {
         return {
@@ -5273,9 +5372,15 @@
       };
     }
 
+    function focusEditor() {
+      const target = goalOwnGoalInput.checked ? goalOwnGoalInput : (goalScoringTeamInput.querySelector("input:checked") ?? goalScoringTeamInput.querySelector("input:not(:disabled)"));
+      target?.focus({ preventScroll: true });
+      if (gameNav.offsetHeight) window.scrollTo(0, gameNavTop());
+    }
+
     function focusNextGoal() {
-      const target = goalScoringTeamInput.querySelector('input[type="radio"]:not(:disabled)') ?? goalOwnGoalInput;
-      if (target instanceof HTMLElement && !target.matches(":disabled") && actionElementVisible(target)) target.focus();
+      if (!openGoal.disabled && actionElementVisible(openGoal)) openGoal.focus({ preventScroll: true });
+      if (gameNav.offsetHeight && actionElementVisible(scoreHeader)) window.scrollTo(0, gameNavTop());
     }
 
     function focusGoalLogAction(operation) {
@@ -5297,19 +5402,20 @@
       scoreboardState = "refreshing";
       if (isGameFinished()) finishedResultState = "refreshing";
       clearError();
+      document.getElementById("save-rejected").hidden = true;
       const feedback = beginGameFeedback(`${progress}…`);
       renderLiveScoring();
       renderTimer();
       let committed = false;
       try {
-        let result;
         try {
           // Replay this exact operation: no re-reading fields, current latest
           // event, or roster membership, and never mint a replacement key.
-          result = await requestJsonOrThrow(operation.path, operation.request);
+          await requestJsonOrThrow(operation.path, operation.request);
         } catch (error) {
           if (!operation.uncertain && isDefinitiveScoringRejection(error, operation.kind)) {
             goalOperation = null;
+            document.getElementById("save-rejected").hidden = goalPanel.hidden;
             scoreboardState = operation.previousScoreboardState;
             finishedResultState = operation.previousFinishedResultState;
             showError(error instanceof Error ? error.message : "The goal change was rejected.");
@@ -5332,7 +5438,7 @@
         goalOperation = null;
         const finishedCorrection = isGameFinished();
         if (finishedCorrection) finishedResultState = "saved-unavailable";
-        applyGoalMutationResult(result);
+        applyGoalMutationResult();
         if (operation.kind === "create" || operation.kind === "edit" || (operation.editingGoalId && operation.editingGoalId === operation.eventId)) resetGoalForm();
         else {
           editingGoalId = operation.editingGoalId;
@@ -5864,12 +5970,11 @@
         scoreboardTeams = teams;
         scoreboardState = "authoritative";
       } else if (!(isGameFinished() && finishedResultState === "authoritative" && resultTeams().length)) {
-        scoreboardTeams = [];
         scoreboardState = "unavailable";
       }
       if (!goalTimelineLoaded && !isGameFinished()) showError("The match log could not be loaded. Reload to try again.", { includesOutcome: true });
       renderLiveScoring();
-      return goalTimelineLoaded;
+      return goalTimelineLoaded && scoreboardState === "authoritative";
     }
 
     async function loadGame() {
@@ -6474,7 +6579,7 @@
         }
       }
       if (!metadataDirty) statusInput.value = currentGame.status;
-      const success = operation.kind === "finish-game" ? "Game finished." : "Third " + operation.third + (operation.kind === "start" ? " started." : " finished.");
+      const success = operation.kind === "finish-game" ? (root.dataset.awards === "true" ? "Game finished. Achievements update automatically." : "Game finished.") : "Third " + operation.third + (operation.kind === "start" ? " started." : " finished.");
       if (!resultAvailable) showError("Game finished. The latest result could not be loaded. Reload to try again.", { includesOutcome: true });
       else if (!accessAvailable) showError("Game finished. Player details could not be refreshed. Reload to try again.", { includesOutcome: true });
       else { finishGameFeedback(success, feedback); }
@@ -6527,7 +6632,7 @@
           // must not switch modes and hide their new recovery/navigation target.
           if (ownsFocus && refreshRetry instanceof HTMLButtonElement && !refreshRetry.disabled && refreshRetry.isConnected && actionElementVisible(refreshRetry)) refreshRetry.focus();
         } else if (confirmed && navigationRevision === gameNavigationRevision) {
-          if (isGameFinished()) setGameMode("final", { focusPanel: ownsFocus });
+          if (isGameFinished()) setGameMode("final", { focusPanel: ownsFocus, finishedHere: true });
           else if (operation.kind === "start") {
             setGameMode("run");
             if (ownsFocus) focusNextGoal();
@@ -6543,7 +6648,7 @@
     }
 
     startThirdButton.addEventListener("click", () => {
-      if (startThirdButton.disabled || clockOperation || goalOperation || goalMutationInFlight || timerMutationPending || !canScoreGame() || isGameFinished()) return;
+      if (!goalPanel.hidden || startThirdButton.disabled || clockOperation || goalOperation || goalMutationInFlight || timerMutationPending || !canScoreGame() || isGameFinished()) return;
       const third = startThirdButton.getAttribute("data-third");
       if (!third) return;
       clockOperation = newClockOperation("start", third);
@@ -6551,18 +6656,20 @@
     });
 
     finishThirdButton.addEventListener("click", () => {
-      if (finishThirdButton.disabled || clockOperation || goalOperation || goalMutationInFlight || timerMutationPending || !canScoreGame() || isGameFinished()) return;
+      if (!goalPanel.hidden || finishThirdButton.disabled || clockOperation || goalOperation || goalMutationInFlight || timerMutationPending || !canScoreGame() || isGameFinished()) return;
       const third = finishThirdButton.getAttribute("data-third");
       if (!third) return;
+      if (!window.confirm(`End third ${third}?`)) return;
       clockOperation = newClockOperation("finish", third);
       void performClockOperation(clockOperation, finishThirdButton);
     });
 
     finishGameButton.addEventListener("click", () => {
-      if (finishGameButton.disabled || goalOperation || goalMutationInFlight || timerMutationPending || !canScoreGame() || isGameFinished()) return;
+      if (!goalPanel.hidden || finishGameButton.disabled || goalOperation || goalMutationInFlight || timerMutationPending || !canScoreGame() || isGameFinished()) return;
       if (clockOperation && clockOperation.kind !== "finish-game") return;
       if (!clockOperation) {
         if (buildTimerState(currentGame).status !== "complete") return;
+        if (!window.confirm("Finish this game and record the result?")) return;
         clockOperation = newClockOperation("finish-game");
       }
       void performClockOperation(clockOperation, finishGameButton);
@@ -6900,6 +7007,7 @@
           ...(committedAssignment && typeof committedAssignment === "object" ? committedAssignment : {}),
           gameId, playerId, teamId, player: existingAssignment?.player ?? playerById(playerId),
         };
+        if (!goalPanel.hidden) draftRosterChanged = true;
         pendingAssignments.set(playerId, assignment);
         rosterAssignments = [
           ...rosterAssignments.filter((assignment) => assignment.playerId !== playerId),
@@ -6931,6 +7039,46 @@
         renderLiveScoring();
       });
 
+      openGoal.addEventListener("click", () => {
+        if (openGoal.disabled || openGoal.hidden || !canScoreGame()) return;
+        draftThird = activeThirdNumber();
+        displayEditor(true);
+        focusEditor();
+      });
+      regularGoal.addEventListener("click", () => {
+        if (goalOwnGoalInput.checked) goalOwnGoalInput.click();
+      });
+      scorerOptions.addEventListener("click", event => {
+        const button = event.target.closest("button[data-player-id]");
+        if (!button || button.disabled || goalScorerInput.disabled) return;
+        goalScorerInput.value = button.dataset.playerId;
+        renderLiveScoring();
+      });
+      showGoals.addEventListener("click", () => {
+        const expand = showGoals.getAttribute("aria-expanded") !== "true";
+        showGoals.setAttribute("aria-expanded", String(expand));
+        showGoals.textContent = expand ? "Show latest goals" : "Show all goals";
+        if (expand) goalTimelineElement.children[3]?.querySelector("button")?.focus();
+      });
+      chooseAssists.addEventListener("click", () => {
+        if (window.history.state?.goalTask === goalTask) {
+          if (goalAssistsDropdown.open) window.history.back();
+          else window.history.pushState({ goalTask, assists: true }, "");
+        }
+        toggleAssistView();
+      });
+      function toggleAssistView() {
+        goalAssistsDropdown.open = !goalAssistsDropdown.open;
+        renderGoalControls({}, true);
+        const target = goalAssistsDropdown.open ? goalAssistsElement.querySelector("input:not(:disabled)")
+          : scorerOptions.querySelector('[aria-pressed="true"]');
+        target?.focus({ preventScroll: true });
+        if (gameNav.offsetHeight) {
+          if (goalAssistsDropdown.open) window.scrollTo(0, gameNavTop());
+          else target?.scrollIntoView({ block: "center" });
+        }
+      }
+
       goalConcedingTeamInput.addEventListener("change", () => {
         renderLiveScoring();
       });
@@ -6950,13 +7098,13 @@
         renderGoalControls({}, true);
       });
 
-      goalAssistsDropdown.addEventListener("keydown", (event) => {
-        if (event.key !== "Escape" || !goalAssistsDropdown.open) {
-          return;
-        }
+      goalForm.addEventListener("keydown", event => {
+        if (event.key !== "Escape") return;
         event.preventDefault();
-        goalAssistsDropdown.open = false;
-        goalAssistsDropdown.querySelector("summary")?.focus();
+        if (goalAssistsDropdown.open) {
+          chooseAssists.click();
+          chooseAssists.focus();
+        } else cancelGoalEditButton.click();
       });
 
       goalForm.addEventListener("submit", (event) => {
@@ -7043,6 +7191,7 @@
 
     function setRefreshNotice(message = "") {
       if (refreshWriteLocked && !refreshAccountLocked) message = "An earlier change is unconfirmed. Reload to check before making more changes.";
+      document.getElementById("scores-stale").hidden = !refreshFailures && !refreshAccountLocked && !refreshWriteLocked;
       const ownedFocus = !message && refreshNotice?.contains(document.activeElement);
       if (refreshNotice) refreshNotice.hidden = !message;
       if (refreshMessage && refreshMessage.textContent !== message) refreshMessage.textContent = message;
