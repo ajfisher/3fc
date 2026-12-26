@@ -5,11 +5,12 @@
   const ID = /^[A-Za-z0-9_-]{20,64}$/;
   const SECRET = /^[A-Za-z0-9_-]{43}$/;
   const validAccount = (value) => typeof value === "string" && value.length > 0 && value.length <= 1024;
-  const validPlayerId = (value) => {
+  const validId = (value, prefix) => {
     try { return typeof value === "string" && value.trim().length > 0 &&
-      encodeURIComponent(value) !== "" && new TextEncoder().encode(`PLAYER#${value}`).length <= 2048; }
+      encodeURIComponent(value) !== "" && new TextEncoder().encode(`${prefix}#${value}`).length <= 2048; }
     catch { return false; }
   };
+  const validPlayerId = (value) => validId(value, "PLAYER");
   let generation = 0;
   let channel = null;
   let stopped = false;
@@ -223,9 +224,11 @@
     return save({ ...record, playerId, expiresAt: Math.min(Date.parse(metadata.expiresAt), record.createdAt + WEEK) }, retiredProofId);
   }
   function destination(id) { return `/link-player?proofId=${encodeURIComponent(id)}`; }
-  function shareLink(record) {
+  function shareLink(record, compact = false) {
     const url = new URL("/link-player", location.origin);
-    url.hash = new URLSearchParams({ proofId: record.proofId, secret: record.secret }).toString();
+    // The compact fragment fits the local QR encoder without shortening the proof.
+    url.hash = compact ? `${record.proofId}.${record.secret}`
+      : new URLSearchParams({ proofId: record.proofId, secret: record.secret }).toString();
     return url.toString();
   }
 
@@ -233,10 +236,12 @@
   // and no secret enters a return target, log or history entry after capture.
   let captureFailed = false;
   if (/^\/link-player\/?$/.test(location.pathname)) {
-    const fragment = new URLSearchParams(location.hash.slice(1));
+    const raw = location.hash.slice(1);
+    const compact = /^([A-Za-z0-9_-]{20,64})\.([A-Za-z0-9_-]{43})$/.exec(raw);
+    const fragment = new URLSearchParams(raw);
     const query = new URLSearchParams(location.search);
-    const id = fragment.get("proofId") || query.get("proofId") || "";
-    const secret = fragment.get("secret");
+    const id = compact?.[1] || fragment.get("proofId") || query.get("proofId") || "";
+    const secret = compact?.[2] || fragment.get("secret");
     try { history.replaceState(null, "", ID.test(id) ? destination(id) : "/link-player"); }
     catch { captureFailed = true; }
     if (secret) {
@@ -288,6 +293,9 @@
     if (purgeBlocked) return;
     if (typeof window.__THREEFC_NAVIGATE__ === "function") window.__THREEFC_NAVIGATE__(url, "replace");
     else location.replace(url);
+  }
+  function openProfile() {
+    navigate(`/player?${new URLSearchParams({ leagueId: preview.league.leagueId, playerId: preview.player.playerId })}`);
   }
   function ownFocus(control) {
     let owned = document.activeElement === control;
@@ -348,9 +356,10 @@
       const result = await request("/v1/player-proofs/preview", { proofId, secret: record.secret });
       if (current !== generation || stopped) return;
       if (result.preview?.proofId !== proofId || typeof result.preview?.player?.nickname !== "string" ||
-          typeof result.preview?.player?.playerId !== "string" || typeof result.preview?.confirmation !== "string" ||
+          !validPlayerId(result.preview?.player?.playerId) || typeof result.preview?.confirmation !== "string" ||
           typeof result.preview?.alreadyLinked !== "boolean" || !Number.isFinite(Date.parse(result.preview?.expiresAt)) ||
-          typeof result.preview?.league?.name !== "string" || typeof result.account?.email !== "string" ||
+          typeof result.preview?.league?.name !== "string" || !validId(result.preview?.league?.leagueId, "LEAGUE") ||
+          typeof result.account?.email !== "string" ||
           !validAccount(result.account?.id)) throw new Error("preview_unconfirmed");
       // Persist before enabling confirmation. save compares the latest retained
       // binding too, including one received while this preview was in flight.
@@ -364,6 +373,7 @@
       }
       channel?.postMessage({ version: 1, type: "bound", proofId, accountId: record.accountId });
       preview = result.preview;
+      if (preview.alreadyLinked) { openProfile(); return; }
       accountEmail = result.account.email;
       document.getElementById("player-link-name").textContent = preview.player.nickname;
       document.getElementById("player-link-league").textContent = preview.league.name;
@@ -371,9 +381,9 @@
       details.hidden = false;
       accountActions.hidden = false;
       signOut.disabled = false;
-      confirm.hidden = preview.alreadyLinked === true;
+      confirm.hidden = false;
       confirm.disabled = false;
-      message(preview.alreadyLinked ? "This player is linked to your account." : "");
+      message("");
     } catch (error) {
       if (current !== generation || stopped) return;
       if (error.status === 401) {
@@ -413,6 +423,7 @@
       if (result.player?.playerId !== preview.player.playerId || result.claim?.claimedByCurrentUser !== true) throw new Error("claim_unconfirmed");
       confirm.hidden = true;
       message(`Player linked to ${accountEmail}.`);
+      openProfile();
     } catch (error) {
       if (current !== generation || stopped) return;
       if (error.status === 401 && (record?.accountId || lookup(proofId)?.accountId)) { signedOutRecovery(finishFocus); return; }

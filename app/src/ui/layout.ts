@@ -251,11 +251,14 @@ function renderPlayerInvitationPanel(): string {
         <input data-ui="input" id="player-invitation-link" type="text" readonly autocomplete="off" />
       </div>
       <div data-ui="button-row">
-        <button data-ui="button-primary" type="button" id="player-invitation-create">Create private link</button>
-        <button data-ui="button-secondary" type="button" id="player-invitation-copy" hidden>Copy link</button>
+        <button data-ui="button-primary" type="button" id="player-invitation-copy" hidden>Copy link</button>
+        <button data-ui="button-secondary" type="button" id="player-invitation-show-qr" aria-controls="player-invitation-qr" aria-expanded="false" hidden disabled>Show QR code</button>
+        <button data-ui="button-secondary" type="button" id="player-invitation-self" hidden disabled>Link to my account</button>
+        <button data-ui="button-secondary" type="button" id="player-invitation-create">Create private link</button>
         <button data-ui="button-secondary" type="button" id="player-invitation-revoke" hidden>Revoke link</button>
         <button data-ui="button-ghost" type="button" id="player-invitation-close">Close</button>
       </div>
+      <div id="player-invitation-qr" data-ui="join-qr" style="max-inline-size: 15rem" hidden></div>
     </section>`;
 }
 
