@@ -741,8 +741,14 @@ for (const count of [0, 30]) test(`Finish game stays with the final clock after 
   }
   const finish = page.getByTestId("run-match-summary").getByTestId("finish-game");
   await expect(finish).toBeHidden();
+  // The awards label wraps on small phones and can extend below the viewport.
+  await page.locator("#setup-flow-root").evaluate(root => root.setAttribute("data-awards", "true"));
+  const endThird = page.getByTestId("finish-third");
+  // Some touch browsers activate the button without moving focus to it.
+  if (!count) await endThird.evaluate(button => button.addEventListener("mousedown", event => event.preventDefault(), { once: true }));
   page.once("dialog", dialog => dialog.accept());
-  await page.getByTestId("finish-third").click();
+  await endThird.click();
+  await expect(finish).toHaveText("Finish game and award achievements");
   await expect(finish).toBeEnabled();
   await expect(page.locator("#timer-display")).toBeInViewport({ ratio: 1 });
   await expect(finish).toBeInViewport({ ratio: 1 });

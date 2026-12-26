@@ -6710,7 +6710,7 @@
             if (ownsFocus) focusNextGoal();
           } else if (ownsFocus) {
             const next = !holdClock.disabled ? holdClock : !startThirdButton.disabled ? startThirdButton : !finishGameButton.disabled ? finishGameButton : null;
-            next?.focus({ preventScroll: true });
+            next?.focus({ preventScroll: next === holdClock });
           }
         } else if (ownsFocus) {
           if (operation.uncertain && refreshGameStateButton instanceof HTMLButtonElement && !refreshGameStateButton.disabled) refreshGameStateButton.focus();
@@ -6739,6 +6739,7 @@
       const third = finishThirdButton.getAttribute("data-third");
       if (!third) return;
       if (!window.confirm(`End third ${third}?`)) return;
+      finishThirdButton.focus({ preventScroll: true });
       clockOperation = newClockOperation("finish", third);
       void performClockOperation(clockOperation, finishThirdButton);
     });
