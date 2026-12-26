@@ -970,14 +970,15 @@ test("isolated deployed QA two-client match refresh", async ({ browser }) => {
     await expect(writer.locator('[data-action="finish-active-third"]')).toBeEnabled();
     await expect(observer.locator('[data-action="finish-active-third"]')).toBeEnabled({ timeout: 25000 });
     const choose = async (page: Page, scorer: string) => {
+      await page.locator("#open-goal").click();
       await page.locator('#goal-scoring-team input[value="red"]').locator("..").click();
       await page.locator('#goal-conceding-team input[value="blue"]').locator("..").click();
-      await page.locator("#goal-scorer").selectOption(scorer);
+      await page.locator(`#scorer-choices [data-player-id="${scorer}"]`).click();
     };
     await choose(observer, fixture.playerIds[0]);
-    await observer.locator("#goal-assists-dropdown summary").click();
+    await observer.locator("#choose-assists").click();
     await observer.locator(`#goal-assists input[value="${fixture.playerIds[2]}"]`).check();
-    await observer.locator("#goal-scorer").focus();
+    await observer.locator("#choose-assists").focus();
     phase = "remote normal goal and preserved draft";
     await choose(writer, fixture.playerIds[0]);
     await writer.locator('[data-action="save-goal"]').click();
@@ -988,7 +989,7 @@ test("isolated deployed QA two-client match refresh", async ({ browser }) => {
     await expect(observer.locator('[data-ui="goal-event"]')).toHaveCount(1, { timeout: 20000 });
     await expect(observer.locator('[data-ui="goal-scorer"]')).toHaveText("QA Ari");
     await expect(observer.locator("#goal-scorer")).toHaveValue(fixture.playerIds[0]);
-    await expect(observer.locator("#goal-scorer")).toBeFocused();
+    await expect(observer.locator("#choose-assists")).toBeFocused();
     await expect(observer.locator("#goal-assists-dropdown")).toHaveAttribute("open", "");
     await expect(observer.locator(`#goal-assists input[value="${fixture.playerIds[2]}"]`)).toBeChecked();
     const scores = (page: Page) => page.locator('#live-scoreboard [data-ui="score-team"]').evaluateAll(cards => cards.map(card => ({
@@ -1006,11 +1007,12 @@ test("isolated deployed QA two-client match refresh", async ({ browser }) => {
     await writer.locator('[data-action="edit-goal"]').click();
     await writer.locator("#goal-own-goal").check();
     await writer.locator('#goal-conceding-team input[value="blue"]').locator("..").click();
-    await writer.locator("#goal-scorer").selectOption(fixture.playerIds[1]);
+    await writer.locator(`#scorer-choices [data-player-id="${fixture.playerIds[1]}"]`).click();
     await writer.locator('[data-action="save-goal"]').click();
     await expect(writer.locator('[data-ui="goal-scorer"]')).toHaveText("QA Bea");
     await expect(observer.locator('[data-ui="goal-scorer"]')).toHaveText("QA Bea", { timeout: 20000 });
-    await expect(observer.locator('[data-ui="own-goal-marker"]')).toBeVisible();
+    await expect(observer.locator('[data-ui="own-goal-marker"]')).toHaveText("OG");
+    await expect(observer.locator("#goal-scorer")).toHaveValue(fixture.playerIds[0]);
     expect(await scores(observer)).toEqual(await scores(writer));
     expect((await scores(observer)).map(team => team.totals)).toEqual([
       [["Conceded", "0"], ["Scored", "0"]], [["Conceded", "1"], ["Scored", "0"]], [["Conceded", "0"], ["Scored", "0"]],
@@ -1021,14 +1023,17 @@ test("isolated deployed QA two-client match refresh", async ({ browser }) => {
     await expect(writer.locator('[data-ui="goal-event"]')).toHaveCount(0);
     await expect(observer.locator('[data-ui="goal-event"]')).toHaveCount(0, { timeout: 20000 });
     phase = "remote finished result without navigation";
+    writer.once("dialog", dialog => dialog.accept());
     await writer.locator('[data-action="finish-active-third"]').click();
     for (const third of [2, 3]) {
       await expect(writer.locator('[data-action="start-active-third"]')).toHaveText(`Start Third ${third}`);
       await writer.locator('[data-action="start-active-third"]').click();
       await expect(writer.locator('[data-action="finish-active-third"]')).toBeEnabled();
+      writer.once("dialog", dialog => dialog.accept());
       await writer.locator('[data-action="finish-active-third"]').click();
     }
     await expect(writer.locator('[data-action="finish-game"]')).toBeEnabled();
+    writer.once("dialog", dialog => dialog.accept());
     await writer.locator('[data-action="finish-game"]').click();
     await expect(writer.locator('[data-testid="game-result-outcome"]')).toHaveText("Draw");
     await expect(observer.locator("#game-overview-status")).toHaveText("Finished", { timeout: 25000 });

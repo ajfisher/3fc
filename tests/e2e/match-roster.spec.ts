@@ -267,8 +267,8 @@ for (const colorScheme of ["light", "dark"] as const) {
       await expect(page.getByTestId("game-mode-structure-tab")).toHaveAttribute("href", "#overview");
       await expect(page.getByTestId("game-mode-players-tab")).toHaveAttribute("href", "#teams");
       await expect(page.getByTestId("game-mode-final-tab")).toBeHidden();
-      await expect(page.getByTestId("game-mode-nav").getByRole("link", { name: "Score game", exact: true })).toHaveAttribute("href", "#score");
-      await expect(page.getByRole("button", { name: "Score game", exact: true })).toHaveCount(0);
+      await expect(page.getByTestId("game-mode-nav").getByRole("link", { name: "Score", exact: true })).toHaveAttribute("href", "#score");
+      await expect(page.getByRole("button", { name: "Score", exact: true })).toHaveCount(0);
       await expect(page.getByRole("button", { name: "Back to game", exact: true })).toHaveCount(0);
       await expect(page.locator('[data-action="toggle-game-edit"]')).toBeVisible();
       await expect(page.getByTestId("game-join-code-value")).toHaveText("FICTIONALJOIN");
@@ -927,7 +927,7 @@ test("finished teams and result corrections require an explicit administrator ac
   await expect(page.getByTestId("game-mode-run")).toBeFocused();
   await expect(page.getByTestId("game-mode-nav").getByRole("link", { name: "Correction", exact: true })).toHaveAttribute("aria-current", "page");
   await page.getByTestId("game-mode-structure-tab").click();
-  await expect(page.getByRole("link", { name: "Score game", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "Score", exact: true })).toHaveCount(0);
   await page.getByRole("link", { name: "Correction", exact: true }).click();
   await page.getByRole("button", { name: "Exit correction", exact: true }).click();
   await expectOnlyMode(page, "final");
