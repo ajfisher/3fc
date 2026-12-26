@@ -317,18 +317,24 @@ for (const colorScheme of ["light", "dark"] as const) {
       await expect(page.getByLabel("Player name", { exact: true })).toBeFocused();
       await expect(create).toBeHidden();
       await expect(create).toHaveAttribute("aria-expanded", "true");
-      await expect(page.getByRole("button", { name: "Add player", exact: true })).toHaveCount(1);
+      await expect(page.getByRole("button", { name: "Create and add", exact: true })).toHaveCount(1);
       await page.getByLabel("Player name", { exact: true }).fill("Unsent player draft");
       await expectMatchGeometry(page);
       if (width === 390 || (width === 320 && colorScheme === "dark")) await capture(page, testInfo, `match-add-player-${colorScheme}-${width}`);
-      await page.locator("#game-player-picker-form").getByRole("button", { name: "Cancel", exact: true }).focus();
+      await page.locator("#player-create-form").getByRole("button", { name: "Cancel", exact: true }).click();
+      await expect(page.locator("#game-player-new-toggle")).toBeFocused();
+      await expect(page.locator("#game-player-picker-search")).toBeVisible();
+      await page.locator("#game-player-picker-form").getByRole("button", { name: "Done", exact: true }).focus();
       await page.keyboard.press("Enter");
       await expect(page.locator("#player-create-region")).toBeHidden();
       await expect(create).toBeVisible();
       await expect(create).toBeFocused();
       await page.keyboard.press("Enter");
+      await page.locator("#game-player-new-toggle").click();
       await expect(page.getByLabel("Player name", { exact: true })).toBeVisible();
       await expect(page.getByLabel("Player name", { exact: true })).toHaveValue("Unsent player draft");
+      await page.keyboard.press("Escape");
+      await expect(page.locator("#game-player-new-toggle")).toBeFocused();
       await page.keyboard.press("Escape");
       await expect(create).toBeVisible();
       await expect(create).toBeFocused();
@@ -585,6 +591,31 @@ test("finished match action menu retains an accessible inert delete reason", asy
   expect(fixture.unexpected).toEqual([]);
 });
 
+test("Back restores search and a different name replaces only untouched prefill", async ({ page }) => {
+  await installMatchFixture(page);
+  await page.goto(`${origin}${gamePath}#teams`);
+  await expectReady(page);
+  await page.locator('[data-action="toggle-player-create"]').click();
+  const search = page.locator("#game-player-picker-search");
+  await search.fill("Sam");
+  await page.locator("#game-player-picker-scope").selectOption("league");
+  await expect(page.locator("#game-player-picker-list li").first()).toBeVisible();
+  const create = page.locator("#game-player-new-toggle");
+  await create.click();
+  await expect(page.locator("#player-nickname")).toHaveValue("Sam");
+  await page.goBack();
+  await expect(create).toBeFocused();
+  await expect(search).toHaveValue("Sam");
+  await expect(page.locator("#game-player-picker-scope")).toHaveValue("league");
+  await page.goForward();
+  await expect(page.locator("#player-nickname")).toBeVisible();
+  await page.locator('[data-action="cancel-new-player"]').click();
+  await expect.poll(() => page.evaluate(() => history.state?.rosterTask)).toBe("search");
+  await search.fill("Robin");
+  await create.click();
+  await expect(page.locator("#player-nickname")).toHaveValue("Robin");
+});
+
 test("native player entry preserves a failed draft and supports consecutive additions", async ({ page }) => {
   const fixture = await installMatchFixture(page, { failCreateOnce: true });
   await page.goto(`${origin}${gamePath}#teams`);
@@ -602,18 +633,19 @@ test("native player entry preserves a failed draft and supports consecutive addi
   await page.keyboard.press("Enter");
   await expect(page.locator('#player-pool [data-ui="roster-player"]')).toHaveCount(3);
   await expect(input).toHaveValue("");
-  await expect(input).toBeFocused();
+  await expect(page.locator("#game-player-picker-search")).toBeFocused();
   await expect(page.locator('[data-action="toggle-player-create"]')).toBeHidden();
   const retries = fixture.requests.filter(request => request.method === "POST");
   expect(retries).toHaveLength(2);
   expect(retries[1].body).toEqual(retries[0].body);
   expect(retries[1].key).toBe(retries[0].key);
   expect(retries[0].key).toBeTruthy();
+  await page.locator("#game-player-new-toggle").click();
   await input.fill("Another Fictional Arrival");
   await page.keyboard.press("Enter");
   await expect(page.locator('#player-pool [data-ui="roster-player"]')).toHaveCount(4);
   await expect(input).toHaveValue("");
-  await expect(input).toBeFocused();
+  await expect(page.locator("#game-player-picker-search")).toBeFocused();
   expect(fixture.requests.filter(request => request.method === "POST")).toHaveLength(3);
   expect(fixture.unexpected).toEqual([]);
 });
@@ -727,7 +759,7 @@ test("transfer offers only alternatives, locks uncertainty until reload and coll
   await menu.locator('[data-team-id="blue"]').click();
   await expect(page.locator(`[data-ui="roster-team"][data-team-id="blue"] [data-ui="roster-member"][data-player-id="${playerId}"]`)).toHaveCount(1);
   await expect(page.locator('[data-ui="transfer-menu"]:visible')).toHaveCount(0);
-  await expect(trigger).toBeFocused();
+  await expect(page.locator('[data-action="toggle-transfer"]:focus')).toBeInViewport();
   await expect(displayedPlayers(page)).toHaveCount(17);
   expect(fixture.requests.filter(request => request.method === "PUT")).toHaveLength(2);
   expect(fixture.unexpected).toEqual([]);
@@ -803,7 +835,18 @@ for (const [width, playersUnavailable] of [[320, false], [390, true]] as const) 
     await expect(targetRow).toBeVisible();
     await expectMatchGeometry(page);
     await capture(page, testInfo, `complete-unassigned-recovery-${width}`);
-    await targetRow.locator('[data-action="assign-player"][data-team-id="yellow"]').click();
+    await page.locator("#assign-players").click();
+    const choice = targetRow.locator('[data-action="assign-player"][data-team-id="yellow"]');
+    await choice.evaluate(node => node.scrollIntoView({ block: "center" }));
+    await expect(page.locator("#assignment-done")).toBeInViewport();
+    const before = await choice.boundingBox();
+    await choice.click();
+    await expect(choice).toHaveAttribute("aria-pressed", "true");
+    await expect(choice).toBeEnabled();
+    expect((await choice.boundingBox())!.y).toBeCloseTo(before!.y, 0);
+    await expect(choice).toBeFocused();
+    await choice.click();
+    await page.locator("#assignment-done").click();
     await expect(page.locator("#setup-status")).toHaveText(`${target.nickname} assigned to Yellow.`);
     await expect(pool).toHaveCount(24);
     const assigned = page.locator(`[data-ui="roster-team"][data-team-id="yellow"] [data-ui="roster-member"][data-player-id="${target.playerId}"]`);
@@ -899,6 +942,8 @@ test("enlarged roster text retains names and controls at phone width", async ({ 
     for (const { element, size } of sizes) element.style.fontSize = `${size * 2}px`;
   });
   await expectMatchGeometry(page);
+  await page.locator('[data-action="cancel-new-player"]').click();
+  await page.locator('[data-action="cancel-player-create"]').click();
   const initials = page.locator('[data-ui="roster-player"] [data-ui="player-initial"]');
   await expect(initials).toHaveCount(2);
   const escapedInitials = await initials.evaluateAll(avatars => avatars.flatMap(avatar => {

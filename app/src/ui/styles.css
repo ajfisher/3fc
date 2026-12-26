@@ -992,6 +992,7 @@ body {
   min-width: 0;
   width: 100%;
   > [data-ui="player-identity"] { display: contents; }
+  [data-ui="player-profile-link"] { display: flex; min-height: 44px; min-width: min(44px, 100%); align-items: center; }
   > button, > [data-ui="player-actions"] { grid-column: 3; grid-row: 1; }
   > button { min-height: 44px; max-width: 96px; padding-inline: 8px; white-space: normal; overflow-wrap: anywhere; }
 }
@@ -2576,8 +2577,7 @@ body {
 }
 
 [data-ui="game-mode-nav"] {
-  /* Destination navigation remains in document flow: it must not cover a
-     focused field or consume the software keyboard's remaining viewport. */
+
   width: 100%;
   max-width: 100%;
   min-width: 0;
@@ -2586,6 +2586,64 @@ body {
   background: var(--surface);
 
   padding: 0.3rem;
+}
+
+[data-page="game"] {
+  --nav-height: 3.75rem;
+  :is([data-ui="roster-actions"], #game-player-picker-form, #player-create-form) button {
+    min-height: 3rem;
+    padding-inline: .45rem;
+    font-size: .9rem;
+  }
+  [data-ui="roster-actions"] { gap: .45rem; }
+  [data-ui="roster-actions"] button { flex: 1; min-width: 6rem; }
+  #player-create-form [data-ui="game-details-actions"] { display: flex; gap: .45rem; }
+  [data-ui="game-mode-nav"] {
+    position: sticky;
+    top: 0;
+    z-index: 4;
+  }
+  [data-ui="game-mode-tab"] { padding-inline: .3rem; }
+  :is(button, input, select, summary, a) { scroll-margin-block-start: calc(var(--nav-height) + .5rem); }
+  &:has(#game-mode-players:not([hidden]) #assignment-bar:not([hidden])) {
+    #setup-status { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+    [data-ui="roster-workspace"] :is(a, button) { scroll-margin-block-start: calc(var(--nav-height) + var(--allocation-height, 7rem) + .5rem); }
+  }
+}
+#player-search-task { display: grid; gap: .75rem; }
+#assignment-bar {
+  background: var(--surface);
+  position: sticky;
+  top: var(--nav-height);
+  z-index: 2;
+  padding-block: .35rem .65rem;
+  border-bottom: 1px solid var(--line);
+  h3 { margin: 0; }
+}
+[data-ui="assignment-header"], #team-counts {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .4rem;
+}
+#team-counts {
+  font-size: .875rem;
+  margin-top: .35rem;
+  > span { display: flex; align-items: center; gap: .25rem; }
+  [data-ui="team-swatch"] { width: .7rem; height: .7rem; border-radius: 50%; background: var(--team-color); }
+}
+#player-pool [data-ui="roster-player"] {
+  border: 0;
+  border-radius: 0;
+  border-bottom: 1px solid var(--line);
+  padding: .5rem 0;
+  gap: .35rem;
+  [data-ui="team-chip"] { flex: 1; padding: 0; min-width: min(4.5rem, 100%); }
+  [data-ui="team-chip-visual"] { width: 100%; min-height: 3rem; padding-inline: .1rem; }
+}
+@media (max-height: 440px) {
+  [data-page="game"] [data-ui="game-mode-nav"], #assignment-bar { position: static; }
 }
 
 [data-ui="consolidation-editor"] {
@@ -2851,16 +2909,6 @@ body {
   [data-ui="join-details"] {
     margin-top: 0.5rem;
     a { display: inline-flex; min-height: 44px; align-items: center; }
-  }
-
-  [data-ui="roster-player"] {
-    padding: 0.75rem;
-    gap: 0.75rem;
-    border: 0;
-    border-bottom: 1px solid var(--line);
-    border-radius: 0;
-
-
   }
 
   [data-ui="roster-team"] {

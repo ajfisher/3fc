@@ -62,6 +62,19 @@ Transfers retain alternatives, one open disclosure and failed context. Response
 generations reject obsolete search/roster results, and pending actions cannot
 be activated again merely because their DOM row was redrawn.
 
+## Match-day tasks
+
+Teams keeps the grouped roster, search and allocation separate. Search retains
+its query and scope while creation is open. Cancel returns to the same results.
+Existing-player retries and uncertain creations retain their original payloads.
+Only the task name is eligible for browser history, never player data.
+
+Allocation snapshots the order of registration IDs and appends new arrivals.
+A team tap still writes immediately. The selected team and counts come from
+the roster projection. Done only exits the task. Redraw preserves the row and
+focus so another tap cannot assign a different player. Access loss clears the
+task and privileged enrichment. Transfers remain on the grouped roster.
+
 ## Verification and rollback
 
 Review INV-001 (identity privacy), INV-002 (server role enforcement), INV-003

@@ -649,7 +649,7 @@ test("game page retains game, roster and scoring hooks within the readable match
   assert.match(html, /id="game-league-link">League/);
   assert.match(html, /id="game-season-link">Season/);
   assert.match(html, /id="player-nickname"[\s\S]*data-testid="quick-create-player"/);
-  assert.match(html, /aria-label="Add player"/);
+  assert.match(html, /aria-label="Add players"/);
   assert.match(html, /aria-label="View teams"/);
   assert.match(html, /data-testid="game-mode-nav"/);
   assert.match(html, /data-testid="game-mode-structure-tab"/);
@@ -857,7 +857,7 @@ test("match overview is readable before intentional editing and roster entry is 
     }
     for (const { formId, regionId, toggle, cancel, submit } of [
       { formId: "game-edit-form", regionId: "game-edit-region", toggle: "toggle-game-edit", cancel: "cancel-game-edit", submit: "save-game" },
-      { formId: "player-create-form", regionId: "player-create-region", toggle: "toggle-player-create", cancel: "cancel-player-create", submit: "quick-create-player" },
+      { formId: "player-create-form", regionId: "player-create-region", toggle: "toggle-player-create", cancel: "cancel-new-player", submit: "quick-create-player" },
     ]) {
       const form = document.getElementById(formId);
       const opener = document.querySelector(`[data-action="${toggle}"]`);
@@ -875,7 +875,7 @@ test("match overview is readable before intentional editing and roster entry is 
       assert.equal(opener?.hasAttribute("hidden"), true);
     }
     assert.equal(document.querySelector('label[for="player-nickname"]')?.textContent, "Player name");
-    assert.equal(document.querySelector('[data-testid="quick-create-player"]')?.textContent?.trim(), "Add player");
+    assert.equal(document.querySelector('[data-testid="quick-create-player"]')?.textContent?.trim(), "Create and add");
     assert.equal(document.querySelectorAll("#player-search").length, 0);
     assert.equal(document.querySelectorAll("#roster-retry").length, 1);
     assert.equal(document.querySelector("#player-pool-title")?.textContent, "Unassigned");
