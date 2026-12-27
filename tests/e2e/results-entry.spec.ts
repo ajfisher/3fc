@@ -317,26 +317,30 @@ async function expectGeometry(page: Page) {
     const visible = [...document.querySelectorAll<HTMLElement>("button, a[href], input:not([type=hidden]), select, summary")]
       .filter(element => element.checkVisibility({ checkVisibilityCSS: true }));
     const targets = [...new Set(visible.map(element => element.matches('input[type="radio"], input[type="checkbox"]') ? element.closest("label") ?? element : element))];
-    const names = [...document.querySelectorAll<HTMLElement>('[data-ui="final-goal-item"] strong, [data-ui="final-stat-list"] span, #join-result-player, #auth-status')]
+    const names = [...document.querySelectorAll<HTMLElement>('[data-ui="final-goal-item"] strong, [data-ui="final-aggregate-stats"] th[scope="row"], #join-result-player, #auth-status')]
       .filter(element => element.checkVisibility({ checkVisibilityCSS: true }));
     return { width: innerWidth, scroll: Math.max(document.documentElement.scrollWidth, document.body.scrollWidth),
       targets: targets.flatMap(element => {
         const box = element.getBoundingClientRect();
-        return box.width < 44 * zoom - 0.5 || box.height < 44 * zoom - 0.5 || box.left < -0.5 || box.right > innerWidth + 0.5
+        const region = element.closest<HTMLElement>('[data-ui="contribution-scroll"]');
+        const left = region ? region.getBoundingClientRect().left - region.scrollLeft * zoom : 0;
+        const right = region ? left + region.scrollWidth * zoom : innerWidth;
+        return box.width < 44 * zoom - 0.5 || box.height < 44 * zoom - 0.5 || box.left < left - 1 || box.right > right + 1
           ? [{ name: element.getAttribute("aria-label") || element.textContent?.trim() || element.id, width: box.width, height: box.height, left: box.left, right: box.right }] : [];
       }),
       clipped: names.flatMap(element => getComputedStyle(element).textOverflow === "ellipsis" || element.clientWidth > 0 && element.scrollWidth > element.clientWidth + 1 ? [element.textContent] : []),
     };
   });
   expect(geometry.scroll, "No horizontal page scrolling").toBeLessThanOrEqual(geometry.width);
-  expect(geometry.targets, "Visible controls have at least 44px targets and remain on canvas").toEqual([]);
+  expect(geometry.targets, "Controls have at least 44px targets and remain within their scroll surface").toEqual([]);
   expect(geometry.clipped, "Names and current feedback remain readable without ellipsis").toEqual([]);
 }
 
 async function expectResultLabelsFit(page: Page) {
   await expectTeamTotalAlignment(page, '[data-ui="result-team"]');
   const measurements = await page.locator('[data-ui="result-team-list"]').evaluate(list => {
-    const labels = [...list.querySelectorAll("dt")].map(label => {
+    const shared = list.querySelector('[data-ui="score-axis"]')?.getBoundingClientRect().height;
+    const labels = [...list.querySelectorAll(shared ? '[data-ui="score-axis"] span' : "dt")].map(label => {
       const range = document.createRange();
       range.selectNodeContents(label);
       const rectangles = [...range.getClientRects()].filter(rect => rect.width > 0 && rect.height > 0);
@@ -354,9 +358,9 @@ async function expectResultLabelsFit(page: Page) {
         }
       }
     }
-    return { labels, overlaps };
+    return { labels, overlaps, shared };
   });
-  expect(measurements.labels).toHaveLength(6);
+  expect(measurements.labels).toHaveLength(measurements.shared ? 2 : 6);
   for (const label of measurements.labels) {
     // Element boxes alone can fit while their text spills into the next column.
     expect(label.rectangles, `${label.text} remains a complete, unfragmented label`).toHaveLength(1);
@@ -445,7 +449,7 @@ for (const colorScheme of ["light", "dark"] as const) {
       await page.emulateMedia({ colorScheme });
       const fixture = await installFixture(page);
       await openResults(page);
-      await expect(page.getByRole("heading", { name: "Match summary", exact: true })).toBeVisible();
+      await expect(page.getByRole("heading", { name: "Red win", exact: true })).toBeVisible();
       await expect(page.getByTestId("game-result-outcome")).toHaveText("Red win");
       await expect(page.locator('[data-ui="result-team"]')).toHaveCount(3);
       expect(await page.locator('[data-ui="result-team"]').evaluateAll(elements => elements.map(element => element.getAttribute("data-team-id")))).toEqual(teamIds);
@@ -525,6 +529,15 @@ for (const colorScheme of ["light", "dark"] as const) {
       await openFullLog(page);
       await page.evaluate(() => { document.documentElement.style.zoom = "2"; });
       await expectGeometry(page);
+      if (width === 390) {
+        const table = page.getByTestId("final-aggregate-stats");
+        const stats = page.getByRole("region", { name: "Match statistics" });
+        expect(await stats.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true);
+        await stats.press("ArrowRight");
+        await expect.poll(() => stats.evaluate(el => el.scrollLeft)).toBeGreaterThan(0);
+        await table.getByRole("button", { name: /Assists/ }).click();
+        await expect(table.locator("th[aria-sort]")).toContainText("Assists");
+      }
       await expectMatchHeadingWordsFit(page);
       await expectResultLabelsFit(page);
       await capture(page, testInfo, `results-simulated-css-zoom-200-${colorScheme}-${width}`);
@@ -559,12 +572,93 @@ for (const colorScheme of ["light", "dark"] as const) {
     await correct.focus();
     await page.keyboard.press("Enter");
     await expect(page.getByTestId("game-mode-run")).toBeVisible();
+    await page.locator("#open-goal").press("Enter");
     await expect(page.locator("#goal-form")).toBeVisible();
     await expect(page).toHaveURL(/#score$/);
     expect(fixture.writes()).toEqual([]);
     expectClean(fixture);
   });
 }
+
+test("own goals stay on one line with only the contribution table scrolling at narrow widths", async ({ page }) => {
+  const fixture = await installFixture(page, { role: "viewer" });
+  await openResults(page);
+  const region = page.getByRole("region", { name: "Match statistics" });
+  const header = region.getByRole("columnheader", { name: "Own goals" });
+  for (const width of [430, 390, 320]) {
+    await page.setViewportSize({ width, height: 760 });
+    for (const zoom of [1, 2]) {
+      await page.evaluate(scale => { document.documentElement.style.zoom = String(scale); }, zoom);
+      await region.evaluate(el => { el.scrollLeft = el.scrollWidth; });
+      const measured = await header.evaluate(th => {
+        const text = document.createRange();
+        text.selectNodeContents(th);
+        const fragments = [...text.getClientRects()].filter(rect => rect.width);
+        const region = th.closest('[role="region"]')!;
+        const bounds = region.getBoundingClientRect();
+        const first = region.querySelector("tbody tr")!;
+        const own = first.lastElementChild!.getBoundingClientRect();
+        return {
+          label: th.innerText, lines: new Set(fragments.map(rect => rect.y)).size,
+          visible: fragments.every(rect => rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1),
+          aligned: Math.abs(th.getBoundingClientRect().left - own.left) < 1 && first.firstElementChild!.getBoundingClientRect().top === own.top,
+          overflow: region.scrollWidth > region.clientWidth, pageOverflow: document.documentElement.scrollWidth > innerWidth,
+        };
+      });
+      expect(measured).toEqual({ label: "OG", lines: 1, visible: true, aligned: true, overflow: zoom === 2, pageOverflow: false });
+    }
+  }
+  expectClean(fixture);
+});
+
+test("player contributions sort by goals and assists without changing the result or log", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 700 });
+  const fixture = await installFixture(page, { role: "viewer" });
+  await openResults(page);
+  const log = await openFullLog(page);
+  const original = await log.innerText();
+  const table = page.getByRole("table", { name: "Player contributions" });
+  const goals = table.getByRole("button", { name: /^Goals, sort/ });
+  const assists = table.getByRole("button", { name: /^Assists, sort/ });
+  const active = table.locator("th[aria-sort]");
+  const rows = table.locator("tbody tr");
+  await expect(active).toHaveCount(1);
+  await expect(active).toHaveAttribute("aria-sort", "descending");
+  await expect(goals).toHaveAccessibleName("Goals, sort ascending");
+  await expect(assists.locator('[data-icon="arrow-up-down"]')).toBeVisible();
+  await assists.locator('[data-ui="icon"]').click();
+  await expect(active).toHaveAttribute("aria-sort", "descending");
+  await expect(assists.locator('[data-icon="arrow-down"]')).toBeVisible();
+  await expect(rows.locator("td:nth-child(3)")).toHaveText(["2", "2", "1", "1", "0", "0", "0"]);
+  await assists.press("Enter");
+  await expect(assists).toBeFocused();
+  await expect(active).toHaveAttribute("aria-sort", "ascending");
+  await expect(rows.locator("td:nth-child(3)")).toHaveText(["0", "0", "0", "1", "1", "2", "2"]);
+  await goals.press("Space");
+  await expect(rows.locator("td:nth-child(2)")).toHaveText(["1", "1", "1", "1", "1", "1", "0"]);
+  await goals.press("Enter");
+  await expect(goals.locator('[data-icon="arrow-up"]')).toBeVisible();
+  await expect(rows.first().locator("td")).toHaveText(["0", "0", "1"]);
+  await expect(table.getByText("Sam", { exact: true })).toHaveCount(2);
+  await expect(log).toHaveAttribute("open", "");
+  expect(await log.innerText()).toBe(original);
+  await expect(page.getByTestId("game-result-outcome")).toHaveText("Red win");
+  await page.emulateMedia({ forcedColors: "active" });
+  await expect(goals.locator('[data-ui="icon"]')).toHaveCSS("forced-color-adjust", "none");
+  await expectGeometry(page);
+  await page.evaluate(() => { document.documentElement.style.zoom = "2"; });
+  const offsets = await table.evaluate(element => {
+    const centre = (cell: Element) => {
+      const { left, width } = cell.getBoundingClientRect();
+      return left + width / 2;
+    };
+    const cells = element.querySelectorAll("tbody tr:first-child td");
+    return [...element.querySelectorAll("thead th:not(:first-child)")].map((th, i) => Math.abs(centre(th) - centre(cells[i])));
+  });
+  expect(Math.max(...offsets)).toBeLessThan(1);
+  expect(fixture.writes()).toHaveLength(0);
+  expectClean(fixture);
+});
 
 for (const result of ["tiebreak", "two-draw", "draw", "zero"] as const) {
   test(`stored result ${result} is reported without inventing a new calculation`, async ({ page }) => {
@@ -579,11 +673,14 @@ for (const result of ["tiebreak", "two-draw", "draw", "zero"] as const) {
     const log = await openFullLog(page);
     if (result === "zero") {
       await expect(log).toContainText("No goals recorded.");
-      await expect(page.getByTestId("final-own-goal-stats")).toHaveCount(0);
+      await expect(page.getByTestId("final-aggregate-stats")).toHaveCount(0);
     } else {
-      await expect(page.getByTestId("final-scorer-stats").getByText("Sam", { exact: true })).toHaveCount(2);
-      await expect(page.getByTestId("final-own-goal-stats")).toContainText(fixture.players[13].nickname);
-      await expect(page.getByTestId("final-scorer-stats")).not.toContainText(fixture.players[13].nickname);
+      await expect(page.getByTestId("final-aggregate-stats").getByText("Sam", { exact: true })).toHaveCount(2);
+      const contributions = page.getByRole("table", { name: "Player contributions" });
+      await expect(contributions.getByRole("columnheader")).toHaveCount(4);
+      const own = contributions.locator("tbody tr").filter({ hasText: fixture.players[13].nickname });
+      await expect(own.locator("td").first()).toHaveText("0");
+      await expect(own.locator("td").last()).toHaveText("1");
       await expect(log).toContainText(fixture.players[18].nickname);
     }
     expectClean(fixture);

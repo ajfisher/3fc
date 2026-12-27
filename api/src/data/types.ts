@@ -409,6 +409,7 @@ export interface AssignRosterInput {
 }
 
 export interface CreateGoalInput {
+  clock?: { third: number; version: number };
   gameId: string;
   eventId: string;
   actorUserId: string;
@@ -486,6 +487,7 @@ export interface FinishGameInput {
 }
 
 export interface ThirdTransitionInput {
+  expectedVersion?: number;
   gameId: string;
   third: ThirdNumber;
 }

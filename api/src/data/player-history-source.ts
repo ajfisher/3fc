@@ -1,6 +1,6 @@
 import { GetItemCommand, QueryCommand, type QueryCommandOutput } from '@aws-sdk/client-dynamodb';
 import { z } from 'zod';
-import { TEAM_IDS, type TeamId } from '@3fc/contracts';
+import { activeSeconds, MAX_CLOCK_HOLDS, validClockHolds, TEAM_IDS, type TeamId } from '@3fc/contracts';
 import { leaders, type MatchFacts, type MatchGoal } from '../achievements/evaluate.js';
 import { matchFactsSchema } from '../achievements/facts.js';
 import { goalSk, goalAuditSk } from './keys.js';
@@ -166,13 +166,14 @@ export function assembleMatchFacts(input: {
     if (value.gameId !== metadata.gameId || item.sk?.S !== `ROSTER#${value.teamId}#${value.playerId}`) fail('Malformed roster identity.');
     return { playerId: canonical(value.playerId), teamId: value.teamId };
   });
-  const thirdSchema = z.object({ third: z.union([z.literal(1), z.literal(2), z.literal(3)]), startedAt: instant, finishedAt: instant });
+  const thirdSchema = z.object({ third: z.union([z.literal(1), z.literal(2), z.literal(3)]), startedAt: instant, finishedAt: instant,
+    holds: z.array(z.object({ pausedAt: instant, resumedAt: instant })).max(MAX_CLOCK_HOLDS).optional() });
   const thirdRows = Array.isArray(metadata.thirds) ? metadata.thirds : [];
   const thirds = ([1, 2, 3] as const).map(number => {
     const candidates = thirdRows.filter(value => value && typeof value === 'object' && value.third === number);
     if (candidates.length !== 1) return null;
     const parsed = thirdSchema.safeParse(candidates[0]);
-    if (!parsed.success || parsed.data.finishedAt < parsed.data.startedAt
+    if (!parsed.success || !validClockHolds(parsed.data) || parsed.data.finishedAt < parsed.data.startedAt
       || (metadata.finishedAt && parsed.data.finishedAt > metadata.finishedAt)) return null;
     return parsed.data;
   });
@@ -186,8 +187,7 @@ export function assembleMatchFacts(input: {
   if (!finishedAt) fail('Incomplete finished match metadata.');
   const ends = thirds.map(third => {
     if (!third) return null;
-    const elapsed = Math.floor((Date.parse(third.finishedAt) - Date.parse(third.startedAt)) / 1000);
-    return elapsed;
+    return activeSeconds(third, third.finishedAt);
   }) as [number | null, number | null, number | null];
   const creationAudits = new Map<string, { createdAt: string | null; after: Record<string, unknown> | null }[]>();
   for (const item of input.audits) {
@@ -220,7 +220,8 @@ export function assembleMatchFacts(input: {
     const third = thirdNumber ? thirds[thirdNumber - 1] : null;
     const intervalProof = keyTimingProof && third && elapsed.success && createdAt !== null
       && createdAt >= third.startedAt && createdAt <= third.finishedAt
-      && Math.floor((Date.parse(createdAt) - Date.parse(third.startedAt)) / 1000) === elapsed.data;
+      && !third.holds?.some(hold => createdAt > hold.pausedAt && createdAt < hold.resumedAt)
+      && activeSeconds(third, createdAt) === elapsed.data;
     const auditProof = thirdMinute.success && audit && createdAt !== null && audit.createdAt === createdAt && auditAfter && auditAfter.eventId === raw.eventId
       && ['third', 'elapsedSeconds', 'gameMinute', 'thirdMinute'].every(key =>
         raw[key as keyof typeof raw] !== undefined && auditAfter[key] === raw[key as keyof typeof raw]);
