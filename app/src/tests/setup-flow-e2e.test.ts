@@ -4222,8 +4222,13 @@ test("league directory private invitation works without a game and reuses revoca
     const menu = openActionMenuFor(action);
     dispatchClick(action.querySelector('[data-icon="user-round-plus"]')!); await flushAsync();
     assert.equal(bodies.length, 0, "opening is read-only");
+    const dialog = page.document.querySelector<HTMLDialogElement>("#player-invitation-panel")!;
+    assert.equal(dialog.open, true);
     assert.match(page.document.getElementById("player-invitation-title")!.textContent ?? "", /Xavier/);
     const qrButton = page.document.getElementById("player-invitation-show-qr") as HTMLButtonElement;
+    const qr = page.document.getElementById("player-invitation-qr")!;
+    let qrScrolledIntoView = false;
+    qr.scrollIntoView = () => { qrScrolledIntoView = true; };
     assert.equal(qrButton.disabled, false);
     dispatchClick(qrButton); dispatchClick(qrButton);
     for (let tick = 0; tick < 100 && bodies.length === 0; tick += 1) await new Promise(resolve => setTimeout(resolve, 2));
@@ -4233,8 +4238,8 @@ test("league directory private invitation works without a game and reuses revoca
     assert.equal(new URL(link.value).pathname, "/link-player");
     assert.equal(new URL(link.value).search, "");
     assert.equal(Boolean(new URL(link.value).hash), true);
-    const qr = page.document.getElementById("player-invitation-qr")!;
     assert.equal(qr.hidden, false);
+    assert.equal(qrScrolledIntoView, true);
     assert.equal(qrButton.getAttribute("aria-expanded"), "true");
     assert.equal(qr.querySelector("svg")?.getAttribute("aria-label"), "QR code for the private player profile link");
     dispatchClick(qrButton); assert.equal(qr.hidden, true);
@@ -4251,9 +4256,13 @@ test("league directory private invitation works without a game and reuses revoca
     assert.equal(qr.hidden, true);
     assert.equal(qr.childElementCount, 0);
     dispatchClick(page.document.getElementById("player-invitation-close")!);
+    assert.equal(dialog.open, false);
     assert.equal(page.document.activeElement, menu.trigger);
+    openActionMenuFor(action);
+    dispatchClick(action); await flushAsync();
+    assert.equal(dialog.open, true);
     page.window.dispatchEvent(new page.window.Event("threefc:player-proof-cleared"));
-    assert.equal(page.document.getElementById("player-invitation-panel")!.hidden, true);
+    assert.equal(dialog.open, false);
   } finally { page.dom.window.close(); }
 });
 
@@ -7865,12 +7874,12 @@ for (const disposition of ["confirmed", "lost-response", "changed-after-loss", "
     try {
       const open = page.document.querySelector('[data-action="invite-player-profile"][data-player-id="player-ari"]');
       assert(open instanceof page.window.HTMLButtonElement, page.document.getElementById("roster-teams")?.outerHTML ?? page.document.getElementById("setup-error")?.textContent ?? "no roster");
-      const panel = page.document.getElementById("player-invitation-panel") as HTMLElement;
+      const panel = page.document.querySelector<HTMLDialogElement>("#player-invitation-panel")!;
       const create = page.document.getElementById("player-invitation-create") as HTMLButtonElement;
       const link = page.document.getElementById("player-invitation-link") as HTMLInputElement;
       dispatchClick(open); await flushAsync();
       assert.equal(reads, 1); assert.equal(writes.length, 0, "opening does not issue a bearer invitation");
-      assert.equal(panel.hidden, false);
+      assert.equal(panel.open, true);
       assert.equal(page.document.activeElement?.id, "player-invitation-title");
       assert.match(panel.textContent ?? "", /Anyone with this link can link this player to their account\. Share it privately\./);
       const copyFirst = page.document.getElementById("player-invitation-copy") as HTMLButtonElement;
@@ -7977,16 +7986,20 @@ for (const disposition of ["confirmed", "lost-response", "changed-after-loss", "
       }
       if (disposition === "purged") {
         assert(release);
+        const cancel = new page.window.Event("cancel", { cancelable: true });
+        panel.dispatchEvent(cancel);
+        assert.equal(cancel.defaultPrevented, true);
+        assert.equal(panel.open, true, "Escape keeps the pending request visible");
         (page.window as unknown as { ThreeFcPlayerProof: { clear(): void } }).ThreeFcPlayerProof.clear();
         release(createJsonResponse(201, { invitation: metadata })); await flushAsync();
-        assert.equal(panel.hidden, true); assert.equal(link.value, "");
+        assert.equal(panel.open, false); assert.equal(link.value, "");
         assert.equal(page.document.getElementById("player-invitation-status")?.textContent, "");
       } else {
         assert.match(link.value, /\/link-player#proofId=[^&]+&secret=/);
         assert.doesNotMatch(writes[0], /"secret"/);
         assert.match(page.document.getElementById("player-invitation-status")?.textContent ?? "", /copied|Select and copy/);
-        panel.dispatchEvent(new page.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-        assert.equal(panel.hidden, true);
+        panel.dispatchEvent(new page.window.Event("cancel", { cancelable: true }));
+        assert.equal(panel.open, false);
         assert.equal(page.document.activeElement?.getAttribute("data-action"), "toggle-action-menu");
         const shared = link.value;
         const issued = writes.length;
@@ -7994,7 +8007,7 @@ for (const disposition of ["confirmed", "lost-response", "changed-after-loss", "
         assert.equal(reads, 2, "reopening verifies the current invitation");
         assert.equal(writes.length, issued);
         assert.equal(link.value, shared);
-        assert.equal(panel.hidden, false);
+        assert.equal(panel.open, true);
       }
     } finally { page.dom.window.close(); }
   });

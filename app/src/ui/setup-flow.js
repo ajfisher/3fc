@@ -2027,6 +2027,7 @@
 
   function initPlayerInvitation({ path, canManage, canOpen, isLocked, playerName, proofPlayerId = playerId => playerId }) {
     const invitationPanel = document.getElementById("player-invitation-panel");
+    const invitationTitle = document.getElementById("player-invitation-title");
     const invitationStatus = document.getElementById("player-invitation-status");
     const invitationCreate = document.getElementById("player-invitation-create");
     const invitationCopy = document.getElementById("player-invitation-copy");
@@ -2037,6 +2038,7 @@
     const invitationRevoke = document.getElementById("player-invitation-revoke");
     const invitationClose = document.getElementById("player-invitation-close");
     const invitationLink = document.getElementById("player-invitation-link");
+    let invitationOpenerId = null;
     let invitationPlayerId = null;
     let invitationTarget = null;
     let invitationMetadata = null;
@@ -2056,12 +2058,12 @@
     function discardPlayerInvitation() {
       invitationGeneration += 1;
       invitationLink.value = "";
-      hideInvitationQr();
+      dismissPlayerInvitation();
+      invitationOpenerId = null;
       invitationAttempt = null; invitationMetadata = null; invitationPlayerId = null;
       invitationTarget = null;
       invitationLoaded = false; invitationPending = false; invitationRevokeUnconfirmed = false;
       invitationCleanup = null;
-      invitationPanel.hidden = true;
       invitationMessage("");
     }
     window.addEventListener("threefc:player-proof-cleared", discardPlayerInvitation);
@@ -2118,16 +2120,17 @@
     }
     async function openPlayerInvitation(playerId) {
       if (invitationPending || !canManage() || !canOpen(playerId)) return;
-      closeActionMenu();
+      closeActionMenu({ restoreFocus: true });
+      invitationOpenerId = playerId;
       if (invitationPlayerId !== playerId && (invitationAttempt || invitationRevokeUnconfirmed)) {
-        invitationPanel.hidden = false;
+        if (!invitationPanel.open) invitationPanel.showModal();
         invitationMessage("Finish checking the previous profile-link request before starting another one.", true);
         return;
       }
-      if (invitationPlayerId === playerId && invitationLoaded && (!invitationPanel.hidden || invitationAttempt || invitationRevokeUnconfirmed)) {
-        invitationPanel.hidden = false;
+      if (invitationPlayerId === playerId && invitationLoaded && (invitationPanel.open || invitationAttempt || invitationRevokeUnconfirmed)) {
         renderInvitation();
-        document.getElementById("player-invitation-title").focus();
+        if (!invitationPanel.open) invitationPanel.showModal();
+        invitationTitle.focus();
         return;
       }
       invitationPlayerId = playerId; invitationMetadata = null; invitationAttempt = null;
@@ -2138,10 +2141,10 @@
       invitationRevokeUnconfirmed = false;
       invitationLoaded = false; invitationPending = true; invitationLink.value = "";
       hideInvitationQr();
-      invitationPanel.hidden = false;
-      document.getElementById("player-invitation-title").textContent = `Invite ${playerName(playerId)} to link their profile`;
-      document.getElementById("player-invitation-title").focus();
+      invitationTitle.textContent = `Invite ${playerName(playerId)} to link their profile`;
       invitationMessage("Checking profile link…"); renderInvitation();
+      if (!invitationPanel.open) invitationPanel.showModal();
+      invitationTitle.focus();
       try {
         const result = await invitationRequest(invitationPath(), { method: "GET", cache: "no-store" });
         if (generation !== invitationGeneration) return;
@@ -2252,7 +2255,7 @@
         const owned = finishFocus();
         if (generation === invitationGeneration) {
           invitationPending = false; renderInvitation();
-          if (owned && invitationRevoke.hidden && !invitationPanel.hidden) { invitationStatus.tabIndex = -1; invitationStatus.focus(); }
+          if (owned && invitationRevoke.hidden && invitationPanel.open) { invitationStatus.tabIndex = -1; invitationStatus.focus(); }
         }
       }
     });
@@ -2264,7 +2267,7 @@
         if (action === "replace" || !liveInvitation()) {
           action = await createInvitation(action);
         }
-        if (generation !== invitationGeneration || invitationPanel.hidden || !canUseInvitation() || !invitationLink.value || !liveInvitation()) return;
+        if (generation !== invitationGeneration || !invitationPanel.open || !canUseInvitation() || !invitationLink.value || !liveInvitation()) return;
         if (action === "self") {
           navigateTo(window.ThreeFcPlayerProof.destination(invitationMetadata.proofId));
         } else if (action === "qr") {
@@ -2277,21 +2280,22 @@
           invitationQr.hidden = false;
           invitationShowQr.setAttribute("aria-expanded", "true");
           invitationShowQr.textContent = "Hide QR code";
+          invitationQr.scrollIntoView({ block: "nearest" });
         } else if (action === "copy") {
           const url = invitationLink.value;
-          const stillCurrent = () => generation === invitationGeneration && !invitationPanel.hidden && canUseInvitation() && invitationLink.value === url;
+          const stillCurrent = () => generation === invitationGeneration && invitationPanel.open && canUseInvitation() && invitationLink.value === url;
           try {
             await navigator.clipboard.writeText(url);
             if (stillCurrent()) invitationMessage("Private link copied.");
           } catch {
             if (stillCurrent()) {
               if (finishFocus()) { invitationLink.focus(); invitationLink.select(); }
-              invitationMessage("Copy failed. Select and copy the link above.", true);
+              invitationMessage("Copy failed. Select and copy the private link.", true);
             }
           }
         }
       } finally {
-        if (finishFocus() && generation === invitationGeneration && !invitationPanel.hidden && document.activeElement === document.body) {
+        if (finishFocus() && generation === invitationGeneration && invitationPanel.open && document.activeElement === document.body) {
           const actionButton = shareActions[action];
           if (actionButton && !actionButton.disabled) actionButton.focus();
           else if (!invitationCreate.hidden && !invitationCreate.disabled) invitationCreate.focus();
@@ -2303,20 +2307,24 @@
     for (const [action, button] of Object.entries(shareActions)) {
       button?.addEventListener("click", () => { if (!button.disabled) void useInvitation(action); });
     }
+    function dismissPlayerInvitation() {
+      hideInvitationQr();
+      invitationPanel.close();
+    }
     function closePlayerInvitation() {
       if (invitationPending) return;
-      invitationPanel.hidden = true;
-      hideInvitationQr();
-      const card = [...root.querySelectorAll('[data-player-id]')].find((node) => node.getAttribute("data-player-id") === invitationPlayerId);
-      (card?.querySelector('[data-action="toggle-action-menu"]') ?? card?.querySelector('[data-action="invite-player-profile"]'))?.focus();
+      dismissPlayerInvitation();
+      const card = [...root.querySelectorAll('[data-player-id]')].find((node) => node.getAttribute("data-player-id") === invitationOpenerId);
+      (card?.querySelector('[data-action="toggle-action-menu"]') ?? card?.querySelector('[data-action="invite-player-profile"]'))?.focus({ preventScroll: true });
     }
     invitationClose?.addEventListener("click", closePlayerInvitation);
-    invitationPanel?.addEventListener("keydown", (event) => { if (event.key === "Escape") { event.preventDefault(); closePlayerInvitation(); } });
+    invitationPanel.addEventListener("cancel", (event) => { event.preventDefault(); closePlayerInvitation(); });
     root.addEventListener("click", (event) => {
       const target = event.target instanceof Element ? event.target.closest('[data-action="invite-player-profile"]') : null;
       if (target) void openPlayerInvitation(target.getAttribute("data-player-id"));
     });
     return {
+      dismiss: dismissPlayerInvitation,
       discard: discardPlayerInvitation,
       hasPending: () => Boolean(invitationPending || invitationAttempt || invitationRevokeUnconfirmed),
       ownsRequest: requestPath => invitationPending && [invitationPath(), invitationPath("/revoke")].includes(requestPath),
@@ -2451,7 +2459,7 @@
           actions.setAttribute("data-ui", "player-actions");
           actions.innerHTML = renderClientActionMenu(`directory-player-${encodeURIComponent(player.playerId)}`, player.nickname,
             renderClientIconButton({ icon: "user-round-plus", label: `Invite ${player.nickname} to link their profile`, text: "Invite to link profile",
-              attributes: { "data-action": "invite-player-profile", "data-player-id": player.playerId } }));
+              attributes: { "data-action": "invite-player-profile", "data-player-id": player.playerId, "aria-haspopup": "dialog" } }));
           heading.append(actions);
         }
         row.append(heading);
@@ -2556,6 +2564,7 @@
     });
     function showDestination(focus = false) {
       const players = window.location.hash === "#players";
+      if (!players) invitations.dismiss();
       panel.hidden = !players; if (seasonPanel) seasonPanel.hidden = players;
       for (const anchor of root.querySelectorAll("[data-league-destination]")) {
         const active = (anchor.dataset.leagueDestination === "players") === players;
@@ -3713,6 +3722,7 @@
         modePositions.set(previousMode, Math.max(0, window.scrollY - gameNavTop()));
       }
       if (previousMode !== mode) {
+        if (previousMode === "players") playerInvitation.dismiss();
         if (endThirdDialog.open) endThirdDialog.close();
         clearGameSuccess();
         root.removeAttribute("data-compact-score");
@@ -5727,7 +5737,7 @@
         const invitePath = invitationPath("", player.playerId);
         return `<div data-ui="player-access" data-testid="player-access" data-state="unclaimed">
           ${invitePath ? renderClientActionMenu(`player-actions-${encodeURIComponent(player.playerId)}`, player.nickname,
-            `<button data-ui="row-action" type="button" data-action="invite-player-profile" ${playerIdentityAttribute(player.playerId)}>Invite to link profile</button>`,
+            `<button data-ui="row-action" type="button" data-action="invite-player-profile" aria-haspopup="dialog" ${playerIdentityAttribute(player.playerId)}>Invite to link profile</button>`,
             { "data-player-management": "" }) : '<small>Profile linking is unavailable for this player. Ask for help.</small>'}
         </div>`;
       }
