@@ -3421,8 +3421,10 @@
       };
       window.addEventListener("scroll", compactScore, { passive: true });
       window.addEventListener("resize", compactScore);
-      const fitScore = () => root.toggleAttribute("data-short-score",
-        (gameNav.offsetHeight + scoreHeader.offsetHeight) * 1.8 > (window.visualViewport?.height ?? window.innerHeight));
+      const fitScore = () => {
+        const height = gameNav.getBoundingClientRect().height + scoreHeader.getBoundingClientRect().height;
+        root.toggleAttribute("data-short-score", scoreHeader.offsetHeight > 0 && height * 1.8 > (window.visualViewport?.height ?? window.innerHeight));
+      };
       window.addEventListener("resize", fitScore);
       window.visualViewport?.addEventListener("resize", fitScore);
       const resize = new ResizeObserver(() => {
@@ -3763,8 +3765,7 @@
       if (gameModeFromHash() === "run" && !goalPanel.hidden && !goalOperation && !goalMutationInFlight && !clockOperation && !timerMutationPending) {
         const state = window.history.state;
         if (state?.goalTask !== goalTask) {
-          resetGoalForm();
-          focusNextGoal();
+          closeGoalEditor();
         } else if (goalAssistsDropdown.open !== Boolean(state.assists)) toggleAssistView();
       }
     };
@@ -5400,23 +5401,38 @@
       };
     }
 
+    function scrollToGoalControl(target) {
+      if (!gameNav.offsetHeight) return;
+      // When the scoreboard unpins it can fill the whole viewport.
+      if (target && root.hasAttribute("data-short-score")) target.closest("label, button")?.scrollIntoView({ block: "center" });
+      else window.scrollTo(0, gameNavTop());
+    }
+
     function focusEditor() {
       const target = goalOwnGoalInput.checked ? goalOwnGoalInput : (goalScoringTeamInput.querySelector("input:checked") ?? goalScoringTeamInput.querySelector("input:not(:disabled)"));
       target?.focus({ preventScroll: true });
-      if (gameNav.offsetHeight) window.scrollTo(0, gameNavTop());
+      scrollToGoalControl(target);
     }
 
-    function focusNextGoal() {
-      if (!openGoal.disabled && actionElementVisible(openGoal)) openGoal.focus({ preventScroll: true });
-      if (gameNav.offsetHeight && actionElementVisible(scoreHeader)) window.scrollTo(0, gameNavTop());
+    function closeGoalEditor() {
+      const eventId = editingGoalId;
+      resetGoalForm();
+      focusNextGoal(eventId);
     }
 
-    function focusGoalLogAction(operation) {
-      const candidates = [...goalTimelineElement.querySelectorAll('[data-action="toggle-action-menu"]')]
-        .filter((button) => !button.disabled && actionElementVisible(button));
-      const target = candidates.find((button) => button.getAttribute("data-event-id") === operation.eventId) ?? candidates[0];
-      if (target instanceof HTMLElement) target.focus();
-      else focusNextGoal();
+    function focusNextGoal(eventId, preferLog = false) {
+      const canAdd = !openGoal.disabled && actionElementVisible(openGoal);
+      if (preferLog || (!canAdd && eventId)) {
+        const candidates = [...goalTimelineElement.querySelectorAll('[data-action="toggle-action-menu"]')]
+          .filter((button) => !button.disabled && actionElementVisible(button));
+        const target = candidates.find((button) => button.getAttribute("data-event-id") === eventId) ?? candidates[0];
+        if (target) return target.focus();
+      }
+      if (!actionElementVisible(scoreHeader)) return;
+      if (canAdd) {
+        openGoal.focus({ preventScroll: true });
+        scrollToGoalControl(openGoal);
+      } else document.getElementById("timer-display")?.focus();
     }
 
     async function performGoalOperation(operation, initiator) {
@@ -5499,9 +5515,12 @@
         renderTimer();
         if (ownsFocus) {
           if (operation.uncertain && !retryGoalButton.disabled) retryGoalButton.focus();
-          else if (committed && (operation.kind === "create" || operation.kind === "edit")) focusNextGoal();
+          else if (committed && errorElement && !errorElement.hidden) {
+            errorElement.tabIndex = -1;
+            errorElement.focus();
+          } else if (committed && (operation.kind === "create" || operation.kind === "edit")) focusNextGoal(operation.eventId);
           else if ((operation.kind === "create" || operation.kind === "edit") && !saveGoalButton.disabled) saveGoalButton.focus();
-          else focusGoalLogAction(operation);
+          else focusNextGoal(operation.eventId, true);
         }
       }
     }
@@ -7169,10 +7188,8 @@
         const target = goalAssistsDropdown.open ? goalAssistsElement.querySelector("input:not(:disabled)")
           : scorerOptions.querySelector('[aria-pressed="true"]');
         target?.focus({ preventScroll: true });
-        if (gameNav.offsetHeight) {
-          if (goalAssistsDropdown.open) window.scrollTo(0, gameNavTop());
-          else target?.scrollIntoView({ block: "center" });
-        }
+        if (goalAssistsDropdown.open) scrollToGoalControl(target);
+        else if (gameNav.offsetHeight) target?.scrollIntoView({ block: "center" });
       }
 
       goalConcedingTeamInput.addEventListener("change", () => {
@@ -7223,9 +7240,8 @@
 
       cancelGoalEditButton.addEventListener("click", () => {
         if (goalMutationInFlight || goalOperation || timerMutationPending || clockOperation) return;
-        resetGoalForm();
+        closeGoalEditor();
         setStatus("");
-        focusNextGoal();
       });
 
       root.addEventListener("click", (event) => {

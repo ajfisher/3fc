@@ -505,22 +505,36 @@ test("an open end-third dialog cannot follow another scorer's pause or next thir
   } finally { await pair.close(); }
 });
 
-test("an unsaved goal cannot carry over when another scorer advances the clock", async ({ browser }) => {
-  const backend = sharedBackend(); const pair = await clients(browser, backend);
+for (const change of ["ends the third", "advances the clock", "ends the final third"]) test(`an unsaved goal cannot carry over when another scorer ${change}`, async ({ browser }) => {
+  const backend = sharedBackend();
+  const advance = change === "advances the clock";
+  const final = change === "ends the final third";
+  if (final) for (const [index, third] of backend.game.thirds.entries()) {
+    third.startedAt = new Date(Date.parse(kickoff) + index * 120_000).toISOString();
+    third.finishedAt = index === 2 ? null : new Date(Date.parse(third.startedAt) + 120_000).toISOString();
+  }
+  const pair = await clients(browser, backend);
   const { author, observer } = pair;
   try {
     await open(author); await open(observer); await draft(observer, backend);
     await author.getByTestId("finish-third").click();
     await author.locator("#confirm-end-third").click();
-    await author.getByTestId("start-third").click();
-    await expect(author.locator("#timer-third-label")).toHaveText("Third 2");
+    await expect(author.getByTestId(final ? "finish-game" : "start-third")).toBeEnabled();
+    if (advance) {
+      await author.getByTestId("start-third").click();
+      await expect(author.locator("#timer-third-label")).toHaveText("Third 2");
+    }
     await refresh(observer);
-    await expect(observer.locator("#goal-form-note")).toContainText("Third 1 ended");
+    await expect(observer.locator("#goal-form-note")).toContainText(final ? "Third 3 ended" : "Third 1 ended");
     await expect(observer.getByTestId("add-goal")).toBeDisabled();
     await observer.locator("#goal-form").dispatchEvent("submit");
     expect(backend.writes("observer")).toHaveLength(0);
     await observer.getByTestId("cancel-goal-edit").click();
-    await expect(observer.locator("#open-goal")).toBeEnabled();
+    const target = observer.locator(advance ? "#open-goal" : "#timer-display");
+    await expect(target).toBeFocused();
+    if (!advance) await expect(target).toHaveAccessibleName(final ? "Full time" : "Between thirds");
+    await expect(target).toBeInViewport({ ratio: 1 });
+    expect(backend.writes("observer")).toHaveLength(0);
     clean(backend);
   } finally { await pair.close(); }
 });

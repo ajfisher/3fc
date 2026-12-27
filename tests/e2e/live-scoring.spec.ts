@@ -173,7 +173,7 @@ async function installScoringFixture(page: Page, options: Options = {}) {
       } else if ((method === "POST" && !eventId) || (method === "PATCH" && eventId)) {
         const existing = eventId ? goals.find(goal => goal.eventId === eventId) : undefined;
         if (eventId && !existing) return reject(404, "Goal not found.");
-        if (game.status !== "finished" && !game.thirds.some(third => third.startedAt && !third.finishedAt)) return reject(409, "Start a third before recording a goal.");
+        if (!existing && game.status !== "finished" && !game.thirds.some(third => third.startedAt && !third.finishedAt)) return reject(409, "Start a third before recording a goal.");
         const input = { ...existing, ...body };
         const scorer = String(input.scorerPlayerId ?? "");
         const assists = Array.isArray(input.assistPlayerIds) ? input.assistPlayerIds.map(String) : [];
@@ -482,6 +482,29 @@ for (const width of [320, 390, 430]) test(`pinned scoring frees space and expand
   expect(fixture.mutations()).toEqual([]);
 });
 
+test("short scoring keeps the focused control visible below the unpinned clock", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  const fixture = await installScoringFixture(page, { emptyGoals: true });
+  await openScoring(page, fixture);
+  await page.evaluate(() => { document.documentElement.style.zoom = "2"; });
+  await expect(page.getByTestId("run-match-summary")).toHaveCSS("position", "static");
+  const add = page.locator("#open-goal");
+  await add.press("Enter");
+  const red = teamRadio(page, "scoring", "red");
+  await expect(red).toBeFocused();
+  await expect(red.locator("..")).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press("Space");
+  await teamRadio(page, "conceding", "blue").press("Space");
+  await page.locator(`#scorer-choices [data-player-id="${fixture.players[0].playerId}"]`).press("Space");
+  await page.locator("#choose-assists").press("Enter");
+  await expect(page.locator("#goal-assists input:focus").locator("..")).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press("Escape");
+  await page.getByTestId("add-goal").press("Enter");
+  await expect(add).toBeFocused();
+  await expect(add).toBeInViewport({ ratio: 1 });
+  expect(fixture.mutations()).toHaveLength(1);
+});
+
 test("keyboard native submission records cross-team assists, enforces three and resets focus", async ({ page }) => {
   const fixture = await installScoringFixture(page, { emptyGoals: true, role: "scorekeeper" });
   await openScoring(page, fixture);
@@ -675,6 +698,28 @@ test("a definite rejected save keeps the draft and usable retry focus", async ({
   expect(fixture.unexpected).toEqual([]);
 });
 
+test("editing after the final third returns focus to that goal when Add goal is hidden", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  const fixture = await installScoringFixture(page);
+  fixture.game.thirds[2].finishedAt = fixture.game.updatedAt;
+  await openScoring(page, fixture);
+  await page.evaluate(() => { document.documentElement.style.zoom = "2"; });
+  await expect(page.locator("#open-goal")).toBeHidden();
+  const row = latestGoals(page).last();
+  const menu = row.locator('[data-action="toggle-action-menu"]');
+  for (const save of [false, true]) {
+    await menu.press("Enter");
+    await row.locator('[data-action="edit-goal"]').press("Enter");
+    if (save) await page.locator(`#scorer-choices [data-player-id="${fixture.players[1].playerId}"]`).press("Space");
+    await page.getByTestId(save ? "add-goal" : "cancel-goal-edit").press("Enter");
+    await expect(menu).toBeFocused();
+    await expect(menu).toBeInViewport({ ratio: 1 });
+    expect(fixture.mutations()).toHaveLength(save ? 1 : 0);
+  }
+  expect(fixture.mutations()[0].method).toBe("PATCH");
+  expect(fixture.goals[0].scorerPlayerId).toBe(fixture.players[1].playerId);
+});
+
 test("older goal edit, deletion cancel/confirm and undo retain their event targets", async ({ page }) => {
   const fixture = await installScoringFixture(page);
   await openScoring(page, fixture);
@@ -810,6 +855,7 @@ test("pending and uncertain correction protects retry ownership until a confirme
 });
 
 test("fresh finished correction permits assists and clears a committed draft when reads fail", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 568 });
   const fixture = await installScoringFixture(page, { status: "finished" });
   await openScoring(page, fixture); await normalDraft(page, fixture);
   await page.locator("#choose-assists").click();
@@ -818,6 +864,8 @@ test("fresh finished correction permits assists and clears a committed draft whe
   fixture.plans.push({ kind: "goal", failGoalRead: true, failGameRead: true });
   await page.getByTestId("add-goal").click();
   await expect(page.locator("#setup-error")).toBeVisible();
+  await expect(page.locator("#setup-error")).toBeFocused();
+  await expect(page.locator("#setup-error")).toBeInViewport({ ratio: 1 });
   await expectReset(page);
   expect(fixture.goals).toHaveLength(4);
   expect(fixture.mutations()).toHaveLength(1);
@@ -896,6 +944,36 @@ test("lost finish shows FT and recovery separately until the same request settle
   expect(writes).toHaveLength(2);
   expect(writes[0].key).toBeTruthy();
   expect(writes[1].key).toBe(writes[0].key);
+});
+
+for (const theme of ["light", "dark"] as const) test(`end-third zoom focus and cancellation ${theme}`, async ({ page }) => {
+  await page.emulateMedia({ colorScheme: theme });
+  await page.setViewportSize({ width: 320, height: 568 });
+  const fixture = await installScoringFixture(page, { stoppage: true });
+  await openScoring(page, fixture);
+  const trigger = page.getByTestId("finish-third");
+  const dialog = page.getByRole("dialog", { name: "End third 3?" });
+  const cancel = dialog.getByRole("button", { name: "Cancel" });
+  const end = dialog.getByRole("button", { name: "End third" });
+  for (const width of [320, 390, 430]) {
+    await page.setViewportSize({ width, height: 568 });
+    for (const zoom of [1, 2]) {
+      await page.evaluate(z => { document.documentElement.style.zoom = String(z); }, zoom);
+      if (zoom === 2) await expect(page.getByTestId("game-mode-nav")).toHaveCSS("position", "static");
+      await trigger.click();
+      await expect(cancel).toBeFocused();
+      await expect(cancel).toBeInViewport({ ratio: 1 });
+      await page.keyboard.press("Tab");
+      await expect(end).toBeFocused();
+      await expect(end).toBeInViewport({ ratio: 1 });
+      expect(await dialog.evaluate(d => d.scrollWidth <= d.clientWidth && document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      await page.keyboard.press("Escape");
+      await expect(trigger).toBeFocused();
+      await expect(dialog).toBeHidden();
+      expect(fixture.mutations()).toHaveLength(0);
+    }
+  }
+  expect(fixture.unexpected).toEqual([]);
 });
 
 test("a second tap or a held Enter cannot advance the next clock action", async ({ page }) => {

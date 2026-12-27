@@ -1149,7 +1149,7 @@ export function renderGamePage(apiBaseUrl: string, input: GameContextPageInput):
     <h2 id="run-timer-heading" class="sr-only">Clock</h2>
     <div data-ui="timer-board" data-testid="third-timer">
       <div data-ui="run-timer-bar" data-testid="run-timer-bar">
-        <div data-ui="timer-display" id="timer-display" data-testid="timer-display" tabindex="-1">
+        <div data-ui="timer-display" id="timer-display" data-testid="timer-display" tabindex="-1" role="group" aria-labelledby="timer-phase-label">
           <span id="timer-third-label">Third 1</span>
           <strong id="timer-display-value">00:00</strong>
         </div>
