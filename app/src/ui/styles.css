@@ -3261,12 +3261,14 @@ code {
   }
 }
 
-:where(#player-profile, #player-settings, #achievement-gallery) {
+:where(#player-profile, #player-settings, #achievement-gallery, #player-link-panel) {
   a[data-ui="button"] {
     text-decoration: none;
     min-height: 2.75rem;
   }
 }
+
+#player-link-account { overflow-wrap: anywhere; }
 
 :where(#player-profile, #player-settings, #achievement-gallery, [data-page="game"], [data-page="league"]) {
   > dialog {

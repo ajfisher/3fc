@@ -961,7 +961,7 @@ export function renderPlayerLinkPage(apiBaseUrl: string): string {
         <h1>Link your player profile</h1>
         <div id="player-link-details" hidden>
           <h2 id="player-link-name"></h2>
-          <p id="player-link-league"></p>
+          <p>League: <strong id="player-link-league"></strong></p>
           <p>Link to <strong id="player-link-account"></strong></p>
         </div>
         <p id="player-link-status" role="status" aria-live="polite" hidden></p>
@@ -970,14 +970,16 @@ export function renderPlayerLinkPage(apiBaseUrl: string): string {
             <label for="player-link-email">Email address</label>
             <input data-ui="input" id="player-link-email" type="email" autocomplete="email" maxlength="254" required />
           </div>
-          <button data-ui="button-primary" type="submit">Email me a sign-in link</button>
-          <button data-ui="button-ghost" id="player-link-keep-account" type="button" hidden>Back to current account</button>
+          <div data-ui="button-row">
+            ${renderButton("Email me a sign-in link", "primary", { type: "submit" })}
+            ${renderButton("Back to current account", "ghost", { type: "button", id: "player-link-keep-account", hidden: "" })}
+          </div>
         </form>
         <div data-ui="button-row">
-          <button type="button" data-ui="button-primary" id="player-link-confirm" hidden>Link this player to my account</button>
-          <button type="button" data-ui="button-secondary" id="player-link-retry" hidden>Check link again</button>
-          <a data-ui="button-primary" id="player-link-signin" href="/sign-in" hidden>Sign in to continue</a>
-          <button type="button" data-ui="button-secondary" id="player-link-switch-account" hidden>Use a different account</button>
+          ${renderButton("Link this player to my account", "primary", { type: "button", id: "player-link-confirm", hidden: "" })}
+          ${renderButton("Check link again", "secondary", { type: "button", id: "player-link-retry", hidden: "" })}
+          <a data-ui="button" data-variant="primary" id="player-link-signin" href="/sign-in" hidden>Sign in to continue</a>
+          ${renderButton("Use a different account", "secondary", { type: "button", id: "player-link-switch-account", hidden: "" })}
         </div>
       </section>
     </main>

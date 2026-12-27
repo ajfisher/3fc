@@ -67,8 +67,10 @@ for (const path of ["/link-player", "/link-player/"]) {
     assert.equal(view.dom.window.location.search, `?proofId=${proofId}`);
     assert.equal(view.document.getElementById("player-link-account")?.textContent, "B@example.com");
     assert.equal(view.document.getElementById("player-link-name")?.textContent, "Xavier");
+    assert.equal(view.document.getElementById("player-link-league")?.parentElement?.textContent, "League: Melbourne 3FC");
     assert.equal(calls.filter((call) => call.path.endsWith("/claim")).length, 0);
     const button = view.document.getElementById("player-link-confirm") as HTMLButtonElement;
+    assert.ok(button.matches('[data-ui="button"][data-variant="primary"]'));
     button.click(); button.click();
     await settle();
     assert.equal(calls.filter((call) => call.path.endsWith("/claim")).length, 1);
