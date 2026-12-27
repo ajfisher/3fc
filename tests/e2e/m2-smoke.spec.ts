@@ -652,8 +652,8 @@ async function startThird(page: Page, third: 1 | 2 | 3): Promise<void> {
 
 async function finishThird(page: Page, third: 1 | 2 | 3): Promise<void> {
   await expect(page.getByTestId("finish-third")).toHaveText("End third");
-  page.once("dialog", dialog => dialog.accept());
   await page.getByTestId("finish-third").click();
+  await page.getByRole("dialog", { name: `End third ${third}?` }).getByRole("button", { name: "End third" }).click();
   await expect(page.locator("#third-status-list")).toContainText(`Third ${third}`);
 }
 

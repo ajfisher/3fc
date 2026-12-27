@@ -1166,6 +1166,8 @@ export function renderGamePage(apiBaseUrl: string, input: GameContextPageInput):
           ${renderButton("Finish Third", "secondary", {
             type: "button",
             "data-action": "finish-active-third",
+            "aria-haspopup": "dialog",
+            "aria-controls": "end-third-dialog",
             "data-testid": "finish-third",
           })}
           ${renderButton("Refresh game", "secondary", {
@@ -1427,6 +1429,14 @@ export function renderGamePage(apiBaseUrl: string, input: GameContextPageInput):
             ${finalPanel}
           </section>
         </section>
+        <dialog id="end-third-dialog" aria-labelledby="end-third-title" aria-describedby="end-third-note">
+          <h2 id="end-third-title">End third?</h2>
+          <p id="end-third-note">This third can’t be restarted.</p>
+          <div data-ui="button-row">
+            ${renderButton("Cancel", "secondary", { type: "button", id: "cancel-end-third", autofocus: "" })}
+            ${renderButton("End third", "primary", { type: "button", id: "confirm-end-third" })}
+          </div>
+        </dialog>
       </section>
     </main>
     ${renderSetupScriptTag()}

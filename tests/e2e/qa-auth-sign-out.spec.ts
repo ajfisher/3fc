@@ -1036,9 +1036,10 @@ test("isolated deployed QA two-client match refresh", async ({ browser }) => {
       await writer.keyboard.press("Escape");
       await expect(menu).toBeFocused();
       await expect(observer.locator("#assist-count")).toHaveText("Assists · 1 of 3");
-      writer.once("dialog", dialog => dialog.accept());
       await writer.getByTestId("finish-third").click();
+      await writer.getByRole("dialog", { name: "End third 1?" }).getByRole("button", { name: "End third" }).click();
       await expect(writer.getByTestId("start-third")).toHaveText("Start Third 2");
+      await expect(writer.locator("#setup-status")).toBeHidden();
       await expect(observer.locator("#goal-form-note")).toContainText("Third 1 ended", { timeout: 15000 });
       expect(new URL(observer.url()).hash).toBe("#score");
       expect(observerNavigations).toBe(0);
@@ -1096,14 +1097,14 @@ test("isolated deployed QA two-client match refresh", async ({ browser }) => {
     await expect(writer.locator('[data-ui="goal-event"]')).toHaveCount(0);
     await expect(observer.locator('[data-ui="goal-event"]')).toHaveCount(0, { timeout: 20000 });
     phase = "remote finished result without navigation";
-    writer.once("dialog", dialog => dialog.accept());
     await writer.locator('[data-action="finish-active-third"]').click();
+    await writer.locator("#confirm-end-third").click();
     for (const third of [2, 3]) {
       await expect(writer.locator('[data-action="start-active-third"]')).toHaveText(`Start Third ${third}`);
       await writer.locator('[data-action="start-active-third"]').click();
       await expect(writer.locator('[data-action="finish-active-third"]')).toBeEnabled();
-      writer.once("dialog", dialog => dialog.accept());
       await writer.locator('[data-action="finish-active-third"]').click();
+      await writer.locator("#confirm-end-third").click();
     }
     await expect(writer.locator('[data-action="finish-game"]')).toBeEnabled();
     writer.once("dialog", dialog => dialog.accept());

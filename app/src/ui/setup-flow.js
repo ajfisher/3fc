@@ -249,7 +249,7 @@
     return initials || "P";
   }
 
-  function setStatus(text, state = "default") {
+  function setStatus(text, state = "default", announceOnly = false) {
     ++statusRevision;
     if (!statusElement) {
       return;
@@ -269,6 +269,7 @@
     }
 
     const isLoading = state === "default" && /(?:…|\.{3})$/.test(text.trim());
+    statusElement.classList.toggle("sr-only", announceOnly);
     messageElement.textContent = text;
     messageElement.classList.toggle("sr-only", isLoading);
     statusElement.setAttribute("data-activity", isLoading ? "loading" : "message");
@@ -286,9 +287,9 @@
   // network error, or announce the same failure from both global surfaces.
   function syncFeedback() {
     const message = statusElement?.querySelector('[data-ui="activity-message"]')?.textContent?.trim() ?? "";
-    const loading = statusElement?.getAttribute("data-activity") === "loading";
+    const transient = statusElement?.getAttribute("data-activity") === "loading" || statusElement?.classList.contains("sr-only");
     if (errorElement && !errorElement.hidden && errorDetail) {
-      errorElement.textContent = message && !loading && !errorIncludesOutcome && !errorDetail.includes(message)
+      errorElement.textContent = message && !transient && !errorIncludesOutcome && !errorDetail.includes(message)
         ? `${message} ${errorDetail}`
         : errorDetail;
       if (statusElement) {
@@ -3342,6 +3343,7 @@
     const startThirdButton = root.querySelector('[data-action="start-active-third"]');
     const holdClock = root.querySelector('[data-action="hold-clock"]');
     const finishThirdButton = root.querySelector('[data-action="finish-active-third"]');
+    const endThirdDialog = document.getElementById("end-third-dialog");
     const finishGameButton = root.querySelector('[data-action="finish-game"]');
     const gameResultSummaryElement = document.getElementById("game-result-summary");
     const finalGameStatus = document.getElementById("final-game-status");
@@ -3401,6 +3403,7 @@
     // second time, past the focused control on Back or after device rotation.
     if ("scrollRestoration" in window.history) window.history.scrollRestoration = "manual";
     const gameNav = root.querySelector('[data-ui="game-mode-nav"]');
+    const gamePanels = root.querySelector('[data-ui="game-mode-panels"]');
     const goalPanel = root.querySelector('[data-ui="run-scoring-panel"]');
     const scoreHeader = root.querySelector('[data-ui="run-match-summary"]');
     const openGoal = document.getElementById("open-goal");
@@ -3410,8 +3413,18 @@
     const showGoals = document.getElementById("show-goals");
     const assignmentBar = document.getElementById("assignment-bar");
     if (window.ResizeObserver) {
-      const fitScore = () => root.toggleAttribute("data-short-score", (gameNav.offsetHeight + scoreHeader.offsetHeight) * 1.8 > window.innerHeight);
+      // Collapse past the tabs' original position and expand when they unpin.
+      // Separate thresholds keep a short page from oscillating as it shrinks.
+      const compactScore = () => {
+        if (!scoreHeader.offsetHeight || gameNav.getBoundingClientRect().top > 0) root.removeAttribute("data-compact-score");
+        else if (gamePanels.getBoundingClientRect().top <= 0) root.toggleAttribute("data-compact-score", true);
+      };
+      window.addEventListener("scroll", compactScore, { passive: true });
+      window.addEventListener("resize", compactScore);
+      const fitScore = () => root.toggleAttribute("data-short-score",
+        (gameNav.offsetHeight + scoreHeader.offsetHeight) * 1.8 > (window.visualViewport?.height ?? window.innerHeight));
       window.addEventListener("resize", fitScore);
+      window.visualViewport?.addEventListener("resize", fitScore);
       const resize = new ResizeObserver(() => {
         root.style.setProperty("--score-height", scoreHeader.offsetHeight + "px");
         fitScore();
@@ -3422,7 +3435,7 @@
       resize.observe(gameNav);
       resize.observe(assignmentBar);
     }
-    const gameNavTop = () => root.querySelector('[data-ui="game-mode-panels"]').getBoundingClientRect().top
+    const gameNavTop = () => gamePanels.getBoundingClientRect().top
       + window.scrollY - gameNav.offsetHeight - 10;
     let scoreboardTeams = [];
     let scoreboardState = "loading";
@@ -3458,6 +3471,7 @@
     let manualGameModeSelected = false;
     let goalOperation = null;
     let clockOperation = null;
+    let proposedEnd = null;
     let gameNavigationRevision = 0;
     const gameModes = ["structure", "players", "run", "final"];
     const gameModeTabs = [...root.querySelectorAll('[data-ui="game-mode-tab"][data-game-mode]')];
@@ -3622,7 +3636,11 @@
       if (previousMode && previousMode !== mode && options.focusPanel) {
         modePositions.set(previousMode, Math.max(0, window.scrollY - gameNavTop()));
       }
-      if (previousMode !== mode) clearGameSuccess();
+      if (previousMode !== mode) {
+        if (endThirdDialog.open) endThirdDialog.close();
+        clearGameSuccess();
+        root.removeAttribute("data-compact-score");
+      }
       const hashes = { structure: "overview", players: "teams", run: "score", final: "results" };
       if (options.history !== false) {
         const hash = `#${hashes[mode]}`;
@@ -3682,11 +3700,11 @@
       return { navigation: gameNavigationRevision, revision: setStatus(message, "default") };
     }
 
-    function finishGameFeedback(message, owner) {
+    function finishGameFeedback(message, owner, announceOnly = false) {
       // A late settled success must not replace a newer operation's feedback,
       // or follow the organiser to a different view. Errors/recovery stay put.
       if (owner.revision !== statusRevision || (errorElement && !errorElement.hidden)) return;
-      setStatus(owner.navigation === gameNavigationRevision ? message : "", "success");
+      setStatus(owner.navigation === gameNavigationRevision ? message : "", "success", announceOnly);
     }
 
     function gameModeFromHash() {
@@ -3927,6 +3945,7 @@
       holdClock.dataset.variant = paused ? "primary" : "secondary";
       startThirdButton.disabled = clockBlocked || clockOperation !== null || !canScoreGame() || gameFinished || nextThird === null;
       finishThirdButton.disabled = clockBlocked || clockOperation !== null || !canScoreGame() || gameFinished || !activeSegment;
+      if (endThirdDialog.open && !canEndThird(activeSegment)) endThirdDialog.close();
       finishGameButton.disabled = clockBlocked || (clockOperation !== null && clockOperation.kind !== "finish-game") || !canScoreGame() || gameFinished || !allThirdsFinished;
       startThirdButton.textContent = nextThird ? `Start Third ${nextThird}` : "Start Third";
       finishThirdButton.textContent = "End third";
@@ -5002,7 +5021,8 @@
         (a[contributionSort] - b[contributionSort]) * (contributionAscending ? 1 : -1) ||
         b[secondary] - a[secondary] || a.name.localeCompare(b.name));
       const own = rows.some(row => row.own);
-      return `<table data-ui="final-aggregate-stats" data-testid="final-aggregate-stats" aria-label="Player contributions">
+      return `<div data-ui="contribution-scroll" role="region" aria-label="Match statistics" tabindex="0">
+        <table data-ui="final-aggregate-stats" data-testid="final-aggregate-stats" aria-label="Player contributions">
         <thead><tr><th scope="col">Player</th>
           ${contributionHeading("goals", "Goals")}
           ${contributionHeading("assists", "Assists")}
@@ -5012,7 +5032,8 @@
           <th scope="row">${playerProfileName(row.id, row.name)}</th>
           <td>${row.goals}</td><td>${row.assists}</td>${own ? `<td>${row.own}</td>` : ""}
         </tr>`).join("")}</tbody>
-      </table>`;
+        </table>
+      </div>`;
     }
 
     function renderFinalGoalSummariesUnavailable() {
@@ -5463,7 +5484,7 @@
             : `${saved}, but the latest scores and goal timeline could not be loaded. Reload to try again.`, { includesOutcome: true });
         } else if (!gameRefreshed) {
           showError(`${saved}, but the finished result could not be refreshed.`, { includesOutcome: true });
-        } else finishGameFeedback(`${saved}.`, feedback);
+        } else finishGameFeedback(`${saved}.`, feedback, operation.kind === "create");
       } catch {
         // Refresh/render failure after a confirmed commit is not a failed write.
         if (committed) {
@@ -6602,18 +6623,14 @@
         }
       }
       if (!metadataDirty) statusInput.value = currentGame.status;
-      let success;
-      if (operation.kind === "finish-game") {
-        success = "";
-      } else if (isGameFinished()) {
+      // The clock's live region already reports routine phase changes.
+      let success = "";
+      if (isGameFinished() && operation.kind !== "finish-game") {
         success = draftThird ? "Game finished. Your goal wasn’t saved. Check Results." : "Game finished. See Results.";
       } else if (operation.hold) {
         const active = activeClock();
         if (active?.third !== operation.third) success = "Third " + operation.third + " ended. Check the match log.";
         else success = draftThird && clockVersion(active) % 2 === 0 ? "Check the goal before saving." : "";
-      } else {
-        success = buildTimerState(currentGame).status === "complete" ? ""
-          : "Third " + operation.third + (operation.kind === "start" ? " started." : " finished.");
       }
       if (!resultAvailable) showError("Game finished. The latest result could not be loaded. Reload to try again.", { includesOutcome: true });
       else if (!accessAvailable) showError("Game finished. Player details could not be refreshed. Reload to try again.", { includesOutcome: true });
@@ -6714,14 +6731,33 @@
       void performClockOperation(clockOperation, holdClock);
     });
 
+    // The other scorer can advance or pause play while this dialog is open.
+    function canEndThird(active) {
+      return !finishThirdButton.disabled && canScoreGame() && !isGameFinished() && goalPanel.hidden &&
+        !clockOperation && !goalOperation && !goalMutationInFlight && !timerMutationPending &&
+        active && active.third === proposedEnd?.third && clockVersion(active) === proposedEnd.version;
+    }
+
     finishThirdButton.addEventListener("click", () => {
-      if (!goalPanel.hidden || finishThirdButton.disabled || clockOperation || goalOperation || goalMutationInFlight || timerMutationPending || !canScoreGame() || isGameFinished()) return;
-      const third = finishThirdButton.getAttribute("data-third");
-      if (!third) return;
-      if (!window.confirm(`End third ${third}?`)) return;
+      const active = activeClock();
+      if (!active || endThirdDialog.open) return;
+      proposedEnd = newClockOperation("finish", active.third);
+      if (!canEndThird(active)) return;
+      document.getElementById("end-third-title").textContent = `End third ${active.third}?`;
       finishThirdButton.focus({ preventScroll: true });
-      clockOperation = newClockOperation("finish", third);
+      endThirdDialog.showModal();
+    });
+    document.getElementById("cancel-end-third").addEventListener("click", () => endThirdDialog.close());
+    document.getElementById("confirm-end-third").addEventListener("click", () => {
+      if (!endThirdDialog.open) return;
+      endThirdDialog.close();
+      if (!canEndThird(activeClock())) return;
+      clockOperation = proposedEnd;
       void performClockOperation(clockOperation, finishThirdButton);
+    });
+    // Enter held across a focus change must not activate the next clock action.
+    for (const surface of [scoreHeader, endThirdDialog]) surface.addEventListener("keydown", event => {
+      if (event.key === "Enter" && event.repeat) event.preventDefault();
     });
 
     finishGameButton.addEventListener("click", () => {

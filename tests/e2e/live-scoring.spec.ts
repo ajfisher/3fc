@@ -443,6 +443,45 @@ for (const colorScheme of ["light", "dark"] as const) {
   });
 }
 
+for (const width of [320, 390, 430]) test(`pinned scoring frees space and expands on pull-down ${width}`, async ({ page }) => {
+  await page.setViewportSize({ width, height: 640 });
+  const fixture = await installScoringFixture(page, { stoppage: true });
+  await openScoring(page, fixture);
+  await normalDraft(page, fixture);
+  await page.locator("#choose-assists").click();
+  const bar = page.getByTestId("game-mode-nav");
+  const summary = page.getByTestId("run-match-summary");
+  const height = async () => (await bar.boundingBox())!.height + (await summary.boundingBox())!.height;
+  await page.evaluate(() => scrollTo(0, 0));
+  await expect.poll(async () => (await bar.boundingBox())!.y).toBeGreaterThan(0);
+  const expanded = await height();
+  await page.evaluate(() => scrollBy(0, document.querySelector('[data-ui="game-mode-panels"]')!.getBoundingClientRect().top + 40));
+  await expect.poll(height).toBeLessThan(expanded - 24);
+  const nav = (await bar.boundingBox())!;
+  expect(nav.y).toBeCloseTo(0, 0);
+  expect((await summary.boundingBox())!.y).toBeCloseTo(nav.height, 0);
+  await expect(page.getByTestId("hold-clock")).toBeInViewport({ ratio: 1 });
+  await expectGeometry(page);
+  await expectTeamTotalAlignment(page, '#live-scoreboard [data-ui="score-team"]');
+  // A phone keyboard can shrink just the visual viewport.
+  await page.evaluate(() => {
+    Object.defineProperty(visualViewport!, "height", { configurable: true, value: 300 });
+    visualViewport!.dispatchEvent(new Event("resize"));
+  });
+  await expect(summary).toHaveCSS("position", "static");
+  await page.evaluate(() => {
+    Reflect.deleteProperty(visualViewport!, "height");
+    visualViewport!.dispatchEvent(new Event("resize"));
+  });
+  await expect(summary).toHaveCSS("position", "sticky");
+  await page.evaluate(() => scrollTo(0, 0));
+  await expect.poll(height).toBe(expanded);
+  await expect(page.getByTestId("add-goal")).toBeEnabled();
+  await page.setViewportSize({ width, height: 375 });
+  await expect(summary).toHaveCSS("position", "static");
+  expect(fixture.mutations()).toEqual([]);
+});
+
 test("keyboard native submission records cross-team assists, enforces three and resets focus", async ({ page }) => {
   const fixture = await installScoringFixture(page, { emptyGoals: true, role: "scorekeeper" });
   await openScoring(page, fixture);
@@ -470,7 +509,11 @@ test("keyboard native submission records cross-team assists, enforces three and 
   expect(fixture.mutations()[0].body).toEqual({ clock: { third: 3, version: 0 }, scoringTeamId: "red", concedingTeamId: "blue", scorerPlayerId: fixture.players[0].playerId, ownGoal: false, assistPlayerIds: [...chosen].sort((a, b) => a.nickname.localeCompare(b.nickname)).map(player => player.playerId) });
   await expectReset(page);
   await expect(page.locator("#open-goal")).toBeFocused();
-  await expect(page.locator("#setup-status")).toHaveText("Goal recorded.");
+  const announcement = page.locator("#setup-status");
+  await expect(announcement).toHaveText("Goal recorded.");
+  await expect(announcement).toHaveRole("status");
+  await expect(announcement).toHaveCSS("position", "absolute");
+  await expect(announcement).toHaveCSS("clip", "rect(0px, 0px, 0px, 0px)");
   await page.keyboard.press("Enter");
   await expect(page.locator("#goal-form")).toBeVisible();
   await expect(page.locator("#setup-status")).toBeHidden();
@@ -803,8 +846,8 @@ for (const count of [0, 30]) test(`Finish game stays with the final clock after 
   const endThird = page.getByTestId("finish-third");
   // Some touch browsers activate the button without moving focus to it.
   if (!count) await endThird.evaluate(button => button.addEventListener("mousedown", event => event.preventDefault(), { once: true }));
-  page.once("dialog", dialog => dialog.accept());
   await endThird.click();
+  await page.locator("#confirm-end-third").click();
   await expect(finish).toHaveText("Finish game and award achievements");
   await expect(page.locator("#timer-display-value")).toHaveText("FT");
   await expect(page.locator("#timer-phase-label")).toHaveText("Full time");
@@ -831,10 +874,11 @@ test("lost finish shows FT and recovery separately until the same request settle
   await page.setViewportSize({ width: 320, height: 568 });
   const fixture = await installScoringFixture(page);
   await openScoring(page, fixture);
-  page.on("dialog", dialog => dialog.accept());
   await page.getByTestId("finish-third").click();
+  await page.locator("#confirm-end-third").click();
   fixture.plans.push({ kind: "clock", commit: true, status: 503, failGameRead: true });
   const finish = page.getByTestId("finish-game");
+  page.once("dialog", dialog => dialog.accept());
   await finish.click();
   await expect(finish).toHaveText("Retry finish game");
   const phase = page.locator("#timer-phase-label"), time = page.locator("#timer-display-value");
@@ -854,6 +898,39 @@ test("lost finish shows FT and recovery separately until the same request settle
   expect(writes[1].key).toBe(writes[0].key);
 });
 
+test("a second tap or a held Enter cannot advance the next clock action", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 650 });
+  const fixture = await installScoringFixture(page, { status: "scheduled" });
+  await openScoring(page, fixture);
+  const start = page.getByTestId("start-third");
+  const end = page.getByTestId("finish-third");
+  await page.evaluate(() => scrollBy(0, document.querySelector('[data-ui="game-mode-nav"]')!.getBoundingClientRect().top));
+  const box = (await start.boundingBox())!;
+  const tap = () => page.touchscreen.tap(box.x + box.width - 24, box.y + box.height / 2);
+  await tap();
+  await expect(end).toBeEnabled();
+  await tap();
+  const dialog = page.getByRole("dialog", { name: "End third 1?" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+  expect(fixture.mutations()).toHaveLength(1);
+  await page.keyboard.press("Escape");
+  await expect(end).toBeFocused();
+  await end.press("Enter");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(end).toBeFocused();
+  expect(fixture.mutations()).toHaveLength(1);
+  await end.press("Enter");
+  await page.keyboard.press("Tab");
+  await expect(page.locator("#confirm-end-third")).toBeFocused();
+  await page.keyboard.down("Enter");
+  await expect(start).toBeFocused();
+  await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  await expect(start).toBeEnabled();
+  expect(fixture.mutations().map(request => request.path)).toEqual([`${apiPath}/thirds/1/start`, `${apiPath}/thirds/1/finish`]);
+});
+
 test("third controls preserve explicit game finalisation and browser history", async ({ page }) => {
   const fixture = await installScoringFixture(page, { status: "scheduled" });
   await openScoring(page, fixture);
@@ -862,12 +939,20 @@ test("third controls preserve explicit game finalisation and browser history", a
     await page.getByTestId("start-third").click();
     await expect(page.locator("#timer-third-label")).toContainText(String(third));
     await expect(page.getByTestId("finish-third")).toBeEnabled();
-    page.once("dialog", dialog => dialog.accept());
+    await expect(page.locator("#setup-status")).toBeHidden();
     await page.getByTestId("finish-third").click();
+    const dialog = page.getByRole("dialog", { name: `End third ${third}?` });
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole("button", { name: "End third" }).click();
     await expect(page.getByTestId(third === 3 ? "finish-game" : "start-third")).toBeEnabled();
+    await expect(page.locator("#setup-status")).toBeHidden();
+    await expect(page.locator("#timer-phase-label")).toHaveText(third === 3 ? "Full time" : "Between thirds");
   }
   await expect(page.getByTestId("game-mode-run")).toBeVisible();
   await expect(page.getByTestId("game-mode-final-tab")).toBeHidden();
+  page.once("dialog", dialog => dialog.dismiss());
+  await page.getByTestId("finish-game").click();
+  expect(fixture.mutations()).toHaveLength(6);
   page.once("dialog", dialog => dialog.accept());
   await page.getByTestId("finish-game").click();
   await expect(page.getByTestId("game-mode-final")).toBeVisible();

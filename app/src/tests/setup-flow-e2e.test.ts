@@ -1934,6 +1934,10 @@ async function bootPage(input: {
 
   const { window } = dom;
   Object.defineProperty(window, "confirm", { value: () => true, configurable: true });
+  Object.assign(window.HTMLDialogElement.prototype, {
+    showModal(this: HTMLDialogElement) { this.open = true; },
+    close(this: HTMLDialogElement) { this.open = false; },
+  });
   const navigations: Array<{ url: string; mode: string }> = [];
 
   Object.defineProperty(window, "crypto", {
@@ -2039,6 +2043,14 @@ async function bootPage(input: {
 
 function dispatchClick(element: HTMLElement): void {
   element.dispatchEvent(new element.ownerDocument.defaultView!.MouseEvent("click", { bubbles: true, cancelable: true }));
+}
+
+function confirmThirdEnd(trigger: HTMLElement) {
+  dispatchClick(trigger);
+  const dialog = trigger.ownerDocument.querySelector<HTMLDialogElement>("#end-third-dialog");
+  assert(dialog?.open);
+  dialog.querySelector<HTMLButtonElement>("#confirm-end-third")!.click();
+  assert(!dialog.open);
 }
 
 function openActionMenuFor(element: HTMLElement) {
@@ -7318,7 +7330,7 @@ test("game page quick-creates and assigns roster players", async () => {
   assert.equal(thirdLengthInput.disabled, true);
   assert.equal(finishThirdButton.textContent, "End third");
 
-  dispatchClick(finishThirdButton);
+  confirmThirdEnd(finishThirdButton);
   await flushAsync();
   assert.equal(apiState.games.get("game-1")?.thirds[0].finishedAt, "2026-03-28T11:00:11.000Z");
   assert.equal(startThirdButton.textContent, "Start Third 2");
@@ -8454,6 +8466,8 @@ test("game page mode panels advance from overview through scoring to results", a
   assert.equal(score.getAttribute("aria-current"), "page");
   assert.equal(page.document.activeElement, run);
   assert.equal(page.window.location.hash, "#score");
+  const prompts: string[] = [];
+  Object.defineProperty(page.window, "confirm", { value: (message: string) => { prompts.push(message); return true; } });
   for (let third = 1; third <= 3; third += 1) {
     start.focus();
     dispatchClick(start);
@@ -8463,8 +8477,9 @@ test("game page mode panels advance from overview through scoring to results", a
     assert.equal(resultsTab.hidden, true);
     assert.equal(finish.disabled, false);
     finish.focus();
-    dispatchClick(finish);
+    confirmThirdEnd(finish);
     await flushAsync();
+    assert.equal(page.document.getElementById("setup-status")?.hidden, true);
     assert.equal(run.hidden, false);
     assert.equal(results.hidden, true);
   }
@@ -8472,6 +8487,7 @@ test("game page mode panels advance from overview through scoring to results", a
   finishGame.focus();
   dispatchClick(finishGame);
   await flushAsync();
+  assert.deepEqual(prompts, ["Finish this game and record the result?"]);
   assert.equal(apiState.games.get("game-mode-advance")?.status, "finished");
   assert.equal(page.document.getElementById("game-overview-status")?.textContent, "Finished");
   assert.equal(results.hidden, false);
@@ -9272,7 +9288,8 @@ for (const kind of ["start", "finish", "finish-game"] as const) {
     const action = page.document.querySelector(`[data-action="${kind === "finish-game" ? kind : `${kind}-active-third`}"]`);
     const check = page.document.querySelector('[data-action="refresh-game-state"]');
     assert(action instanceof page.window.HTMLButtonElement && check instanceof page.window.HTMLButtonElement);
-    dispatchClick(action);
+    if (kind === "finish") confirmThirdEnd(action);
+    else dispatchClick(action);
     await flushAsync();
     assert.equal(posts.length, 1);
     assert.equal(readsAfterWrite, 1);
@@ -11887,15 +11904,15 @@ test("setup smoke completes live game through finish", async () => {
   assert.match(scoreboard.querySelector('[data-team-id="red"]')?.textContent ?? "", /Scored\s*1/);
   assert.match(scoreboard.querySelector('[data-team-id="blue"]')?.textContent ?? "", /Conceded\s*1/);
 
-  dispatchClick(finishThirdButton);
+  confirmThirdEnd(finishThirdButton);
   await flushAsync();
   dispatchClick(startThirdButton);
   await flushAsync();
-  dispatchClick(finishThirdButton);
+  confirmThirdEnd(finishThirdButton);
   await flushAsync();
   dispatchClick(startThirdButton);
   await flushAsync();
-  dispatchClick(finishThirdButton);
+  confirmThirdEnd(finishThirdButton);
   await flushAsync();
 
   assert.equal(apiState.games.get("game-smoke-1")?.thirds.every((third) => third.finishedAt), true);
@@ -15564,11 +15581,11 @@ test("ux10 two clients observe clock transitions and finished own-goal result wi
     draft.ownGoal.checked = true; draft.ownGoal.dispatchEvent(new writer.window.Event("change", { bubbles: true }));
     draft.choose(draft.conceding, "blue"); draft.scorer.value = "player-cy"; draft.scorer.dispatchEvent(new writer.window.Event("change", { bubbles: true }));
     dispatchSubmit(draft.form); await flushAsync();
-    dispatchClick(finishThird); await flushAsync(); await advanceUx10(observer, 5000);
+    confirmThirdEnd(finishThird); await flushAsync(); await advanceUx10(observer, 5000);
     assert.equal(observer.document.querySelector('[data-action="start-active-third"]')?.textContent, "Start Third 2");
     for (const third of [2, 3]) {
       assert.equal(start.textContent, "Start Third " + third);
-      dispatchClick(start); await flushAsync(); dispatchClick(finishThird); await flushAsync();
+      dispatchClick(start); await flushAsync(); confirmThirdEnd(finishThird); await flushAsync();
     }
     dispatchClick(finishGame); await flushAsync(); await advanceUx10(observer, 5000);
     assert.equal(apiState.games.get("ux10-match")?.status, "finished");

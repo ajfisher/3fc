@@ -1284,6 +1284,18 @@ body {
   p { margin: 0; font-weight: 700; }
 }
 #score-feedback, #scores-stale { margin: 0; font-size: .875rem; }
+[data-page="game"][data-compact-score] {
+  [data-ui="game-mode-nav"] { padding-block: 1px; }
+  [data-ui="game-mode-tab"] { min-height: 44px; padding-block: .25rem; }
+  [data-ui="run-match-summary"] { padding-block: .25rem; gap: .25rem; }
+  [data-ui="live-scoreboard"] {
+    row-gap: 0;
+    dl > div:first-child dd { font-size: 1.5rem; }
+    dl > div:last-child dd { font-size: 1rem; line-height: 1.2; }
+  }
+  [data-ui="run-timer-panel"] { padding-top: .25rem; }
+  [data-ui="run-timer-bar"] { padding-block: 0; }
+}
 [data-page="game"] #game-mode-run [data-ui="run-console"] :is(label, summary, input, button, a) {
   scroll-margin-block: calc(var(--nav-height) + var(--score-height, 13rem) + .5rem) 6rem;
 }
@@ -1700,6 +1712,12 @@ body {
   }
 }
 
+[data-ui="contribution-scroll"] {
+  overflow-x: auto;
+  padding-block: .3rem;
+  &:focus-visible { outline: 2px solid var(--focus); }
+}
+
 [data-ui="final-aggregate-stats"] {
   width: 100%;
   border-collapse: collapse;
@@ -1707,7 +1725,8 @@ body {
   text-align: center;
   th, td { padding: .2rem .4rem; }
   th { text-align: inherit; }
-  th:first-child { text-align: left; padding-left: 0; overflow-wrap: anywhere; }
+  th:first-child { min-width: 5rem; text-align: left; padding-left: 0; overflow-wrap: anywhere; }
+  th:not(:first-child), td { white-space: nowrap; }
   thead { color: var(--ink-soft); font-size: .875rem; }
   thead th { padding-block: 0; }
   button {
@@ -1733,30 +1752,10 @@ body {
 @container (max-width: 25rem) {
   [data-ui="final-aggregate-stats"] th[aria-label="Own goals"] span { display: none; }
 }
-@container (max-width: 17rem) {
+@container (max-width: 19rem) {
   [data-ui="final-aggregate-stats"] {
     thead button span:not([data-ui]) { display: none; }
     th, td { padding-inline: .15rem; }
-  }
-}
-/* At high zoom, give names their own line above the aligned numbers. */
-@container (max-width: 13rem) {
-  [data-ui="final-aggregate-stats"] {
-    tr {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      align-items: center;
-    }
-    &:has(th[aria-label="Own goals"]) tr { grid-template-columns: 1fr 1fr .6fr; }
-    th:first-child { grid-column: 1 / -1; height: auto; }
-    th, td { padding-inline: 0; }
-  }
-}
-/* Borrow the panel inset before the two 44px sort targets crowd out OG. */
-@container (max-width: 7.5rem) {
-  [data-ui="final-aggregate-stats"] {
-    margin-inline: -.75rem;
-    width: calc(100% + 1.5rem);
   }
 }
 
@@ -2678,7 +2677,7 @@ body {
     z-index: 4;
   }
   [data-ui="game-mode-tab"] { padding-inline: .3rem; }
-  :is(button, input, select, summary, a) { scroll-margin-block-start: calc(var(--nav-height) + .5rem); }
+  :is(button, input, select, summary, a, [data-ui="contribution-scroll"]) { scroll-margin-block-start: calc(var(--nav-height) + .5rem); }
   &:has(#game-mode-players:not([hidden]) #assignment-bar:not([hidden])) {
     #setup-status { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
     [data-ui="roster-workspace"] :is(a, button) { scroll-margin-block-start: calc(var(--nav-height) + var(--allocation-height, 7rem) + .5rem); }
@@ -3264,7 +3263,9 @@ code {
     text-decoration: none;
     min-height: 2.75rem;
   }
+}
 
+:where(#player-profile, #player-settings, #achievement-gallery, [data-page="game"]) {
   > dialog {
     background: var(--surface);
     color: var(--ink-strong);
@@ -3299,6 +3300,13 @@ code {
       }
     }
   }
+}
+
+#end-third-dialog {
+  width: min(22rem, calc(100% - 1.5rem));
+  h2 { margin-bottom: .5rem; font-size: 1.25rem; }
+  p { margin: 0 0 1.25rem; color: var(--ink-soft); }
+  button { flex: 1 0 auto; min-height: 3rem; }
 }
 
 #player-content {

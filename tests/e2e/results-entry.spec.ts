@@ -322,14 +322,17 @@ async function expectGeometry(page: Page) {
     return { width: innerWidth, scroll: Math.max(document.documentElement.scrollWidth, document.body.scrollWidth),
       targets: targets.flatMap(element => {
         const box = element.getBoundingClientRect();
-        return box.width < 44 * zoom - 0.5 || box.height < 44 * zoom - 0.5 || box.left < -0.5 || box.right > innerWidth + 0.5
+        const region = element.closest<HTMLElement>('[data-ui="contribution-scroll"]');
+        const left = region ? region.getBoundingClientRect().left - region.scrollLeft * zoom : 0;
+        const right = region ? left + region.scrollWidth * zoom : innerWidth;
+        return box.width < 44 * zoom - 0.5 || box.height < 44 * zoom - 0.5 || box.left < left - 1 || box.right > right + 1
           ? [{ name: element.getAttribute("aria-label") || element.textContent?.trim() || element.id, width: box.width, height: box.height, left: box.left, right: box.right }] : [];
       }),
       clipped: names.flatMap(element => getComputedStyle(element).textOverflow === "ellipsis" || element.clientWidth > 0 && element.scrollWidth > element.clientWidth + 1 ? [element.textContent] : []),
     };
   });
   expect(geometry.scroll, "No horizontal page scrolling").toBeLessThanOrEqual(geometry.width);
-  expect(geometry.targets, "Visible controls have at least 44px targets and remain on canvas").toEqual([]);
+  expect(geometry.targets, "Controls have at least 44px targets and remain within their scroll surface").toEqual([]);
   expect(geometry.clipped, "Names and current feedback remain readable without ellipsis").toEqual([]);
 }
 
@@ -528,8 +531,10 @@ for (const colorScheme of ["light", "dark"] as const) {
       await expectGeometry(page);
       if (width === 390) {
         const table = page.getByTestId("final-aggregate-stats");
-        const name = (await table.locator("tbody th").first().boundingBox())!;
-        expect(name.width).toBeGreaterThanOrEqual((await table.boundingBox())!.width - 1);
+        const stats = page.getByRole("region", { name: "Match statistics" });
+        expect(await stats.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true);
+        await stats.press("ArrowRight");
+        await expect.poll(() => stats.evaluate(el => el.scrollLeft)).toBeGreaterThan(0);
         await table.getByRole("button", { name: /Assists/ }).click();
         await expect(table.locator("th[aria-sort]")).toContainText("Assists");
       }
@@ -574,6 +579,37 @@ for (const colorScheme of ["light", "dark"] as const) {
     expectClean(fixture);
   });
 }
+
+test("own goals stay on one line with only the contribution table scrolling at narrow widths", async ({ page }) => {
+  const fixture = await installFixture(page, { role: "viewer" });
+  await openResults(page);
+  const region = page.getByRole("region", { name: "Match statistics" });
+  const header = region.getByRole("columnheader", { name: "Own goals" });
+  for (const width of [430, 390, 320]) {
+    await page.setViewportSize({ width, height: 760 });
+    for (const zoom of [1, 2]) {
+      await page.evaluate(scale => { document.documentElement.style.zoom = String(scale); }, zoom);
+      await region.evaluate(el => { el.scrollLeft = el.scrollWidth; });
+      const measured = await header.evaluate(th => {
+        const text = document.createRange();
+        text.selectNodeContents(th);
+        const fragments = [...text.getClientRects()].filter(rect => rect.width);
+        const region = th.closest('[role="region"]')!;
+        const bounds = region.getBoundingClientRect();
+        const first = region.querySelector("tbody tr")!;
+        const own = first.lastElementChild!.getBoundingClientRect();
+        return {
+          label: th.innerText, lines: new Set(fragments.map(rect => rect.y)).size,
+          visible: fragments.every(rect => rect.left >= bounds.left - 1 && rect.right <= bounds.right + 1),
+          aligned: Math.abs(th.getBoundingClientRect().left - own.left) < 1 && first.firstElementChild!.getBoundingClientRect().top === own.top,
+          overflow: region.scrollWidth > region.clientWidth, pageOverflow: document.documentElement.scrollWidth > innerWidth,
+        };
+      });
+      expect(measured).toEqual({ label: "OG", lines: 1, visible: true, aligned: true, overflow: zoom === 2, pageOverflow: false });
+    }
+  }
+  expectClean(fixture);
+});
 
 test("player contributions sort by goals and assists without changing the result or log", async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 700 });
