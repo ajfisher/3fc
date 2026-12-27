@@ -1625,6 +1625,72 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/Conflict"
+  /v1/games/{gameId}/thirds/{third}/pause:
+    post:
+      summary: Pause a game third timer
+      operationId: pauseGameThird
+      parameters:
+        - name: gameId
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: "#/components/parameters/ThirdNumber"
+        - name: expectedVersion
+          in: query
+          description: Two per pause interval minus one if currently paused. Defaults to zero for finish only.
+          required: true
+          schema: { type: integer, minimum: 0, maximum: 200 }
+      responses:
+        "200":
+          description: Third paused
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Game"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+  /v1/games/{gameId}/thirds/{third}/resume:
+    post:
+      summary: Resume a game third timer
+      operationId: resumeGameThird
+      parameters:
+        - name: gameId
+          in: path
+          required: true
+          schema:
+            type: string
+        - $ref: "#/components/parameters/ThirdNumber"
+        - name: expectedVersion
+          in: query
+          description: Two per pause interval minus one if currently paused. Defaults to zero for finish only.
+          required: true
+          schema: { type: integer, minimum: 0, maximum: 200 }
+      responses:
+        "200":
+          description: Third resumed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Game"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
   /v1/games/{gameId}/thirds/{third}/finish:
     post:
       summary: Finish a game third timer
@@ -1636,6 +1702,11 @@ paths:
           schema:
             type: string
         - $ref: "#/components/parameters/ThirdNumber"
+        - name: expectedVersion
+          in: query
+          description: Two per pause interval minus one if currently paused. Defaults to zero for finish only.
+          required: false
+          schema: { type: integer, minimum: 0, maximum: 200 }
       responses:
         "200":
           description: Third finished
@@ -3965,6 +4036,14 @@ components:
         - scorerPlayerId
         - ownGoal
       properties:
+        clock:
+          type: object
+          description: Current playing third and observed clock version. Required after a pause in this third. Omit for finished corrections.
+          additionalProperties: false
+          required: [third, version]
+          properties:
+            third: { type: integer, minimum: 1, maximum: 3 }
+            version: { type: integer, minimum: 0, maximum: 200 }
         scoringTeamId:
           type:
             - string
@@ -4297,6 +4376,16 @@ components:
         - startedAt
         - finishedAt
       properties:
+        holds:
+          type: array
+          maxItems: 100
+          description: Time excluded from play. A null final resume means the active third is paused.
+          items:
+            type: object
+            required: [pausedAt, resumedAt]
+            properties:
+              pausedAt: { type: string, format: date-time }
+              resumedAt: { type: [string, "null"], format: date-time }
         third:
           type: integer
           enum:

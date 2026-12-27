@@ -530,7 +530,7 @@ type RefreshClient = {
 };
 type RefreshReplay = { scope: string; key: string };
 type RefreshWriteState = {
-  ordinal: number; method: string; path: string; key?: string;
+  ordinal: number; method: string; path: string; key?: string; expectedEventId?: string;
   state: "pending" | "confirmed" | "unconfirmed"; status?: number;
 };
 const refreshTeams = ["red", "blue", "yellow"] as const;
@@ -553,11 +553,12 @@ function refreshWriteBodyValid(fixture: RefreshFixture, write: RefreshWriteState
   if (!body || typeof body !== "object" || Array.isArray(body)) return false;
   const data = body as Record<string, unknown>;
   if (!write.path.includes("/goals")) return data.gameId === fixture.gameId;
-  const goal = data[write.method === "DELETE" ? "deletedGoal" : "goal"];
+  const latest = write.path.endsWith("/goals/undo-last") && write.method === "POST";
+  const goal = data[latest || write.method === "DELETE" ? "deletedGoal" : "goal"];
   if (!goal || typeof goal !== "object" || Array.isArray(goal)) return false;
   const identity = goal as Record<string, unknown>;
   return identity.gameId === fixture.gameId && typeof identity.eventId === "string" && identity.eventId.length > 0 &&
-    (write.method === "POST" || write.path === `/v1/games/${fixture.gameId}/goals/${encodeURIComponent(identity.eventId)}`);
+    (latest ? identity.eventId === write.expectedEventId : write.method === "POST" || write.path === `/v1/games/${fixture.gameId}/goals/${encodeURIComponent(identity.eventId)}`);
 }
 
 async function cleanupSettledRefreshFixture(client: RefreshClient, fixture: RefreshFixture, replays: RefreshReplay[],
@@ -646,7 +647,7 @@ function refreshSeedCommand(fixture: RefreshFixture) {
   } })) });
 }
 
-function refreshRequestAllowed(fixture: RefreshFixture, observer: boolean, method: string, rawUrl: string, eventIds: ReadonlySet<string>) {
+function refreshRequestAllowed(fixture: RefreshFixture, observer: boolean, method: string, rawUrl: string, eventIds: ReadonlySet<string>, clockOnly = false, expectedEventId?: string) {
   assertRefreshScope(fixture);
   const url = new URL(rawUrl);
   if (url.origin !== api) return false;
@@ -654,6 +655,16 @@ function refreshRequestAllowed(fixture: RefreshFixture, observer: boolean, metho
   const readPaths = new Set(["/v1/auth/session", `/v1/leagues/${fixture.leagueId}`,
     `/v1/leagues/${fixture.leagueId}/seasons/${fixture.seasonId}`,
     game, `${game}/goals`, `${game}/roster`, `${game}/players`, `${game}/teams`]);
+  if (clockOnly && !observer && ["POST", "OPTIONS"].includes(method)) {
+    // Never finish a fixture game or enqueue downstream achievement work here.
+    const paths = ["/thirds/1/start", "/thirds/1/pause?expectedVersion=0", "/thirds/1/resume?expectedVersion=1",
+      "/goals", "/thirds/1/finish?expectedVersion=2"];
+    return paths.includes(url.pathname.slice(game.length) + url.search) && url.pathname.startsWith(game + "/");
+  }
+  if (clockOnly && !isReadOnlyQaMethod(method)) return false;
+  if (!observer && !url.search && url.pathname === `${game}/goals/undo-last` && eventIds.size === 1) {
+    return method === "OPTIONS" || (method === "POST" && !!expectedEventId && eventIds.has(expectedEventId));
+  }
   if (method === "OPTIONS" && !observer && !url.search && ["POST", "PATCH", "DELETE"].some(writeMethod =>
     refreshRequestAllowed(fixture, false, writeMethod, rawUrl, eventIds))) return true;
   if (isReadOnlyQaMethod(method)) return readPaths.has(url.pathname) && !url.search;
@@ -734,6 +745,21 @@ test("QA refresh fixture writes and route allowlists are restricted to one UUID 
   }
   const base = `${api}/v1/games/${fixture.gameId}`;
   expect(refreshRequestAllowed(fixture, true, "GET", `${base}/goals`, new Set())).toBe(true);
+  const undo = base + "/goals/undo-last";
+  const ids = new Set(["owned"]);
+  expect(refreshRequestAllowed(fixture, false, "POST", undo, ids, false, "owned")).toBe(true);
+  expect(refreshRequestAllowed(fixture, false, "POST", undo, ids, false, "another")).toBe(false);
+  expect(refreshRequestAllowed(fixture, true, "POST", undo, ids, false, "owned")).toBe(false);
+  expect(refreshRequestAllowed(fixture, false, "POST", undo, ids, true, "owned")).toBe(false);
+  const pause = "/thirds/1/pause?expectedVersion=0";
+  for (const method of ["POST", "OPTIONS"]) {
+    expect(refreshRequestAllowed(fixture, false, method, base + pause, new Set(), true)).toBe(true);
+    expect(refreshRequestAllowed(fixture, true, method, base + pause, new Set(), true)).toBe(false);
+    expect(refreshRequestAllowed(fixture, false, method, base + pause, new Set())).toBe(false);
+  }
+  for (const url of [base + "/finish", base + pause + "&expectedVersion=2", base + "other" + pause, base + "/thirds/2/start"]) {
+    expect(refreshRequestAllowed(fixture, false, "POST", url, new Set(), true)).toBe(false);
+  }
   expect(refreshRequestAllowed(fixture, false, "POST", `${base}/goals`, new Set())).toBe(true);
   expect(refreshRequestAllowed(fixture, false, "OPTIONS", `${base}/thirds/1/start`, new Set())).toBe(true);
   for (const [method, url] of [["POST", `${base}/goals`], ["DELETE", `${base}/goals/goal`], ["POST", `${api}/v1/auth/logout`]]) {
@@ -786,6 +812,9 @@ test("QA refresh settlement validates returned identities and its recovery proje
   expect(refreshWriteBodyValid(fixture, write, { goal })).toBe(true);
   expect(refreshWriteBodyValid(fixture, write, { goal: { ...goal, gameId: "other-game" } })).toBe(false);
   expect(refreshWriteBodyValid(fixture, write, { goal: { ...goal, eventId: "" } })).toBe(false);
+  const latest = { ...write, path: write.path + "/undo-last", expectedEventId: goal.eventId };
+  expect(refreshWriteBodyValid(fixture, latest, { deletedGoal: goal })).toBe(true);
+  expect(refreshWriteBodyValid(fixture, latest, { deletedGoal: { ...goal, eventId: "other-goal" } })).toBe(false);
   const correction = { ...write, method: "DELETE", path: `${path}/goals/fixture-goal` };
   expect(refreshWriteBodyValid(fixture, correction, { deletedGoal: goal })).toBe(true);
   expect(refreshWriteBodyValid(fixture, correction, { deletedGoal: { ...goal, eventId: "another-goal" } })).toBe(false);
@@ -846,7 +875,8 @@ test("QA refresh cleanup refuses ownership changes and conditions each exact del
 });
 
 test("isolated deployed QA two-client match refresh", async ({ browser }) => {
-  test.skip(process.env.THREEFC_QA_MATCH_REFRESH !== "1", "Explicit isolated QA refresh acceptance only");
+  const clockOnly = process.env.THREEFC_QA_MATCH_CLOCK === "1";
+  test.skip(!clockOnly && process.env.THREEFC_QA_MATCH_REFRESH !== "1", "Explicit isolated QA refresh acceptance only");
   test.setTimeout(240_000);
   expect(process.env.AWS_PROFILE).toBe("3fc-agent");
   const head = process.env.THREEFC_QA_HEAD ?? ""; const runId = process.env.THREEFC_QA_RUN ?? "";
@@ -936,7 +966,9 @@ test("isolated deployed QA two-client match refresh", async ({ browser }) => {
         let write: RefreshWriteState | undefined;
         try {
           const request = route.request(); const method = request.method();
-          if (closing || !refreshRequestAllowed(fixture, observer, method, request.url(), eventIds)) {
+          const expectedEventId = method === "POST" && new URL(request.url()).pathname.endsWith("/goals/undo-last")
+            ? request.postDataJSON()?.expectedEventId : undefined;
+          if (closing || !refreshRequestAllowed(fixture, observer, method, request.url(), eventIds, clockOnly, expectedEventId)) {
             blocked += 1; await route.abort(); return;
           }
           if (!isReadOnlyQaMethod(method)) {
@@ -944,7 +976,7 @@ test("isolated deployed QA two-client match refresh", async ({ browser }) => {
             const key = request.headers()["idempotency-key"];
             const path = new URL(request.url()).pathname;
             if (key) replays.push({ scope: `${fixture.emails[index]}:${method}:${path}`, key });
-            write = { ordinal: writes.length + 1, method, path, ...(key ? { key } : {}), state: "pending" };
+            write = { ordinal: writes.length + 1, method, path, expectedEventId, ...(key ? { key } : {}), state: "pending" };
             writes.push(write); requestStates.set(request, write);
             await persistLedger();
             // A close can race the ledger write. Never continue afterward; the
@@ -964,20 +996,61 @@ test("isolated deployed QA two-client match refresh", async ({ browser }) => {
       expect(await page.evaluate(() => document.visibilityState === "visible")).toBe(true);
     }
     const [writer, observer] = pages;
-    observer.on("framenavigated", frame => { if (frame === observer.mainFrame()) observerNavigations += 1; });
     phase = "remote clock start";
     await writer.locator('[data-action="start-active-third"]').click();
     await expect(writer.locator('[data-action="finish-active-third"]')).toBeEnabled();
     await expect(observer.locator('[data-action="finish-active-third"]')).toBeEnabled({ timeout: 25000 });
     const choose = async (page: Page, scorer: string) => {
+      await page.locator("#open-goal").click();
       await page.locator('#goal-scoring-team input[value="red"]').locator("..").click();
       await page.locator('#goal-conceding-team input[value="blue"]').locator("..").click();
-      await page.locator("#goal-scorer").selectOption(scorer);
+      await page.locator(`#scorer-choices [data-player-id="${scorer}"]`).click();
     };
     await choose(observer, fixture.playerIds[0]);
-    await observer.locator("#goal-assists-dropdown summary").click();
+    await observer.locator("#choose-assists").click();
     await observer.locator(`#goal-assists input[value="${fixture.playerIds[2]}"]`).check();
-    await observer.locator("#goal-scorer").focus();
+    await observer.locator("#choose-assists").focus();
+    // Opening the local goal and assists layers intentionally pushes history entries.
+    observer.on("framenavigated", frame => { if (frame === observer.mainFrame()) observerNavigations += 1; });
+    if (clockOnly) {
+      phase = "shared pause and resume";
+      const toggle = writer.getByTestId("hold-clock");
+      await toggle.click();
+      await expect(toggle).toHaveText("Resume");
+      await expect(observer.locator("#timer-phase-label")).toHaveText("Paused", { timeout: 15000 });
+      await expect(observer.locator("#timer-display-value")).toHaveText(await writer.locator("#timer-display-value").innerText());
+      await expect(observer.getByTestId("add-goal")).toBeDisabled();
+      await expect(observer.locator("#choose-assists")).toBeFocused();
+      await toggle.click();
+      await expect(toggle).toHaveText("Pause");
+      await expect(observer.getByTestId("add-goal")).toBeEnabled({ timeout: 15000 });
+      await expect(observer.locator("#goal-scorer")).toHaveValue(fixture.playerIds[0]);
+      await choose(writer, fixture.playerIds[0]);
+      await writer.getByTestId("add-goal").click();
+      await expect(observer.locator('[data-ui="goal-event"]')).toHaveCount(1, { timeout: 15000 });
+      await expect(observer.locator(`#goal-assists input[value="${fixture.playerIds[2]}"]`)).toBeChecked();
+      const menu = writer.locator('#goal-timeline [data-action="toggle-action-menu"]');
+      await menu.click();
+      await expect(writer.getByRole("button", { name: /^Edit goal by/ })).toBeVisible();
+      await expect(writer.getByRole("button", { name: /^Delete goal by/ })).toBeVisible();
+      await writer.keyboard.press("Escape");
+      await expect(menu).toBeFocused();
+      await expect(observer.locator("#assist-count")).toHaveText("Assists · 1 of 3");
+      await writer.getByTestId("finish-third").click();
+      await writer.getByRole("dialog", { name: "End third 1?" }).getByRole("button", { name: "End third" }).click();
+      await expect(writer.getByTestId("start-third")).toHaveText("Start Third 2");
+      await expect(writer.locator("#setup-status")).toBeHidden();
+      await expect(observer.locator("#goal-form-note")).toContainText("Third 1 ended", { timeout: 15000 });
+      expect(new URL(observer.url()).hash).toBe("#score");
+      expect(observerNavigations).toBe(0);
+      await verifyApiProvenance(head, runId);
+      await Promise.all([...responseSettlements]);
+      expect(blocked).toBe(0); expect(transportFailed).toBe(false); expect(observerWrites).toBe(0);
+      expect(writes).toHaveLength(5); expect(writes.every(write => write.state === "confirmed")).toBe(true);
+      expect(ledgerFailed).toBe(false);
+      console.log("QA clock PASS. Two synthetic accounts, five confirmed writes, preserved draft and no observer writes.");
+      return;
+    }
     phase = "remote normal goal and preserved draft";
     await choose(writer, fixture.playerIds[0]);
     await writer.locator('[data-action="save-goal"]').click();
@@ -988,7 +1061,7 @@ test("isolated deployed QA two-client match refresh", async ({ browser }) => {
     await expect(observer.locator('[data-ui="goal-event"]')).toHaveCount(1, { timeout: 20000 });
     await expect(observer.locator('[data-ui="goal-scorer"]')).toHaveText("QA Ari");
     await expect(observer.locator("#goal-scorer")).toHaveValue(fixture.playerIds[0]);
-    await expect(observer.locator("#goal-scorer")).toBeFocused();
+    await expect(observer.locator("#choose-assists")).toBeFocused();
     await expect(observer.locator("#goal-assists-dropdown")).toHaveAttribute("open", "");
     await expect(observer.locator(`#goal-assists input[value="${fixture.playerIds[2]}"]`)).toBeChecked();
     const scores = (page: Page) => page.locator('#live-scoreboard [data-ui="score-team"]').evaluateAll(cards => cards.map(card => ({
@@ -1003,32 +1076,38 @@ test("isolated deployed QA two-client match refresh", async ({ browser }) => {
       { teamId: "yellow", totals: [["Conceded", "0"], ["Scored", "0"]] },
     ]);
     phase = "remote own-goal correction";
+    await writer.locator('#goal-timeline [data-action="toggle-action-menu"]').click();
     await writer.locator('[data-action="edit-goal"]').click();
     await writer.locator("#goal-own-goal").check();
     await writer.locator('#goal-conceding-team input[value="blue"]').locator("..").click();
-    await writer.locator("#goal-scorer").selectOption(fixture.playerIds[1]);
+    await writer.locator(`#scorer-choices [data-player-id="${fixture.playerIds[1]}"]`).click();
     await writer.locator('[data-action="save-goal"]').click();
     await expect(writer.locator('[data-ui="goal-scorer"]')).toHaveText("QA Bea");
     await expect(observer.locator('[data-ui="goal-scorer"]')).toHaveText("QA Bea", { timeout: 20000 });
-    await expect(observer.locator('[data-ui="own-goal-marker"]')).toBeVisible();
+    await expect(observer.locator('[data-ui="own-goal-marker"]')).toHaveText("OG");
+    await expect(observer.locator("#goal-scorer")).toHaveValue(fixture.playerIds[0]);
     expect(await scores(observer)).toEqual(await scores(writer));
     expect((await scores(observer)).map(team => team.totals)).toEqual([
       [["Conceded", "0"], ["Scored", "0"]], [["Conceded", "1"], ["Scored", "0"]], [["Conceded", "0"], ["Scored", "0"]],
     ]);
     phase = "remote goal deletion";
     writer.once("dialog", dialog => dialog.accept());
+    await writer.locator('#goal-timeline [data-action="toggle-action-menu"]').click();
     await writer.locator('[data-action="delete-goal"]').click();
     await expect(writer.locator('[data-ui="goal-event"]')).toHaveCount(0);
     await expect(observer.locator('[data-ui="goal-event"]')).toHaveCount(0, { timeout: 20000 });
     phase = "remote finished result without navigation";
     await writer.locator('[data-action="finish-active-third"]').click();
+    await writer.locator("#confirm-end-third").click();
     for (const third of [2, 3]) {
       await expect(writer.locator('[data-action="start-active-third"]')).toHaveText(`Start Third ${third}`);
       await writer.locator('[data-action="start-active-third"]').click();
       await expect(writer.locator('[data-action="finish-active-third"]')).toBeEnabled();
       await writer.locator('[data-action="finish-active-third"]').click();
+      await writer.locator("#confirm-end-third").click();
     }
     await expect(writer.locator('[data-action="finish-game"]')).toBeEnabled();
+    writer.once("dialog", dialog => dialog.accept());
     await writer.locator('[data-action="finish-game"]').click();
     await expect(writer.locator('[data-testid="game-result-outcome"]')).toHaveText("Draw");
     await expect(observer.locator("#game-overview-status")).toHaveText("Finished", { timeout: 25000 });

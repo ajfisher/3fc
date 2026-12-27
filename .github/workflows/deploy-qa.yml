@@ -185,6 +185,10 @@ jobs:
 
       # Harden claim acquisition before exposing the proof-aware frontend.
       - name: Deploy site to QA
+        env:
+          PLAYER_PROFILES_ENABLED: ${{ vars.PLAYER_PROFILES_ENABLED || 'false' }}
+          PLAYER_ACHIEVEMENTS_ENABLED: ${{ vars.PLAYER_ACHIEVEMENTS_ENABLED || 'false' }}
+          HISTORY_PROCESSING_ENABLED: ${{ vars.HISTORY_PROCESSING_ENABLED || 'false' }}
         run: make deploy ENV=qa SERVICE=site
 
       - name: Verify deployed profile-link page and asset

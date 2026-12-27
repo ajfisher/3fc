@@ -96,7 +96,9 @@ test("isAuthenticatedApiRoute marks protected routes only", () => {
   assert.equal(isAuthenticatedApiRoute("PATCH", "/v1/games/game-1"), true);
   assert.equal(isAuthenticatedApiRoute("DELETE", "/v1/games/game-1"), true);
   assert.equal(isAuthenticatedApiRoute("POST", "/v1/games/game-1/thirds/1/start"), true);
-  assert.equal(isAuthenticatedApiRoute("POST", "/v1/games/game-1/thirds/1/finish"), true);
+  for (const action of ["finish", "pause", "resume"]) {
+    assert.equal(isAuthenticatedApiRoute("POST", `/v1/games/game-1/thirds/1/${action}`), true);
+  }
   assert.equal(isAuthenticatedApiRoute("GET", "/v1/games/game-1/goals"), true);
   assert.equal(isAuthenticatedApiRoute("POST", "/v1/games/game-1/goals"), true);
   assert.equal(isAuthenticatedApiRoute("POST", "/v1/games/game-1/finish"), true);

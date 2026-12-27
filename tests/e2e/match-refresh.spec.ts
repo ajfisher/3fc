@@ -75,7 +75,7 @@ function sharedBackend(status: Status = "live") {
   }
   const game = { gameId, leagueId, seasonId, sessionId: "20260913", joinCode: "ABCDEFGH", status,
     gameStartTs: kickoff, thirdLengthMinutes: 20, createdAt: kickoff, updatedAt: now,
-    thirds: [1, 2, 3].map(third => ({ third,
+    thirds: [1, 2, 3].map(third => ({ third, holds: [] as { pausedAt: string; resumedAt: string | null }[],
       startedAt: status === "finished" || (status === "live" && third === 1)
         ? new Date(Date.parse(kickoff) + (third - 1) * 20 * 60_000).toISOString() : null,
       finishedAt: status === "finished" ? new Date(Date.parse(kickoff) + third * 20 * 60_000).toISOString() : null,
@@ -86,6 +86,7 @@ function sharedBackend(status: Status = "live") {
   const unexpected: string[] = [];
   const errors: string[] = [];
   const failReads = new Map<Client, Set<string>>();
+  const lostClockResponses = new Set<Client>();
   const lostGoalResponses = new Set<Client>();
   const replays = new Map<string, { serialized: string | null; status: number; json: unknown }>();
   const goalPayload = (extra = {}) => ({ ...extra, timeline: snapshot(goals), scoreboard: { teams: teams() } });
@@ -139,7 +140,7 @@ function sharedBackend(status: Status = "live") {
       const previous = replayId ? replays.get(replayId) : undefined;
       if (previous) return previous.serialized === serialized ? route.fulfill({ status: previous.status, json: previous.json }) : reject(409, "Original request required.");
       const goalRoute = new RegExp(`^${apiPath}/goals(?:/([^/]+))?$`).exec(url.pathname);
-      const clockRoute = new RegExp(`^${apiPath}/thirds/([123])/(start|finish)$`).exec(url.pathname);
+      const clockRoute = new RegExp(`^${apiPath}/thirds/([123])/(start|finish|pause|resume)$`).exec(url.pathname);
       const assignmentRoute = new RegExp(`^${apiPath}/roster/([^/]+)$`).exec(url.pathname);
       let json: unknown;
       let responseStatus = 200;
@@ -175,7 +176,18 @@ function sharedBackend(status: Status = "live") {
       } else if (method === "POST" && clockRoute) {
         const third = game.thirds[Number(clockRoute[1]) - 1];
         if (clockRoute[2] === "start") { third.startedAt = now; game.status = "live"; }
-        else third.finishedAt = now;
+        else if (clockRoute[2] === "finish") {
+          const hold = third.holds.at(-1);
+          if (hold?.resumedAt === null) hold.resumedAt = now;
+          third.finishedAt = now;
+        } else {
+          const last = third.holds.at(-1);
+          const version = third.holds.length * 2 - Number(last?.resumedAt === null);
+          if (url.searchParams.get("expectedVersion") !== String(version)) return reject(409, "Clock changed.", "timer_state_changed");
+          if (clockRoute[2] === "pause") third.holds.push({ pausedAt: now, resumedAt: null });
+          else if (last) last.resumedAt = new Date(Date.parse(now) + 90_000).toISOString();
+          if (lostClockResponses.delete(client)) return reject(503, "Clock response lost.");
+        }
         json = snapshot(game);
       } else if (method === "POST" && url.pathname === `${apiPath}/finish`) {
         if (!game.thirds.every(third => third.finishedAt)) return reject(409, "Finish all thirds first.");
@@ -201,7 +213,7 @@ function sharedBackend(status: Status = "live") {
       return route.fulfill({ status: responseStatus, json });
     });
   }
-  return { players, assignments, goals, game, requests, unexpected, errors, failReads, lostGoalResponses, install,
+  return { players, assignments, goals, game, requests, unexpected, errors, failReads, lostGoalResponses, lostClockResponses, install,
     writes: (client?: Client) => requests.filter(request => request.method !== "GET" && (!client || request.client === client)) };
 }
 type Backend = ReturnType<typeof sharedBackend>;
@@ -231,8 +243,9 @@ async function refresh(page: Page, milliseconds = 5_100) {
 const radio = (page: Page, group: "scoring" | "conceding", team: TeamId) => page.locator(`#goal-${group}-team input[value="${team}"]`);
 const events = (page: Page) => page.locator('#goal-timeline [data-ui="goal-event"]');
 async function draft(page: Page, backend: Backend, scorerIndex = 0) {
+  await page.locator("#open-goal").click();
   await radio(page, "scoring", "red").locator("..").click(); await radio(page, "conceding", "blue").locator("..").click();
-  await page.locator("#goal-scorer").selectOption(backend.players[scorerIndex].playerId);
+  await page.locator(`#scorer-choices [data-player-id="${backend.players[scorerIndex].playerId}"]`).click();
   await expect(page.getByTestId("add-goal")).toBeEnabled();
 }
 async function recordGoal(page: Page, backend: Backend) {
@@ -272,18 +285,21 @@ for (const [width, theme] of [[320, "light"], [390, "dark"]] as const) {
       await expect(observer.locator('#live-scoreboard [data-team-id="red"] dl div').filter({ has: observer.locator("dt", { hasText: "Scored" }) }).locator("dd")).toHaveText("2");
       await expect(observer).toHaveURL(`${origin}${gamePath}#score`);
       const latest = backend.goals.at(-1)!;
+      await author.locator(`[data-action="toggle-action-menu"][data-event-id="${latest.eventId}"]`).click();
       await author.locator(`[data-action="edit-goal"][data-event-id="${latest.eventId}"]`).click();
-      await author.locator("#goal-scorer").selectOption(backend.players[1].playerId);
+      await author.locator(`#scorer-choices [data-player-id="${backend.players[1].playerId}"]`).click();
       await author.getByTestId("add-goal").click();
       await expect(author.locator("#goal-scorer")).toHaveValue("");
       await refresh(observer);
       await expect(observer.locator(`[data-ui="goal-event"][data-event-id="${latest.eventId}"] [data-ui="goal-scorer"]`)).toHaveText("Sam");
       author.once("dialog", dialog => dialog.accept());
+      await author.locator(`[data-action="toggle-action-menu"][data-event-id="${latest.eventId}"]`).click();
       await author.locator(`[data-action="delete-goal"][data-event-id="${latest.eventId}"]`).click();
       await expect(events(author)).toHaveCount(1);
       await refresh(observer); await expect(events(observer)).toHaveCount(1);
       for (const third of [1, 2, 3]) {
         await author.locator('[data-action="finish-active-third"]').click();
+        await author.locator("#confirm-end-third").click();
         await expect(author.locator('[data-action="finish-active-third"]')).toBeDisabled();
         await refresh(observer); await expect(observer.locator('[data-action="finish-active-third"]')).toBeDisabled();
         if (third < 3) {
@@ -292,6 +308,7 @@ for (const [width, theme] of [[320, "light"], [390, "dark"]] as const) {
           await refresh(observer); await expect(observer.locator("#timer-third-label")).toHaveText(`Third ${third + 1}`);
         }
       }
+      author.once("dialog", dialog => dialog.accept());
       await author.locator('[data-action="finish-game"]').click();
       await expect(author.getByTestId("game-mode-final")).toBeVisible();
       await refresh(observer); await expect(observer.locator('[data-action="finish-game"]')).toHaveText("Game finished");
@@ -313,27 +330,240 @@ for (const [width, theme] of [[320, "light"], [390, "dark"]] as const) {
   });
 }
 
+test("a scorer keeps the same goal menu through remote additions and deletions", async ({ browser }) => {
+  const backend = sharedBackend();
+  const pair = await clients(browser, backend, 320, "dark", "scorekeeper");
+  const { author, observer } = pair;
+  try {
+    await open(author); await open(observer);
+    const first = events(observer).filter({ has: observer.locator('[data-action="toggle-action-menu"][data-event-id="fictional-refresh-goal-1"]') });
+    const trigger = first.locator('[data-action="toggle-action-menu"]');
+    await trigger.click();
+    await recordGoal(author, backend);
+    await refresh(observer); await expect(events(observer)).toHaveCount(2);
+    await expect(first.getByRole("button", { name: /^Delete goal by/ })).toBeVisible();
+    await observer.evaluate(() => Object.defineProperty(Element.prototype, "moveBefore", { value: undefined }));
+    author.once("dialog", dialog => dialog.accept());
+    await events(author).first().locator('[data-action="toggle-action-menu"]').click();
+    await events(author).first().locator('[data-action="delete-goal"]').click();
+    await expect(events(author)).toHaveCount(1);
+    await refresh(observer); await expect(events(observer)).toHaveCount(1);
+    await expect(first.getByRole("button", { name: /^Edit goal by/ })).toBeVisible();
+    await observer.keyboard.press("Escape");
+    await expect(trigger).toBeFocused();
+    expect(backend.writes("observer")).toHaveLength(0); clean(backend);
+  } finally { await pair.close(); }
+});
+
+for (const width of [320, 390, 430]) {
+  test(`paused status uses the score corner without moving the clock or controls at ${width}`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    const backend = sharedBackend();
+    await backend.install(page, "author");
+    await open(page);
+    const toggle = page.getByTestId("hold-clock");
+    const phase = page.locator("#timer-phase-label");
+    const positions = () => page.getByTestId("run-match-summary").evaluate(summary =>
+      ["#timer-third-label", "#timer-display-value", '[data-action="hold-clock"]', '[data-action="finish-active-third"]'].map(selector => {
+        const box = summary.querySelector(selector)!.getBoundingClientRect();
+        return [box.left, box.top - summary.getBoundingClientRect().top, box.width, box.height];
+      }));
+    const running = await positions();
+    await toggle.click();
+    await expect(phase).toHaveText("Paused");
+    await expect(phase).toHaveRole("status");
+    expect(await positions()).toEqual(running);
+    const label = (await phase.boundingBox())!;
+    const red = (await page.locator("#live-scoreboard article header").first().boundingBox())!;
+    const conceded = (await page.locator('[data-ui="score-axis"] span').first().boundingBox())!;
+    expect(label.x).toBeCloseTo(conceded.x, 0);
+    expect(label.y).toBeCloseTo(red.y, 0);
+    expect(label.x + label.width).toBeLessThan(red.x);
+    expect(label.y + label.height).toBeLessThan(conceded.y);
+    await page.locator("html").evaluate(root => { root.style.zoom = "2"; });
+    await expect(page.locator('#live-scoreboard [data-ui="score-axis"]')).toBeHidden();
+    const bar = (await page.getByTestId("run-timer-bar").boundingBox())!;
+    expect((await phase.boundingBox())!.y).toBeGreaterThanOrEqual(bar.y + bar.height);
+    await page.locator("html").evaluate(root => { root.style.zoom = ""; });
+    await toggle.click();
+    await expect(phase).toHaveText("Running");
+    await expect(phase).toHaveClass(/sr-only/);
+    expect(await positions()).toEqual(running);
+    clean(backend);
+  });
+}
+
+test("two refs share a paused clock without losing the scorer, keyboard focus or assists", async ({ browser }) => {
+  const backend = sharedBackend();
+  backend.game.thirds[0].startedAt = new Date(Date.parse(now) - 1_190_000).toISOString();
+  const pair = await clients(browser, backend, 320, "dark", "scorekeeper");
+  const { author, observer } = pair;
+  try {
+    await open(author); await open(observer); await draft(observer, backend);
+    await observer.locator("#choose-assists").click();
+    const assist = observer.locator(`#goal-assists input[value="${backend.players[6].playerId}"]`);
+    await assist.check(); await assist.focus();
+    const toggle = author.getByTestId("hold-clock");
+    const inlineControls = async () => {
+      const boxes = await Promise.all([author.locator("#timer-third-label"), author.locator("#timer-display-value"),
+        toggle, author.getByTestId("finish-third")].map(async el => (await el.boundingBox())!));
+      const positions = boxes.map(box => box.y + box.height / 2);
+      expect(Math.max(...positions) - Math.min(...positions)).toBeLessThan(1);
+      return boxes[1].x + boxes[1].width / 2;
+    };
+    const centre = await inlineControls();
+    await toggle.press("Space");
+    await expect(toggle).toHaveText("Resume");
+    await expect(author.locator("#setup-status")).toBeHidden();
+    expect(await inlineControls()).toBeCloseTo(centre, 0);
+    await observer.clock.setSystemTime(new Date(Date.parse(now) - 30_000));
+    await refresh(observer);
+    await expect(observer.locator("#timer-phase-label")).toHaveText("Paused");
+    for (const page of [author, observer]) await expect(page.locator("#timer-display-value")).toHaveText("19:50");
+    await expect(assist).toBeFocused(); await expect(assist).toBeChecked();
+    await expect(observer.locator('[data-ui="goal-footer"] #goal-form-note')).toHaveText("Resume the clock before saving a goal.");
+    await expect(observer.getByTestId("add-goal")).toBeDisabled();
+    await observer.locator("#goal-form").dispatchEvent("submit");
+    expect(backend.writes("observer")).toHaveLength(0);
+    await toggle.press("Enter");
+    await expect(toggle).toHaveText("Pause");
+    expect(await inlineControls()).toBeCloseTo(centre, 0);
+    await expect(author.locator("#setup-status")).toBeHidden();
+    // Ninety seconds of wall time were paused. Ten seconds of play take both
+    // phones to regulation, then one further second starts stoppage.
+    for (const page of [author, observer]) {
+      await page.clock.setSystemTime(new Date(Date.parse(now) + 95_000));
+      await refresh(page, 5_000);
+      await expect(page.locator("#timer-display-value")).toHaveText("20:00");
+      await page.clock.fastForward(1_000);
+      await expect(page.locator("#timer-display-value")).toHaveText("20+01");
+    }
+    await expect(assist).toBeChecked();
+    await observer.getByTestId("add-goal").click();
+    await expect(observer.locator("#goal-scorer")).toHaveValue("");
+    expect(backend.writes("observer")[0].body).toMatchObject({ clock: { third: 1, version: 2 },
+      scorerPlayerId: backend.players[0].playerId, assistPlayerIds: [backend.players[6].playerId] });
+    expect(backend.writes("author").map(write => write.query)).toEqual(["?expectedVersion=0", "?expectedVersion=1"]);
+    clean(backend);
+  } finally { await pair.close(); }
+});
+
+test("a lost pause followed by stale retry and two failed reads keeps the draft locked until verified", async ({ browser }) => {
+  const backend = sharedBackend(); const pair = await clients(browser, backend);
+  const page = pair.author;
+  try {
+    await open(page); await draft(page, backend);
+    backend.failReads.set("author", new Set([apiPath]));
+    backend.lostClockResponses.add("author");
+    const toggle = page.getByTestId("hold-clock");
+    await toggle.click();
+    await expect(toggle).toHaveText("Retry pause");
+    await toggle.click();
+    await expect(page.getByTestId("refresh-game-state")).toBeEnabled();
+    await expect(page.locator("#timer-phase-label")).toHaveText("Unconfirmed");
+    await expect(page.getByTestId("add-goal")).toBeDisabled();
+    await expect(page.locator("#choose-assists")).toBeDisabled();
+    expect(backend.writes().map(write => write.query)).toEqual(["?expectedVersion=0", "?expectedVersion=0"]);
+    backend.failReads.clear();
+    await page.getByTestId("refresh-game-state").click();
+    await expect(toggle).toHaveText("Resume");
+    await expect(page.getByTestId("add-goal")).toBeDisabled();
+    await toggle.click();
+    await expect(page.getByTestId("add-goal")).toBeEnabled();
+    await expect(page.locator("#goal-scorer")).toHaveValue(backend.players[0].playerId);
+    expect(backend.game.thirds[0].holds).toHaveLength(1);
+    clean(backend);
+  } finally { await pair.close(); }
+});
+
+test("an open end-third dialog cannot follow another scorer's pause or next third", async ({ browser }) => {
+  const backend = sharedBackend();
+  const pair = await clients(browser, backend, 320, "light", "scorekeeper");
+  const { author, observer } = pair;
+  try {
+    await open(author); await open(observer);
+    const dialog = observer.getByRole("dialog", { name: "End third 1?" });
+    await observer.getByTestId("finish-third").click();
+    await expect(dialog).toBeVisible();
+    await author.getByTestId("hold-clock").click();
+    await expect(author.getByTestId("hold-clock")).toHaveText("Resume");
+    await refresh(observer);
+    await expect(dialog).toBeHidden();
+    await observer.getByTestId("finish-third").click();
+    await expect(dialog).toBeVisible();
+    await author.getByTestId("finish-third").click();
+    await author.locator("#confirm-end-third").click();
+    await author.getByTestId("start-third").click();
+    await expect(author.locator("#timer-third-label")).toHaveText("Third 2");
+    expect(backend.writes("author")[1].query).toBe("?expectedVersion=1");
+    await refresh(observer);
+    await expect(observer.locator("#timer-third-label")).toHaveText("Third 2");
+    await expect(observer.getByRole("dialog")).toHaveCount(0);
+    await observer.locator("#confirm-end-third").dispatchEvent("click");
+    expect(backend.writes("observer")).toHaveLength(0);
+    clean(backend);
+  } finally { await pair.close(); }
+});
+
+for (const change of ["ends the third", "advances the clock", "ends the final third"]) test(`an unsaved goal cannot carry over when another scorer ${change}`, async ({ browser }) => {
+  const backend = sharedBackend();
+  const advance = change === "advances the clock";
+  const final = change === "ends the final third";
+  if (final) for (const [index, third] of backend.game.thirds.entries()) {
+    third.startedAt = new Date(Date.parse(kickoff) + index * 120_000).toISOString();
+    third.finishedAt = index === 2 ? null : new Date(Date.parse(third.startedAt) + 120_000).toISOString();
+  }
+  const pair = await clients(browser, backend);
+  const { author, observer } = pair;
+  try {
+    await open(author); await open(observer); await draft(observer, backend);
+    await author.getByTestId("finish-third").click();
+    await author.locator("#confirm-end-third").click();
+    await expect(author.getByTestId(final ? "finish-game" : "start-third")).toBeEnabled();
+    if (advance) {
+      await author.getByTestId("start-third").click();
+      await expect(author.locator("#timer-third-label")).toHaveText("Third 2");
+    }
+    await refresh(observer);
+    await expect(observer.locator("#goal-form-note")).toContainText(final ? "Third 3 ended" : "Third 1 ended");
+    await expect(observer.getByTestId("add-goal")).toBeDisabled();
+    await observer.locator("#goal-form").dispatchEvent("submit");
+    expect(backend.writes("observer")).toHaveLength(0);
+    await observer.getByTestId("cancel-goal-edit").click();
+    const target = observer.locator(advance ? "#open-goal" : "#timer-display");
+    await expect(target).toBeFocused();
+    if (!advance) await expect(target).toHaveAccessibleName(final ? "Full time" : "Between thirds");
+    await expect(target).toBeInViewport({ ratio: 1 });
+    expect(backend.writes("observer")).toHaveLength(0);
+    clean(backend);
+  } finally { await pair.close(); }
+});
+
 test("remote reads preserve actual goal controls open assists focus and scroll", async ({ browser }, testInfo) => {
   const backend = sharedBackend(); const pair = await clients(browser, backend);
   const { author, observer } = pair;
   try {
     await open(author); await open(observer); await draft(observer, backend);
-    await observer.locator("#goal-assists-dropdown > summary").click();
+    await observer.locator("#choose-assists").click();
     const selectedAssist = observer.locator(`#goal-assists input[value="${backend.players[6].playerId}"]`);
     await selectedAssist.check(); await selectedAssist.focus();
+    // Settle the user's scroll and sticky resize before measuring remote refresh.
+    await selectedAssist.evaluate(input => input.scrollIntoView({ block: "center" }));
+    await expect(observer.locator("#setup-flow-root")).toHaveAttribute("data-compact-score", "");
+    await expect.poll(() => observer.getByTestId("game-mode-nav").evaluate(nav =>
+      nav.offsetHeight === parseFloat(getComputedStyle(nav).getPropertyValue("--nav-height")))).toBe(true);
     const preserved = await observer.evaluateHandle(() => {
       const list = document.getElementById("goal-assists")!;
-      list.scrollTop = 100;
       return { scorer: document.getElementById("goal-scorer"), radio: document.querySelector('#goal-scoring-team input:checked'),
-        assist: document.activeElement, list, scroll: list.scrollTop, dropdown: document.getElementById("goal-assists-dropdown"), windowScroll: scrollY };
+        assist: document.activeElement, list, top: document.activeElement!.getBoundingClientRect().top, dropdown: document.getElementById("goal-assists-dropdown"), windowScroll: scrollY };
     });
-    expect(await preserved.evaluate(value => value.scroll)).toBeGreaterThan(0);
+    expect(await preserved.evaluate(value => value.windowScroll)).toBeGreaterThan(0);
     await recordGoal(author, backend); await refresh(observer, 15_100);
     await expect(events(observer)).toHaveCount(2);
     expect(await preserved.evaluate(value => ({ scorer: value.scorer === document.getElementById("goal-scorer"),
       radio: value.radio === document.querySelector('#goal-scoring-team input:checked'), focus: value.assist === document.activeElement,
       assistConnected: value.assist?.isConnected, list: value.list === document.getElementById("goal-assists"),
-      scroll: value.list.scrollTop === value.scroll, windowScroll: Math.abs(scrollY - value.windowScroll) < 2,
+      scroll: Math.abs(value.assist!.getBoundingClientRect().top - value.top) < 2, windowScroll: Math.abs(scrollY - value.windowScroll) < 2,
       open: (value.dropdown as HTMLDetailsElement).open }))).toEqual({ scorer: true, radio: true, focus: true, assistConnected: true, list: true, scroll: true, windowScroll: true, open: true });
     await expect(observer.locator("#goal-scorer")).toHaveValue(backend.players[0].playerId);
     await expect(selectedAssist).toBeChecked(); await expect(observer.locator("#setup-status")).toBeHidden();
@@ -356,6 +586,7 @@ test("scheduled refresh preserves metadata and Add player drafts search caret an
     await observer.locator('[data-action="toggle-player-create"]').click();
     await observer.locator("#game-player-new-toggle").click();
     await observer.locator("#player-nickname").fill("Keep this local player draft");
+    await observer.locator('[data-action="cancel-new-player"]').click();
     await observer.locator("#game-player-picker-search").fill("Arrival");
     await observer.clock.runFor(200);
     await observer.locator("#game-player-picker-search").evaluate((input: HTMLInputElement) => { input.focus(); input.setSelectionRange(2, 5); });
@@ -377,6 +608,7 @@ test("scheduled refresh preserves metadata and Add player drafts search caret an
     await capture(observer, testInfo, "remote-arrival-preserved-drafts-light-320");
     const arrival = observer.locator('[data-ui="roster-player"]').filter({ hasText: "Arrival Alexandra Francesca Montgomery-Williams" });
     await expect(arrival.locator('[data-ui="player-initial"]')).toHaveAttribute("data-link-state", "unknown");
+    await observer.locator('[data-action="cancel-player-create"]').click();
     await observer.getByRole("button", { name: "Refresh player details", exact: true }).click();
     await expect(arrival.locator('[data-ui="player-initial"]')).toHaveAttribute("data-link-state", "unlinked");
     await expect(arrival.locator('[data-action="toggle-action-menu"]')).toBeVisible();
@@ -416,7 +648,9 @@ for (const control of ["transfer", "actions"] as const) test(`remote roster chan
     await author.locator(`[data-action="assign-player"][data-player-id="${movedId}"][data-team-id="yellow"]`).click();
     await expect(author.locator(`[data-ui="roster-team"][data-team-id="yellow"] [data-ui="roster-member"][data-player-id="${movedId}"]`)).toBeVisible();
     const arrivalId = backend.players[18].playerId;
+    await author.locator("#assign-players").click();
     await author.locator(`[data-ui="roster-player"][data-player-id="${arrivalId}"] [data-action="assign-player"][data-team-id="red"]`).click();
+    await author.locator("#assignment-done").click();
     await expect(author.locator('[data-ui="roster-member"]')).toHaveCount(19);
     await refresh(observer, 15_100);
     await expect(observer.locator(`[data-ui="roster-team"][data-team-id="yellow"] [data-ui="roster-member"][data-player-id="${movedId}"]`)).toHaveCount(1);
@@ -438,7 +672,7 @@ test("a remote transfer retains the drafted scorer and assists but blocks an inv
   const { author, observer } = pair;
   try {
     await open(author, "teams"); await open(observer); await draft(observer, backend);
-    await observer.locator("#goal-assists-dropdown > summary").click();
+    await observer.locator("#choose-assists").click();
     const assist = observer.locator(`#goal-assists input[value="${backend.players[6].playerId}"]`);
     await assist.check(); await assist.focus();
     const assistNode = await assist.elementHandle();
@@ -464,12 +698,20 @@ test("a remotely edited goal does not replace the open correction draft", async 
   try {
     await open(author); await open(observer);
     const id = backend.goals[0].eventId;
+    await observer.locator(`[data-action="toggle-action-menu"][data-event-id="${id}"]`).click();
     await observer.locator(`[data-action="edit-goal"][data-event-id="${id}"]`).click();
-    await observer.locator("#goal-assists-dropdown > summary").click();
+    await observer.locator("#choose-assists").click();
     const assist = observer.locator(`#goal-assists input[value="${backend.players[6].playerId}"]`);
     await assist.check(); await assist.focus();
+    await author.getByTestId("hold-clock").click();
+    await expect(author.getByTestId("hold-clock")).toHaveText("Resume");
+    await refresh(observer);
+    await expect(observer.locator("#timer-phase-label")).toHaveText("Paused");
+    await expect(observer.locator("#goal-form-note")).toHaveText("Editing keeps the original time.");
+    await expect(observer.getByTestId("add-goal")).toBeEnabled();
+    await author.locator(`[data-action="toggle-action-menu"][data-event-id="${id}"]`).click();
     await author.locator(`[data-action="edit-goal"][data-event-id="${id}"]`).click();
-    await author.locator("#goal-scorer").selectOption(backend.players[1].playerId);
+    await author.locator(`#scorer-choices [data-player-id="${backend.players[1].playerId}"]`).click();
     await author.getByTestId("add-goal").click();
     await expect(author.locator("#goal-scorer")).toHaveValue("");
     await refresh(observer);
@@ -497,6 +739,7 @@ for (const width of [320, 390]) for (const theme of ["light", "dark"] as const) 
       await expect(observer.locator("#game-refresh-message")).toContainText(/updates.*unavailable|last loaded|out of date/i);
       await expect(observer.locator("#game-refresh-message")).toHaveAttribute("role", "status");
       expect(await observer.locator("#live-scoreboard").innerText()).toBe(scoreText);
+      await expect(observer.locator("#scores-stale")).toBeVisible();
       expect(await events(observer).allTextContents()).toEqual(logText);
       await expect(observer).toHaveURL(`${origin}${gamePath}#score`);
       await expect(observer.locator("#setup-status")).toBeHidden();
@@ -531,6 +774,39 @@ test("an observed committed goal never confirms another client's unresolved save
     expect(backend.goals).toHaveLength(2);
     const writes = backend.writes("author"); expect(writes).toHaveLength(2);
     expect(writes[1].key).toBe(original.key); expect(writes[1].serialized).toBe(original.serialized);
+    expect(backend.writes("observer")).toHaveLength(0); clean(backend);
+  } finally { await pair.close(); }
+});
+
+test("a contribution follows the same player when a correction reorders the table", async ({ browser }) => {
+  const backend = sharedBackend("finished");
+  backend.goals[0].assistPlayerIds = [backend.players[1].playerId];
+  const pair = await clients(browser, backend, 390, "dark", "viewer");
+  const { author, observer } = pair;
+  try {
+    await open(observer, "results"); await open(author, "results");
+    const rows = observer.getByTestId("final-aggregate-stats").locator("tbody tr");
+    const sam = await rows.nth(1).elementHandle();
+    await expect(rows.nth(1).locator("th")).toHaveText("Sam");
+    const assists = observer.getByRole("button", { name: /^Assists, sort/ });
+    await assists.press("Enter");
+    await expect(rows.first().locator("th")).toHaveText("Sam");
+    await assists.press("Space");
+    await expect(rows.nth(1).locator("th")).toHaveText("Sam");
+    await author.locator('[data-action="correct-finished-result"]').click();
+    for (let i = 0; i < 2; i++) {
+      await draft(author, backend, 1);
+      await author.getByTestId("add-goal").click();
+      await expect(events(author)).toHaveCount(i + 2);
+    }
+    await refresh(observer, 15_100);
+    await expect(rows.nth(1).locator("td")).toHaveText(["2", "1"]);
+    await expect(assists).toBeFocused();
+    await expect(observer.locator('th[aria-sort="ascending"]')).toContainText("Assists");
+    await observer.getByRole("button", { name: /^Goals, sort/ }).click();
+    await expect(rows.first().locator("th")).toHaveText("Sam");
+    expect(await sam!.evaluate(row => row === row.parentElement?.firstElementChild)).toBe(true);
+    await expect(rows.first().locator("td")).toHaveText(["2", "1"]);
     expect(backend.writes("observer")).toHaveLength(0); clean(backend);
   } finally { await pair.close(); }
 });

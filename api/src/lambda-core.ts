@@ -25,6 +25,7 @@ import {
   type TeamId,
   type ThirdLengthMinutes,
   type ThirdNumber,
+  type ThirdTimerSegment,
 } from "@3fc/contracts";
 
 import { authorizeProtectedMutation } from "./auth/acl.js";
@@ -61,6 +62,7 @@ import {
   acceptLeagueOrganiserInviteRequestSchema,
   createGameRequestSchema,
   createGoalRequestSchema,
+  expectedClockVersion,
   createLeagueOrganiserInviteRequestSchema,
   createLeagueRequestSchema,
   createSeasonRequestSchema,
@@ -85,6 +87,7 @@ import {
   GameTimerTransitionError,
   GoalCorrectionError,
   GoalCreationError,
+  checkGoalClock,
   LeagueInviteCodeCollisionError,
   LeagueInviteError,
   PlayerClaimError,
@@ -186,11 +189,7 @@ interface RepositoryGameRecord {
   status: "scheduled" | "live" | "finished";
   gameStartTs: string;
   thirdLengthMinutes: ThirdLengthMinutes;
-  thirds: Array<{
-    third: ThirdNumber;
-    startedAt: string | null;
-    finishedAt: string | null;
-  }>;
+  thirds: ThirdTimerSegment[];
   finishedAt: string | null;
   result: GameResult | null;
   createdAt: string;
@@ -400,7 +399,9 @@ interface RepositoryContract extends Omit<PlayerProofRepository, "getPlayer" | "
     thirdLengthMinutes?: ThirdLengthMinutes;
   }): Promise<RepositoryGameRecord | null>;
   startGameThird(input: { gameId: string; third: ThirdNumber }): Promise<RepositoryGameRecord | null>;
-  finishGameThird(input: { gameId: string; third: ThirdNumber }): Promise<RepositoryGameRecord | null>;
+  changeRunningThird(input: { gameId: string; third: ThirdNumber; expectedVersion: number },
+    action: "pause" | "resume"): Promise<RepositoryGameRecord | null>;
+  finishGameThird(input: { gameId: string; third: ThirdNumber; expectedVersion?: number }): Promise<RepositoryGameRecord | null>;
   finishGame(input: { gameId: string }): Promise<RepositoryGameRecord | null>;
   deleteGame(gameId: string): Promise<boolean>;
   deleteSeason(seasonId: string, options?: { leagueId?: string }): Promise<boolean>;
@@ -510,6 +511,7 @@ interface RepositoryContract extends Omit<PlayerProofRepository, "getPlayer" | "
     }>
   >;
   createGoal(input: {
+    clock?: { third: number; version: number };
     gameId: string;
     eventId: string;
     actorUserId: string;
@@ -4396,10 +4398,16 @@ export function createLambdaCoreHandler(dependencies: CoreHandlerDependencies) {
           );
         }
 
-        const finishThirdMatch = route.match(/^\/v1\/games\/([^/]+)\/thirds\/([^/]*)\/finish$/);
-        if (method === "POST" && finishThirdMatch) {
-          const gameId = decodeRouteParam(finishThirdMatch[1]);
-          const third = parseThirdRouteParam(decodeRouteParam(finishThirdMatch[2]));
+        const runningThirdMatch = route.match(/^\/v1\/games\/([^/]+)\/thirds\/([^/]*)\/(finish|pause|resume)$/);
+        if (method === "POST" && runningThirdMatch) {
+          const gameId = decodeRouteParam(runningThirdMatch[1]);
+          const third = parseThirdRouteParam(decodeRouteParam(runningThirdMatch[2]));
+          const action = runningThirdMatch[3] as "finish" | "pause" | "resume";
+          const expectedVersion = expectedClockVersion(new URLSearchParams(event.rawQueryString), action);
+          if (expectedVersion === null) {
+            status = 400;
+            return badRequest(origin, dependencies.corsAllowedOrigins, "Invalid or missing expectedVersion.");
+          }
           if (!third) {
             status = 400;
             return badRequest(origin, dependencies.corsAllowedOrigins, "Third must be 1, 2, or 3.");
@@ -4425,7 +4433,9 @@ export function createLambdaCoreHandler(dependencies: CoreHandlerDependencies) {
 
           let updated;
           try {
-            updated = await dependencies.repository.finishGameThird({ gameId, third });
+            const input = { gameId, third, expectedVersion };
+            updated = action === "finish" ? await dependencies.repository.finishGameThird(input)
+              : await dependencies.repository.changeRunningThird(input, action);
           } catch (error) {
             if (error instanceof GameTimerTransitionError) {
               status = 409;
@@ -4683,7 +4693,7 @@ export function createLambdaCoreHandler(dependencies: CoreHandlerDependencies) {
               origin,
               allowedOrigins: dependencies.corsAllowedOrigins,
               execute: async () => {
-                const currentGame = await dependencies.repository.getGame(gameId);
+                const currentGame = await dependencies.repository.getGame(gameId, { consistentRead: true });
                 if (!currentGame) {
                   return notFound(
                     origin,
@@ -4706,14 +4716,7 @@ export function createLambdaCoreHandler(dependencies: CoreHandlerDependencies) {
                   }
                 }
 
-                if (!allowFinished && !currentGame.thirds.some((third) => third.startedAt && !third.finishedAt)) {
-                  throw new GoalCreationError(
-                    "no_active_third",
-                    409,
-                    "A goal can only be created while a third is running.",
-                  );
-                }
-
+                checkGoalClock(currentGame, parsedBody.data.clock);
                 await ensureGameTeamsForGame(dependencies.repository, currentGame, {
                   allowFinished,
                   leagueId: currentGame.leagueId,
@@ -4727,6 +4730,7 @@ export function createLambdaCoreHandler(dependencies: CoreHandlerDependencies) {
                     route,
                   }),
                   actorUserId: session.email,
+                  clock: parsedBody.data.clock,
                   scoringTeamId: parsedBody.data.scoringTeamId,
                   concedingTeamId: parsedBody.data.concedingTeamId,
                   scorerPlayerId: parsedBody.data.scorerPlayerId,

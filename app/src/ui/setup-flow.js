@@ -249,7 +249,7 @@
     return initials || "P";
   }
 
-  function setStatus(text, state = "default") {
+  function setStatus(text, state = "default", announceOnly = false) {
     ++statusRevision;
     if (!statusElement) {
       return;
@@ -269,6 +269,7 @@
     }
 
     const isLoading = state === "default" && /(?:…|\.{3})$/.test(text.trim());
+    statusElement.classList.toggle("sr-only", announceOnly);
     messageElement.textContent = text;
     messageElement.classList.toggle("sr-only", isLoading);
     statusElement.setAttribute("data-activity", isLoading ? "loading" : "message");
@@ -286,9 +287,9 @@
   // network error, or announce the same failure from both global surfaces.
   function syncFeedback() {
     const message = statusElement?.querySelector('[data-ui="activity-message"]')?.textContent?.trim() ?? "";
-    const loading = statusElement?.getAttribute("data-activity") === "loading";
+    const transient = statusElement?.getAttribute("data-activity") === "loading" || statusElement?.classList.contains("sr-only");
     if (errorElement && !errorElement.hidden && errorDetail) {
-      errorElement.textContent = message && !loading && !errorIncludesOutcome && !errorDetail.includes(message)
+      errorElement.textContent = message && !transient && !errorIncludesOutcome && !errorDetail.includes(message)
         ? `${message} ${errorDetail}`
         : errorDetail;
       if (statusElement) {
@@ -763,12 +764,12 @@
     if (replacement instanceof HTMLElement) replacement.focus({ preventScroll: true });
   }
 
-  function renderClientActionMenu(id, label, content, attributes = {}) {
+  function renderClientActionMenu(id, label, content, attributes = {}, triggerAttributes = {}) {
     const wrapperAttributes = Object.entries(attributes)
       .map(([name, value]) => `${name}="${escapeHtml(String(value))}"`).join(" ");
     return `<div data-ui="action-menu" ${wrapperAttributes}>${renderClientIconButton({
       icon: "ellipsis-vertical", label: `Actions for ${label}`, variant: "ghost",
-      attributes: { "data-action": "toggle-action-menu", "aria-expanded": "false", "aria-controls": id },
+      attributes: { ...triggerAttributes, "data-action": "toggle-action-menu", "aria-expanded": "false", "aria-controls": id },
     })}<div data-ui="action-menu-surface" id="${escapeHtml(id)}" role="group" aria-label="${escapeHtml(`Actions for ${label}`)}" tabindex="-1" popover="manual" hidden>${content}</div></div>`;
   }
 
@@ -1639,6 +1640,7 @@
       const status = segment.finishedAt ? "finished" : segment.startedAt ? "running" : "not_started";
       return {
         third,
+        holds: segment.holds,
         startedAt: segment.startedAt ?? null,
         finishedAt: segment.finishedAt ?? null,
         status,
@@ -1663,14 +1665,20 @@
     };
   }
 
-  function elapsedSeconds(startedAt, finishedAt = null) {
-    const started = new Date(startedAt);
-    const finished = finishedAt ? new Date(finishedAt) : new Date();
-    if (Number.isNaN(started.getTime()) || Number.isNaN(finished.getTime())) {
-      return 0;
-    }
+  function clockVersion(segment) {
+    const holds = segment?.holds ?? [];
+    return 2 * holds.length - Number(holds.at(-1)?.resumedAt === null);
+  }
 
-    return Math.max(0, Math.floor((finished.getTime() - started.getTime()) / 1000));
+  function elapsedSeconds(segment) {
+    const last = segment.holds?.at(-1);
+    const stop = segment.finishedAt ? Date.parse(segment.finishedAt)
+      : last?.resumedAt === null ? Date.parse(last.pausedAt) : Math.max(Date.now(), Date.parse(last?.resumedAt) || 0);
+    let elapsed = stop - Date.parse(segment.startedAt);
+    for (const hold of segment.holds ?? []) {
+      elapsed -= Math.max(0, Math.min(stop, hold.resumedAt ? Date.parse(hold.resumedAt) : stop) - Date.parse(hold.pausedAt));
+    }
+    return Number.isFinite(elapsed) ? Math.max(0, Math.floor(elapsed / 1000)) : 0;
   }
 
   function formatTimerDisplay(totalSeconds, thirdLengthMinutes) {
@@ -3405,10 +3413,11 @@
     const timerThirdLength = document.getElementById("timer-third-length");
     const timerStatus = document.getElementById("timer-status");
     const timerActiveThird = document.getElementById("timer-active-third");
-    const timerDisplayElement = document.getElementById("timer-display");
     const thirdStatusList = document.getElementById("third-status-list");
     const startThirdButton = root.querySelector('[data-action="start-active-third"]');
+    const holdClock = root.querySelector('[data-action="hold-clock"]');
     const finishThirdButton = root.querySelector('[data-action="finish-active-third"]');
+    const endThirdDialog = document.getElementById("end-third-dialog");
     const finishGameButton = root.querySelector('[data-action="finish-game"]');
     const gameResultSummaryElement = document.getElementById("game-result-summary");
     const finalGameStatus = document.getElementById("final-game-status");
@@ -3427,7 +3436,7 @@
     const goalFormNote = document.getElementById("goal-form-note");
     const saveGoalButton = root.querySelector('[data-action="save-goal"]');
     const cancelGoalEditButton = root.querySelector('[data-action="cancel-goal-edit"]');
-    const undoLastGoalButton = root.querySelector('[data-action="undo-last-goal"]');
+
     const goalTimelineElement = document.getElementById("goal-timeline");
     const goalForm = document.getElementById("goal-form");
     const retryGoalButton = root.querySelector('[data-action="retry-goal-operation"]');
@@ -3440,6 +3449,7 @@
       !(saveButton instanceof HTMLButtonElement) ||
       !(deleteButton instanceof HTMLButtonElement) ||
       !(startThirdButton instanceof HTMLButtonElement) ||
+      !(holdClock instanceof HTMLButtonElement) ||
       !(finishThirdButton instanceof HTMLButtonElement) ||
       !(finishGameButton instanceof HTMLButtonElement) ||
       !(gameResultSummaryElement instanceof HTMLElement)
@@ -3459,12 +3469,60 @@
     let rosterAssignments = [];
     let existingPlayerAttempt = null;
     let openTransferPlayerId = null;
+    let allocation = null;
+    const assignPlayers = document.getElementById("assign-players");
+    const assignmentDone = document.getElementById("assignment-done");
+    const modePositions = new Map();
+    // Each mode restores its own offset. Native restoration would then scroll a
+    // second time, past the focused control on Back or after device rotation.
+    if ("scrollRestoration" in window.history) window.history.scrollRestoration = "manual";
+    const gameNav = root.querySelector('[data-ui="game-mode-nav"]');
+    const gamePanels = root.querySelector('[data-ui="game-mode-panels"]');
+    const goalPanel = root.querySelector('[data-ui="run-scoring-panel"]');
+    const scoreHeader = root.querySelector('[data-ui="run-match-summary"]');
+    const openGoal = document.getElementById("open-goal");
+    const regularGoal = document.getElementById("regular-goal");
+    const chooseAssists = document.getElementById("choose-assists");
+    const scorerOptions = root.querySelector('[data-ui="scorer-options"]');
+    const showGoals = document.getElementById("show-goals");
+    const assignmentBar = document.getElementById("assignment-bar");
+    if (window.ResizeObserver) {
+      // Collapse past the tabs' original position and expand when they unpin.
+      // Separate thresholds keep a short page from oscillating as it shrinks.
+      const compactScore = () => {
+        if (!scoreHeader.offsetHeight || gameNav.getBoundingClientRect().top > 0) root.removeAttribute("data-compact-score");
+        else if (gamePanels.getBoundingClientRect().top <= 0) root.toggleAttribute("data-compact-score", true);
+      };
+      window.addEventListener("scroll", compactScore, { passive: true });
+      window.addEventListener("resize", compactScore);
+      const fitScore = () => {
+        const height = gameNav.getBoundingClientRect().height + scoreHeader.getBoundingClientRect().height;
+        root.toggleAttribute("data-short-score", scoreHeader.offsetHeight > 0 && height * 1.8 > (window.visualViewport?.height ?? window.innerHeight));
+      };
+      window.addEventListener("resize", fitScore);
+      window.visualViewport?.addEventListener("resize", fitScore);
+      const resize = new ResizeObserver(() => {
+        root.style.setProperty("--score-height", scoreHeader.offsetHeight + "px");
+        fitScore();
+        root.style.setProperty("--nav-height", gameNav.offsetHeight + "px");
+        root.style.setProperty("--allocation-height", assignmentBar.offsetHeight + "px");
+      });
+      resize.observe(scoreHeader);
+      resize.observe(gameNav);
+      resize.observe(assignmentBar);
+    }
+    const gameNavTop = () => gamePanels.getBoundingClientRect().top
+      + window.scrollY - gameNav.offsetHeight - 10;
     let scoreboardTeams = [];
     let scoreboardState = "loading";
     let goalTimeline = [];
     let goalTimelineLoaded = false;
+    let contributionSort = "goals";
+    let contributionAscending = false;
     let finishedResultState = "authoritative";
     let editingGoalId = null;
+    let draftThird = null;
+    let goalTask = 0;
     let goalMutationInFlight = false;
     let currentLeagueRole = null;
     let currentLeagueName = "League";
@@ -3489,6 +3547,7 @@
     let manualGameModeSelected = false;
     let goalOperation = null;
     let clockOperation = null;
+    let proposedEnd = null;
     let gameNavigationRevision = 0;
     const gameModes = ["structure", "players", "run", "final"];
     const gameModeTabs = [...root.querySelectorAll('[data-ui="game-mode-tab"][data-game-mode]')];
@@ -3546,11 +3605,11 @@
     }
 
     function canEditGame() {
-      return !refreshAccountLocked && !refreshWriteLocked && !existingPlayerAttempt?.uncertain && Boolean(currentGame) && currentLeagueRole === "admin" && !isGameFinished();
+      return !clockOperation && !timerMutationPending && !refreshAccountLocked && !refreshWriteLocked && !existingPlayerAttempt?.uncertain && Boolean(currentGame) && currentLeagueRole === "admin" && !isGameFinished();
     }
 
     function syncGameCapabilities() {
-      if (currentLeagueRole !== "admin") closeActionMenu();
+      if (openActionMenu && (goalTimelineElement?.contains(openActionMenu.menu) ? !canScoreGame() : currentLeagueRole !== "admin")) closeActionMenu();
       const capabilities = {
         admin: !refreshAccountLocked && Boolean(currentGame) && currentLeagueRole === "admin",
         roster: !refreshWriteLocked && canManageRoster(),
@@ -3590,7 +3649,7 @@
       const correctionResult = root.querySelector('[data-action="correct-finished-result"]');
       if (correctionResult instanceof HTMLElement) correctionResult.hidden = !capabilities.correct || finishedResultEditing;
       if (correctionResult instanceof HTMLButtonElement) correctionResult.disabled = refreshWriteLocked;
-      setModeLabel("run", isGameFinished() && finishedResultEditing ? "Correction" : "Score game");
+      setModeLabel("run", isGameFinished() && finishedResultEditing ? "Correction" : "Score");
       // A remotely finished game must not remove the current destination or
       // silently enter correction mode. The draft remains here until navigation.
       const scoreTab = document.getElementById("game-mode-tab-run");
@@ -3650,13 +3709,24 @@
       }
       if (mode === "run" && !canScoreGame()) mode = isGameFinished() ? "final" : "structure";
       if (mode === "final" && !isGameFinished()) mode = canScoreGame() && buildTimerState(currentGame)?.status === "complete" ? "run" : "structure";
-      if (previousMode !== mode && statusElement?.getAttribute("data-state") === "success" && (!errorElement || errorElement.hidden)) setStatus("");
+      if (previousMode && previousMode !== mode && options.focusPanel) {
+        modePositions.set(previousMode, Math.max(0, window.scrollY - gameNavTop()));
+      }
+      if (previousMode !== mode) {
+        if (endThirdDialog.open) endThirdDialog.close();
+        clearGameSuccess();
+        root.removeAttribute("data-compact-score");
+      }
       const hashes = { structure: "overview", players: "teams", run: "score", final: "results" };
       if (options.history !== false) {
         const hash = `#${hashes[mode]}`;
         if (window.location.hash !== hash) {
           const url = `${window.location.pathname}${window.location.search}${hash}`;
           window.history[options.history === "replace" ? "replaceState" : "pushState"](null, "", url);
+          if (mode === "run" && !goalPanel.hidden && gameNav.offsetHeight) {
+            window.history.pushState({ goalTask }, "");
+            if (goalAssistsDropdown.open) window.history.pushState({ goalTask, assists: true }, "");
+          }
         }
       }
       lastHandledGameHash = window.location.hash;
@@ -3693,20 +3763,24 @@
         const panel = gameModePanels.find((candidate) => candidate.getAttribute("data-game-mode") === mode);
         if (panel instanceof HTMLElement) {
           panel.focus({ preventScroll: true });
-          panel.scrollIntoView?.({ block: "start" });
+          if (gameNav.offsetHeight) window.scrollTo(0, gameNavTop() + (modePositions.get(mode) ?? 0));
         }
       }
+    }
+
+    function clearGameSuccess() {
+      if (statusElement?.getAttribute("data-state") === "success" && (!errorElement || errorElement.hidden)) setStatus("");
     }
 
     function beginGameFeedback(message) {
       return { navigation: gameNavigationRevision, revision: setStatus(message, "default") };
     }
 
-    function finishGameFeedback(message, owner) {
+    function finishGameFeedback(message, owner, announceOnly = false) {
       // A late settled success must not replace a newer operation's feedback,
       // or follow the organiser to a different view. Errors/recovery stay put.
       if (owner.revision !== statusRevision || (errorElement && !errorElement.hidden)) return;
-      setStatus(owner.navigation === gameNavigationRevision ? message : "", "success");
+      setStatus(owner.navigation === gameNavigationRevision ? message : "", "success", announceOnly);
     }
 
     function gameModeFromHash() {
@@ -3733,10 +3807,41 @@
       return "structure";
     }
 
+    let rosterHistoryDeferred = false;
+    function restoreRosterTask() {
+      rosterHistoryDeferred = false;
+      if (gameModeFromHash() !== "players" || !root.isConnected) return;
+      if (rosterMutationPending || playerCreatePending) {
+        rosterHistoryDeferred = true;
+        return;
+      }
+      const task = window.history.state?.rosterTask;
+      if (allocation && task !== "assign") endAllocation();
+      if (!playerCreateRegion.hidden && (!task || task === "assign")) setDisclosureState(playerCreateToggle, playerCreateRegion, false);
+      if (task === "assign" && !allocation && !assignPlayers.hidden) assignPlayers.click();
+      if ((task === "search" || task === "create") && playerCreateRegion.hidden && !playerCreateToggle.hidden) playerCreateToggle.click();
+      if (task === "search" && !playerCreateRegion.hidden && !creationForm.hidden) {
+        if (playerCreateAttempt) {
+          returnToSearch();
+          renderPicker();
+          newPlayerToggle.focus();
+        } else cancelNewPlayer();
+      }
+      if (task === "create" && creationForm.hidden && !playerCreateRegion.hidden) newPlayerToggle.click();
+    }
     const handleGameHistory = () => {
-      if (lastHandledGameHash === window.location.hash || !currentGame) return;
-      manualGameModeSelected = true;
-      setGameMode(gameModeFromHash() ?? (isGameFinished() ? "final" : "structure"), { history: "replace", focusPanel: true });
+      if (!currentGame) return;
+      if (lastHandledGameHash !== window.location.hash) {
+        manualGameModeSelected = true;
+        setGameMode(gameModeFromHash() ?? (isGameFinished() ? "final" : "structure"), { history: "replace", focusPanel: true });
+      }
+      restoreRosterTask();
+      if (gameModeFromHash() === "run" && !goalPanel.hidden && !goalOperation && !goalMutationInFlight && !clockOperation && !timerMutationPending) {
+        const state = window.history.state;
+        if (state?.goalTask !== goalTask) {
+          closeGoalEditor();
+        } else if (goalAssistsDropdown.open !== Boolean(state.assists)) toggleAssistView();
+      }
     };
     window.addEventListener("popstate", handleGameHistory);
     window.addEventListener("hashchange", handleGameHistory);
@@ -3817,9 +3922,10 @@
       const activeSegment = timer.thirds.find((third) => third.status === "running") ?? null;
       const gameFinished = isGameFinished();
       const allThirdsFinished = timer.status === "complete";
+      const paused = clockVersion(activeSegment) % 2 === 1;
       const display = segment?.startedAt
         ? formatTimerDisplay(
-            elapsedSeconds(segment.startedAt, segment.finishedAt),
+            elapsedSeconds(segment),
             timer.thirdLengthMinutes,
           )
         : { displayTime: "00:00", phase: "regulation" };
@@ -3857,23 +3963,31 @@
       }
       syncStatusOptions(hasStarted);
 
+      const fullTime = allThirdsFinished || gameFinished;
+      scoreHeader.toggleAttribute("data-full-time", fullTime && !clockOperation?.uncertain);
       if (timerThirdLabel) {
+        timerThirdLabel.hidden = fullTime;
         timerThirdLabel.textContent = segment ? `Third ${segment.third}` : "Third 1";
       }
       if (timerDisplayValue) {
-        timerDisplayValue.textContent = display.displayTime;
+        timerDisplayValue.textContent = fullTime ? "FT" : display.displayTime;
+        timerDisplayValue.setAttribute("aria-hidden", String(fullTime));
       }
       if (timerPhaseLabel) {
-        timerPhaseLabel.textContent =
+        const phase = clockOperation?.uncertain ? "Unconfirmed" : fullTime ? "Full time" : paused ? "Paused" :
           timer.status === "running" && display.phase === "stoppage"
             ? "Stoppage"
             : humanTimerStatus(timer.status);
+        timerPhaseLabel.classList.toggle("sr-only", phase === "Running" || phase === "Full time");
+        timerPhaseLabel.toggleAttribute("data-compact", phase === "Paused" || phase === "Stoppage");
+        if (timerPhaseLabel.textContent !== phase) timerPhaseLabel.textContent = phase;
       }
+
       if (timerThirdLength) {
         timerThirdLength.textContent = `${timer.thirdLengthMinutes} minutes`;
       }
       if (timerStatus) {
-        timerStatus.textContent = humanTimerStatus(timer.status);
+        timerStatus.textContent = paused ? "Paused" : humanTimerStatus(timer.status);
       }
       if (timerActiveThird) {
         timerActiveThird.textContent = timer.activeThird ? `Third ${timer.activeThird}` : "-";
@@ -3881,7 +3995,7 @@
       if (thirdStatusList) {
         thirdStatusList.innerHTML = timer.thirds
           .map((third) => {
-            const status = humanTimerStatus(third.status);
+            const status = clockVersion(third) % 2 ? "Paused" : humanTimerStatus(third.status);
             const detail = third.finishedAt
               ? `Finished ${formatLocalTimestamp(third.finishedAt)}`
               : third.startedAt
@@ -3896,13 +4010,25 @@
           .join("");
       }
 
-      const clockBlocked = timerMutationPending || goalMutationInFlight || goalOperation !== null;
+      const busy = timerMutationPending || goalMutationInFlight || goalOperation !== null;
+      const clockBlocked = !goalPanel.hidden || busy;
+      const retryHold = clockOperation?.uncertain && clockOperation.hold;
+      holdClock.hidden = !canScoreGame() || gameFinished || !activeSegment;
+      holdClock.disabled = holdClock.hidden || gameMetadataPending || busy || Boolean(clockOperation && !retryHold);
+      holdClock.textContent = retryHold ? (clockOperation.kind === "resume" ? "Retry resume" : "Retry pause")
+        : paused ? "Resume" : "Pause";
+      holdClock.dataset.variant = paused ? "primary" : "secondary";
       startThirdButton.disabled = clockBlocked || clockOperation !== null || !canScoreGame() || gameFinished || nextThird === null;
       finishThirdButton.disabled = clockBlocked || clockOperation !== null || !canScoreGame() || gameFinished || !activeSegment;
+      if (endThirdDialog.open && !canEndThird(activeSegment)) endThirdDialog.close();
       finishGameButton.disabled = clockBlocked || (clockOperation !== null && clockOperation.kind !== "finish-game") || !canScoreGame() || gameFinished || !allThirdsFinished;
       startThirdButton.textContent = nextThird ? `Start Third ${nextThird}` : "Start Third";
-      finishThirdButton.textContent = activeSegment ? `Finish Third ${activeSegment.third}` : "Finish Third";
-      finishGameButton.textContent = gameFinished ? "Game finished" : clockOperation?.kind === "finish-game" ? "Retry finish game" : "Finish game";
+      finishThirdButton.textContent = "End third";
+      startThirdButton.hidden = !nextThird || gameFinished;
+      finishThirdButton.hidden = !activeSegment || gameFinished || !goalPanel.hidden;
+      finishGameButton.hidden = !allThirdsFinished || gameFinished || !canScoreGame();
+      finishGameButton.textContent = gameFinished ? "Game finished" : clockOperation?.kind === "finish-game" ? "Retry finish game"
+        : root.dataset.awards === "true" ? "Finish game and award achievements" : "Finish game";
       if (refreshGameStateButton instanceof HTMLButtonElement) {
         refreshGameStateButton.hidden = !clockOperation?.uncertain;
         refreshGameStateButton.disabled = refreshAccountLocked || refreshWriteLocked || timerMutationPending || !clockOperation?.uncertain;
@@ -3925,7 +4051,7 @@
 
       window.clearInterval(timerTickInterval);
       timerTickInterval = 0;
-      if (activeSegment && !gameFinished && refreshVisible()) {
+      if (activeSegment && !paused && !gameFinished && refreshVisible()) {
         timerTickInterval = window.setInterval(renderTimer, 1000);
       }
       renderGameResult();
@@ -3954,7 +4080,6 @@
         goalFormNote instanceof HTMLElement &&
         saveGoalButton instanceof HTMLButtonElement &&
         cancelGoalEditButton instanceof HTMLButtonElement &&
-        undoLastGoalButton instanceof HTMLButtonElement &&
         goalTimelineElement instanceof HTMLElement &&
         goalForm instanceof HTMLFormElement &&
         retryGoalButton instanceof HTMLButtonElement
@@ -4368,10 +4493,7 @@
             : "The latest match result could not be loaded. Reload to try again.";
         gameResultSummaryElement.hidden = false;
         updateResultMarkup(`<section data-ui="result-board" data-state="unavailable">
-          <header>
-            <span>Final result</span>
-            <strong>${heading}</strong>
-          </header>
+          <h2>${heading}</h2>
           <p data-ui="empty-note">${message}</p>
         </section>`);
         syncGameModeState();
@@ -4390,11 +4512,9 @@
       const goalLogsLoaded = goalTimelineLoaded;
       gameResultSummaryElement.hidden = false;
       updateResultMarkup(`<section data-ui="result-board"${outcome ? ` data-outcome="${outcome.kind}"` : ' data-state="unavailable"'}>
-        <header>
-          ${outcome ? `<strong data-testid="game-result-outcome">${escapeHtml(outcome.text)}</strong>` : '<strong data-testid="result-unavailable">Result unavailable</strong><p data-ui="empty-note">The match result could not be loaded. Reload to try again.</p>'}
-        </header>
+        ${outcome ? `<h2 data-testid="game-result-outcome">${escapeHtml(outcome.text)}</h2>` : '<h2 data-testid="result-unavailable">Result unavailable</h2><p data-ui="empty-note">The match result could not be loaded. Reload to try again.</p>'}
         ${teams.length > 0 ? `<div data-ui="result-team-list" data-testid="game-result-teams">
-          ${teams.map(team => renderTeamTotal(team, "result-team")).join("")}
+          ${renderTeamTotals(teams, "result-team")}
         </div>` : ""}
         ${goalLogsLoaded ? `${renderFinalAggregateStats()}${renderFinalFullGoalLog()}` : renderFinalGoalSummariesUnavailable()}
       </section>`);
@@ -4464,6 +4584,7 @@
         return;
       }
 
+      let notice = "";
       if (scoreboardState !== "authoritative") {
         const message = scoreboardState === "unavailable"
           ? "Scores unavailable. Reload to try again."
@@ -4472,17 +4593,21 @@
           : scoreboardState === "refreshing"
             ? "Refreshing scores…"
             : "Loading scores…";
-        liveScoreboardElement.innerHTML = `<p data-ui="empty-note" data-testid="live-scoreboard-${escapeHtml(scoreboardState)}">${message}</p>`;
-        return;
+        notice = `<p data-ui="empty-note" data-testid="live-scoreboard-${escapeHtml(scoreboardState)}">${scoreboardTeams.length ? "Last confirmed score. " : ""}${message}</p>`;
       }
 
       const teams = scoreboardTeamsInRosterOrder();
       if (teams.length === 0) {
-        liveScoreboardElement.innerHTML = `<p data-ui="empty-note">Teams load before scoring.</p>`;
+        liveScoreboardElement.innerHTML = notice || `<p data-ui="empty-note">Teams load before scoring.</p>`;
         return;
       }
 
-      liveScoreboardElement.innerHTML = teams.map(team => renderTeamTotal(team, "score-team")).join("");
+      liveScoreboardElement.innerHTML = renderTeamTotals(teams, "score-team") + notice;
+    }
+
+    function renderTeamTotals(teams, context) {
+      return '<div data-ui="score-axis" aria-hidden="true"><span>Conceded</span><span>Scored</span></div>'
+        + teams.map(team => renderTeamTotal(team, context)).join("");
     }
 
     function selectedAssistPlayerIds() {
@@ -4495,6 +4620,9 @@
         .filter((value) => value.length > 0)
         .slice(0, 3);
     }
+
+    const byPlayerName = (a, b) => a.nickname.localeCompare(b.nickname, "en", { sensitivity: "base" })
+      || a.teamId.localeCompare(b.teamId) || a.playerId.localeCompare(b.playerId);
 
     function renderGoalAssistChoices(scorerPlayerId, seedAssistPlayerIds = null) {
       if (!(goalAssistsElement instanceof HTMLElement) || !(goalAssistsSummaryElement instanceof HTMLElement)) {
@@ -4516,6 +4644,7 @@
         }
       }
 
+      rostered.sort(byPlayerName);
       if (rostered.length === 0) {
         goalAssistsElement.innerHTML = `<p data-ui="empty-note">No assist options yet.</p>`;
         goalAssistsSummaryElement.textContent = "No options";
@@ -4554,6 +4683,40 @@
     }
 
     function renderGoalControls(seed = {}, preserveNodes = false) {
+      refreshGoalFields(seed, preserveNodes);
+      regularGoal.disabled = goalOwnGoalInput.disabled;
+      regularGoal.setAttribute("aria-pressed", String(!goalOwnGoalInput.checked));
+      goalScoringTeamInput.hidden = goalOwnGoalInput.checked;
+      goalConcedingTeamInput.querySelector("legend").textContent = goalOwnGoalInput.checked ? "Conceding team" : "Against";
+      const selected = goalScorerInput.value;
+      const options = [...goalScorerInput.options].filter(option => option.value);
+      patchReadOnlyMarkup(scorerOptions, options.map(option =>
+        `<button type="button" data-ui="button" data-variant="secondary" ${playerIdentityAttribute(option.value)} aria-pressed="${selected === option.value}"${goalScorerInput.disabled || option.disabled ? " disabled" : ""}>${escapeHtml(option.textContent)}</button>`
+      ).join("") || (selectedGoalTeam(goalConcedingTeamInput) ? '<p>No players on this team.</p>' : ""));
+      const assists = selectedAssistPlayerIds().length;
+      chooseAssists.disabled = timerMutationPending || Boolean(clockOperation) || goalMutationInFlight || Boolean(goalOperation) ||
+        (!selected && !goalAssistsDropdown.open);
+      chooseAssists.textContent = goalAssistsDropdown.open ? "Back" : assists ? `Assists (${assists})` : "Assists";
+      chooseAssists.setAttribute("aria-expanded", String(goalAssistsDropdown.open));
+      goalAssistsSummaryElement.hidden = !assists || goalAssistsDropdown.open;
+      const count = document.getElementById("assist-count");
+      const tally = "Assists · " + assists + " of 3";
+      if (count.textContent !== tally) count.textContent = tally;
+      const against = teamName(selectedGoalTeam(goalConcedingTeamInput));
+      document.getElementById("assist-context").textContent = selected
+        ? playerNickname(selected) + " · " + (goalOwnGoalInput.checked ? `Own goal against ${against}` : `${teamName(selectedGoalTeam(goalScoringTeamInput))} against ${against}`) : "";
+      const eligible = activeThirdNumber() || canCorrectFinishedGoals();
+      const heading = document.getElementById("run-goal-form-heading");
+      heading.classList.toggle("sr-only", !editingGoalId);
+      heading.textContent = editingGoalId ? "Edit goal" : "Add goal";
+      openGoal.hidden = !goalPanel.hidden || !eligible || !canScoreGame();
+      openGoal.disabled = goalOwnGoalInput.disabled || !rosteredPlayers().length;
+      const note = document.getElementById("score-feedback");
+      note.hidden = !goalPanel.hidden || !eligible || !openGoal.disabled || !goalFormNote.textContent;
+      note.textContent = note.hidden ? "" : goalFormNote.textContent;
+    }
+
+    function refreshGoalFields(seed, preserveNodes) {
       if (!liveControlsAvailable()) {
         return;
       }
@@ -4609,19 +4772,12 @@
       const gameFinished = isGameFinished();
       const finishedCorrectionsAllowed = canCorrectFinishedGoals();
       const creatingFinishedCorrection = gameFinished && finishedCorrectionsAllowed && !isEditingGoal();
-      saveGoalButton.textContent = editingGoalId ? "Save changes" : "Record goal";
-      cancelGoalEditButton.hidden = editingGoalId === null;
-      cancelGoalEditButton.disabled = editingGoalId === null;
-      undoLastGoalButton.disabled =
-        goalMutationInFlight ||
-        goalOperation !== null || timerMutationPending || clockOperation !== null ||
-        !goalTimelineLoaded ||
-        goalTimeline.length === 0 ||
-        !canScoreGame();
-      undoLastGoalButton.textContent = "Undo last goal";
+      saveGoalButton.textContent = editingGoalId ? "Save changes" : "Save goal";
+      cancelGoalEditButton.hidden = goalPanel.hidden;
+      cancelGoalEditButton.disabled = false;
       retryGoalButton.hidden = goalOperation?.uncertain !== true;
       retryGoalButton.disabled = goalMutationInFlight || timerMutationPending || clockOperation !== null || !canScoreGame() || goalOperation?.uncertain !== true;
-      retryGoalButton.textContent = goalOperation?.kind === "delete" ? "Retry goal deletion" : goalOperation?.kind === "undo" ? "Retry undo" : "Retry goal save";
+      retryGoalButton.textContent = goalOperation?.kind === "delete" || goalOperation?.kind === "undo" ? "Retry goal deletion" : "Retry goal save";
       const recovery = document.getElementById("goal-operation-recovery");
       if (recovery instanceof HTMLElement) recovery.hidden = retryGoalButton.hidden;
       const recoveryNote = document.getElementById("goal-operation-note");
@@ -4774,7 +4930,9 @@
         if (!players.has(input.value) && !input.checked && input !== document.activeElement) input.closest("label")?.remove();
       }
       if (players.size) goalAssistsElement.querySelector('[data-ui="empty-note"]')?.remove();
-      for (const player of players.values()) {
+      const focused = document.activeElement;
+      let index = 0;
+      for (const player of [...players.values()].sort(byPlayerName)) {
         let input = [...goalAssistsElement.querySelectorAll("input")].find((candidate) => candidate.value === player.playerId);
         if (!input) {
           const label = document.createElement("label");
@@ -4786,7 +4944,15 @@
           goalAssistsElement.append(label);
         }
         const label = input.closest("label")?.querySelector("span");
-        if (label) label.textContent = `${player.nickname} ${teamName(player.teamId)}`;
+        if (label) {
+          const team = document.createElement("small");
+          team.textContent = teamName(player.teamId);
+          label.replaceChildren(player.nickname + " ", team);
+        }
+        const row = input.closest("label");
+        const at = goalAssistsElement.children[index++];
+        if (row !== at) goalAssistsElement.insertBefore(row, at ?? null);
+        if (input === focused && input !== document.activeElement) input.focus({ preventScroll: true });
       }
       const selectedNames = selectedAssistPlayerIds().map((id) => playerNickname(id));
       goalAssistsSummaryElement.textContent = selectedNames.length ? `${selectedNames.length} selected: ${selectedNames.join(", ")}` : "Choose assists";
@@ -4895,86 +5061,54 @@
         .join("");
     }
 
-    function incrementPlayerStat(stats, playerId) {
-      if (playerId === null || playerId === undefined || playerId === "") {
-        return;
-      }
+    gameResultSummaryElement.addEventListener("click", event => {
+      const stat = event.target.closest?.("button[data-sort]")?.dataset.sort;
+      if (stat !== "goals" && stat !== "assists") return;
+      contributionAscending = stat === contributionSort && !contributionAscending;
+      contributionSort = stat;
+      renderGameResult();
+    });
 
-      const existing = stats.get(playerId) ?? 0;
-      stats.set(playerId, existing + 1);
-    }
-
-    function sortedPlayerStats(stats) {
-      return [...stats.entries()]
-        .map(([playerId, count]) => ({
-          playerId,
-          count,
-          name: playerNickname(playerId),
-        }))
-        .sort((left, right) => right.count - left.count || left.name.localeCompare(right.name));
-    }
-
-    function renderPlayerStatList(entries, emptyText) {
-      if (entries.length === 0) {
-        return `<p data-ui="empty-note">${escapeHtml(emptyText)}</p>`;
-      }
-
-      return `<ol data-ui="final-stat-list">
-        ${entries
-          .map(
-            (entry) => `<li>
-              <span>${playerProfileName(entry.playerId, entry.name)}</span>
-              <strong>${escapeHtml(String(entry.count))}</strong>
-            </li>`,
-          )
-          .join("")}
-      </ol>`;
-    }
-
-    function finalAggregateStats() {
-      const scorers = new Map();
-      const assists = new Map();
-      const ownGoals = new Map();
-
-      for (const goal of goalTimeline) {
-        if (goal.ownGoal) {
-          incrementPlayerStat(ownGoals, goal.scorerPlayerId);
-        } else {
-          incrementPlayerStat(scorers, goal.scorerPlayerId);
-        }
-
-        for (const assistPlayerId of Array.isArray(goal.assistPlayerIds) ? goal.assistPlayerIds : []) {
-          incrementPlayerStat(assists, assistPlayerId);
-        }
-      }
-
-      return {
-        scorers: sortedPlayerStats(scorers),
-        assists: sortedPlayerStats(assists),
-        ownGoals: sortedPlayerStats(ownGoals),
-      };
+    function contributionHeading(stat, label) {
+      const active = contributionSort === stat;
+      const direction = contributionAscending ? "ascending" : "descending";
+      const next = active && !contributionAscending ? "ascending" : "descending";
+      const icon = !active ? "arrow-up-down" : contributionAscending ? "arrow-up" : "arrow-down";
+      return `<th scope="col"${active ? ` aria-sort="${direction}"` : ""}>
+        <button type="button" data-sort="${stat}" aria-label="${label}, sort ${next}">${label[0]}<span>${label.slice(1)}</span>${renderClientIcon(icon)}</button>
+      </th>`;
     }
 
     function renderFinalAggregateStats() {
-      const stats = finalAggregateStats();
-      const ownGoalStats = stats.ownGoals.length > 0
-        ? `<section data-ui="final-stat-card" data-testid="final-own-goal-stats">
-          <h3>Own goals</h3>
-          ${renderPlayerStatList(stats.ownGoals, "No own goals.")}
-        </section>`
-        : "";
-
-      return `<section data-ui="final-aggregate-stats" data-testid="final-aggregate-stats" aria-label="Player statistics">
-        <section data-ui="final-stat-card" data-testid="final-scorer-stats">
-          <h3>Goals</h3>
-          ${renderPlayerStatList(stats.scorers, "No scorers recorded.")}
-        </section>
-        <section data-ui="final-stat-card" data-testid="final-assist-stats">
-          <h3>Assists</h3>
-          ${renderPlayerStatList(stats.assists, "No assists recorded.")}
-        </section>
-        ${ownGoalStats}
-      </section>`;
+      const players = new Map();
+      function credit(id, stat) {
+        if (id == null || id === "") return;
+        if (!players.has(id)) players.set(id, { id, name: playerNickname(id), goals: 0, assists: 0, own: 0 });
+        players.get(id)[stat]++;
+      }
+      for (const goal of goalTimeline) {
+        credit(goal.scorerPlayerId, goal.ownGoal ? "own" : "goals");
+        for (const id of goal.assistPlayerIds ?? []) credit(id, "assists");
+      }
+      if (!players.size) return '<p data-ui="empty-note">No goals recorded.</p>';
+      const secondary = contributionSort === "goals" ? "assists" : "goals";
+      const rows = [...players.values()].sort((a, b) =>
+        (a[contributionSort] - b[contributionSort]) * (contributionAscending ? 1 : -1) ||
+        b[secondary] - a[secondary] || a.name.localeCompare(b.name));
+      const own = rows.some(row => row.own);
+      return `<div data-ui="contribution-scroll" role="region" aria-label="Match statistics" tabindex="0">
+        <table data-ui="final-aggregate-stats" data-testid="final-aggregate-stats" aria-label="Player contributions">
+        <thead><tr><th scope="col">Player</th>
+          ${contributionHeading("goals", "Goals")}
+          ${contributionHeading("assists", "Assists")}
+          ${own ? '<th scope="col" aria-label="Own goals">O<span>wn </span>G<span>oals</span></th>' : ""}
+        </tr></thead>
+        <tbody>${rows.map(row => `<tr ${playerIdentityAttribute(row.id)}>
+          <th scope="row">${playerProfileName(row.id, row.name)}</th>
+          <td>${row.goals}</td><td>${row.assists}</td>${own ? `<td>${row.own}</td>` : ""}
+        </tr>`).join("")}</tbody>
+        </table>
+      </div>`;
     }
 
     function renderFinalGoalSummariesUnavailable() {
@@ -4993,11 +5127,27 @@
       </details>`;
     }
 
+    // The expected-event API trims IDs. A padded legacy ID must instead
+    // use its exact URL, or remain read-only if that URL is unsafe.
+    function canUndoGoal(eventId) {
+      return goalTimeline.at(-1)?.eventId === eventId && eventId === eventId.trim();
+    }
+
+    function goalMenuId(eventId) {
+      // JSON preserves opaque IDs even when HTML would normalise them.
+      return "goal-actions-" + encodeURIComponent(JSON.stringify(eventId));
+    }
+
     function renderGoalTimeline() {
       if (!(goalTimelineElement instanceof HTMLElement)) {
         return;
       }
-      const patchTimeline = (markup) => patchReadOnlyMarkup(goalTimelineElement, markup);
+      showGoals.hidden = !goalTimelineLoaded || goalTimeline.length <= 3;
+      const patchTimeline = (markup) => {
+        const menuOpen = openActionMenu && goalTimelineElement.contains(openActionMenu.menu);
+        patchReadOnlyMarkup(goalTimelineElement, markup);
+        if (menuOpen) restoreActionMenu();
+      };
 
       if (!goalTimelineLoaded) {
         patchTimeline(`<li data-ui="empty-note">Goal timeline unavailable.</li>`);
@@ -5015,18 +5165,22 @@
       patchTimeline([...goalTimeline]
         .reverse()
         .map((goal, index) => {
-          const assists =
-            Array.isArray(goal.assistPlayerIds) && goal.assistPlayerIds.length > 0
-              ? goal.assistPlayerIds.map((playerId) => playerNickname(playerId)).join(", ")
-              : "";
+          const assists = (goal.assistPlayerIds ?? []).map(id => playerProfileName(id)).join(", ");
           const latest = goal.eventId === latestEventId;
           const displayTime = goalDisplayTime(goal);
           const scorer = String(playerNickname(goal.scorerPlayerId));
           const eventId = String(goal.eventId ?? "");
           const addressable = goalEventControlAvailable(eventId);
-          const disabledAttribute = finishedActionsDisabled || !addressable ? " disabled" : "";
           const unavailableId = `goal-action-unavailable-${index}`;
-          const reasonAttribute = addressable ? "" : ` aria-describedby="${unavailableId}"`;
+          const trigger = { "data-event-id": addressable ? eventId : "", ...(finishedActionsDisabled || (!addressable && !canUndoGoal(eventId)) ? { disabled: "" } : {}) };
+          const label = `goal by ${scorer} at ${displayTime}`;
+          const actions = renderClientIconButton({
+            icon: "pencil", label: `Edit ${label}`, text: "Edit goal",
+            attributes: { ...trigger, "data-action": "edit-goal", ...(!addressable ? { disabled: "", "aria-describedby": unavailableId } : {}) },
+          }) + renderClientIconButton({
+            icon: "trash-2", label: `Delete ${label}`, text: "Delete goal", variant: "danger",
+            attributes: { ...trigger, "data-action": "delete-goal" },
+          });
           const scoringContext = goal.ownGoal
             ? `<span data-ui="own-goal-marker" aria-label="Own goal">OG</span>`
             : renderGoalTeamChip(goal.scoringTeamId, "Scoring team");
@@ -5035,29 +5189,18 @@
           }>
             <div data-ui="goal-event-main">
               <div data-ui="goal-primary-row">
+                ${renderThirdIndicator(goal.third)}
                 <strong data-ui="goal-time">${escapeHtml(displayTime)}</strong>
                 <span data-ui="goal-scorer" title="${escapeHtml(scorer)}">${playerProfileName(goal.scorerPlayerId, scorer)}</span>
                 <span data-ui="goal-team-relationship">${scoringContext}
                   <span data-ui="goal-team-arrow" aria-hidden="true">→</span>
                   ${renderGoalTeamChip(goal.concedingTeamId, "Conceding team")}
                 </span>
-                ${renderThirdIndicator(goal.third)}
               </div>
-              ${assists ? `<small>Assists: ${goal.assistPlayerIds.map(id => playerProfileName(id)).join(", ")}</small>` : ""}
+              ${assists ? `<small>Assists: ${assists}</small>` : ""}
               ${addressable ? "" : `<small id="${unavailableId}">Editing isn’t available for this goal.</small>`}
             </div>
-            <div data-ui="row-action-buttons">
-              <button data-ui="icon-button" type="button" data-action="edit-goal" data-event-id="${escapeHtml(
-                addressable ? eventId : "",
-              )}" aria-label="Edit ${escapeHtml(scorer)} goal at ${escapeHtml(displayTime)}" title="Edit goal"${reasonAttribute}${
-                disabledAttribute
-              }>${renderClientIcon("pencil")}</button>
-              <button data-ui="icon-button" data-variant="danger" type="button" data-action="delete-goal" data-event-id="${escapeHtml(
-                addressable ? eventId : "",
-              )}" aria-label="Delete ${escapeHtml(scorer)} goal at ${escapeHtml(displayTime)}" title="Delete goal"${reasonAttribute}${
-                disabledAttribute
-              }>${renderClientIcon("trash-2")}</button>
-            </div>
+            ${renderClientActionMenu(goalMenuId(eventId), label, actions, {}, trigger)}
           </li>`;
         })
         .join(""));
@@ -5092,18 +5235,34 @@
       if (target instanceof HTMLElement && !target.matches(":disabled") && actionElementVisible(target)) target.focus({ preventScroll: true });
     }
 
-    function applyGoalMutationResult(result) {
+    function applyGoalMutationResult() {
       scoreboardState = "refreshing";
-      const teams = normalizeScoreboardTeams(result?.scoreboard?.teams);
-      if (teams.length) scoreboardTeams = teams;
-      const timeline = decodeGoalTimeline(result?.timeline);
-      goalTimelineLoaded = timeline !== null;
-      goalTimeline = timeline ?? [];
-
+      // A replay receipt may predate another scorer's goal. Keep the last read
+      // visible and labelled until the authoritative timeline arrives.
+      goalTimelineLoaded = false;
       renderLiveScoring();
     }
 
+    function displayEditor(open) {
+      if (open && goalPanel.hidden) {
+        clearGameSuccess();
+        ++goalTask;
+        if (gameNav.offsetHeight && gameModeFromHash() === "run") window.history.pushState({ goalTask }, "");
+      }
+      if (!open && !goalPanel.hidden && window.history.state?.goalTask === goalTask) {
+        window.history.go(window.history.state.assists ? -2 : -1);
+      }
+      goalPanel.hidden = !open;
+      cancelGoalEditButton.hidden = !open;
+      goalTimelineElement.closest("section").hidden = open;
+      openGoal.hidden = open;
+      renderTimer();
+    }
+
     function resetGoalForm() {
+      displayEditor(false);
+      draftThird = null;
+      document.getElementById("save-rejected").hidden = true;
       editingGoalId = null;
       editingGoalSnapshot = null;
       editingGoalChanged = false;
@@ -5132,7 +5291,15 @@
       });
     }
 
+    function activeClock() {
+      return currentGame && buildTimerState(currentGame).thirds.find(third => third.status === "running");
+    }
+
     function goalDraftConflict() {
+      if (draftThird && (isGameFinished() || draftThird !== activeThirdNumber())) {
+        return `Third ${draftThird} ended. Cancel this goal and check the match log before continuing.`;
+      }
+      if (!editingGoalId && clockVersion(activeClock()) % 2) return "Resume the clock before saving a goal.";
       if (editingGoalChanged) return "This goal changed in another session. Cancel this edit and open the latest goal.";
       if (!draftRosterChanged) return null;
       const scorer = goalScorerInput.value;
@@ -5152,6 +5319,7 @@
 
     function populateGoalForm(goal) {
       editingGoalId = goal.eventId;
+      displayEditor(true);
       editingGoalSnapshot = JSON.stringify(goal);
       editingGoalChanged = false;
       draftRosterChanged = false;
@@ -5162,7 +5330,7 @@
         scorerPlayerId: goal.scorerPlayerId,
         assistPlayerIds: Array.isArray(goal.assistPlayerIds) ? goal.assistPlayerIds : [],
       });
-      goalScorerInput?.focus();
+      focusEditor();
     }
 
     function buildGoalPayload() {
@@ -5187,7 +5355,9 @@
       const scoringTeamId = ownGoal ? null : selectedGoalTeam(goalScoringTeamInput);
       const concedingTeamId = selectedGoalTeam(goalConcedingTeamInput);
       const scorerPlayerId = goalScorerInput.value;
-      const assistPlayerIds = selectedAssistPlayerIds().filter((playerId) => playerId !== scorerPlayerId).slice(0, 3);
+      const selected = selectedAssistPlayerIds().filter((playerId) => playerId !== scorerPlayerId).slice(0, 3);
+      const previous = editingGoalId && goalTimeline.find(goal => goal.eventId === editingGoalId)?.assistPlayerIds;
+      const assistPlayerIds = previous && previous.length === selected.length && previous.every(id => selected.includes(id)) ? previous : selected;
 
       if (!concedingTeamId) {
         return {
@@ -5266,7 +5436,9 @@
       if (!path) return null;
       const method = kind === "delete" ? "DELETE" : kind === "edit" ? "PATCH" : "POST";
       const prefix = kind === "edit" ? "update-goal" : `${kind}-goal`;
-      const requestPayload = kind === "undo" ? { expectedEventId: eventId } : payload;
+      const segment = kind === "create" && !isGameFinished() ? activeClock() : null;
+      const requestPayload = kind === "undo" ? { expectedEventId: eventId }
+        : segment ? { ...payload, clock: { third: segment.third, version: clockVersion(segment) } } : payload;
       const draft = currentGoalDraft();
       return {
         kind, eventId, path, editingGoalId,
@@ -5303,56 +5475,77 @@
       };
     }
 
-    function focusNextGoal() {
-      const target = goalScoringTeamInput.querySelector('input[type="radio"]:not(:disabled)') ?? goalOwnGoalInput;
-      if (target instanceof HTMLElement && !target.matches(":disabled") && actionElementVisible(target)) target.focus();
+    function scrollToGoalControl(target) {
+      if (!gameNav.offsetHeight) return;
+      // When the scoreboard unpins it can fill the whole viewport.
+      if (target && root.hasAttribute("data-short-score")) target.closest("label, button")?.scrollIntoView({ block: "center" });
+      else window.scrollTo(0, gameNavTop());
     }
 
-    function focusGoalLogAction(operation) {
-      const action = operation.kind === "delete" ? "delete-goal" : "undo-last-goal";
-      const candidates = [...root.querySelectorAll('button[data-action]')].filter((button) =>
-        button.getAttribute("data-action") === action && !button.disabled && actionElementVisible(button));
-      const target = candidates.find((button) => button.getAttribute("data-event-id") === operation.eventId) ?? candidates[0];
-      if (target instanceof HTMLElement) target.focus();
-      else if (!undoLastGoalButton.disabled && actionElementVisible(undoLastGoalButton)) undoLastGoalButton.focus();
-      else focusNextGoal();
+    function focusEditor() {
+      const target = goalOwnGoalInput.checked ? goalOwnGoalInput : (goalScoringTeamInput.querySelector("input:checked") ?? goalScoringTeamInput.querySelector("input:not(:disabled)"));
+      target?.focus({ preventScroll: true });
+      scrollToGoalControl(target);
+    }
+
+    function closeGoalEditor() {
+      const eventId = editingGoalId;
+      resetGoalForm();
+      focusNextGoal(eventId);
+    }
+
+    function focusNextGoal(eventId, preferLog = false) {
+      const canAdd = !openGoal.disabled && actionElementVisible(openGoal);
+      if (preferLog || (!canAdd && eventId)) {
+        const candidates = [...goalTimelineElement.querySelectorAll('[data-action="toggle-action-menu"]')]
+          .filter((button) => !button.disabled && actionElementVisible(button));
+        const target = candidates.find((button) => button.getAttribute("data-event-id") === eventId) ?? candidates[0];
+        if (target) return target.focus();
+      }
+      if (!actionElementVisible(scoreHeader)) return;
+      if (canAdd) {
+        openGoal.focus({ preventScroll: true });
+        scrollToGoalControl(openGoal);
+      } else document.getElementById("timer-display")?.focus();
     }
 
     async function performGoalOperation(operation, initiator) {
       if (!operation || goalMutationInFlight || operation !== goalOperation || timerMutationPending || clockOperation || !canScoreGame()) return;
       const finishFocus = trackScoringOperationFocus(initiator);
-      const saved = operation.kind === "create" ? "Goal recorded" : operation.kind === "edit" ? "Goal updated" : operation.kind === "delete" ? "Goal deleted" : "Latest goal undone";
-      const progress = operation.kind === "delete" ? "Deleting goal" : operation.kind === "undo" ? "Undoing latest goal" : "Saving goal";
+      const saved = operation.kind === "create" ? "Goal recorded" : operation.kind === "edit" ? "Goal updated" : "Goal deleted";
+      const deleting = operation.kind === "delete" || operation.kind === "undo";
+      const progress = deleting ? "Deleting goal" : "Saving goal";
       goalMutationInFlight = true;
       scoreboardState = "refreshing";
       if (isGameFinished()) finishedResultState = "refreshing";
       clearError();
+      document.getElementById("save-rejected").hidden = true;
       const feedback = beginGameFeedback(`${progress}…`);
       renderLiveScoring();
       renderTimer();
       let committed = false;
       try {
-        let result;
         try {
           // Replay this exact operation: no re-reading fields, current latest
           // event, or roster membership, and never mint a replacement key.
-          result = await requestJsonOrThrow(operation.path, operation.request);
+          await requestJsonOrThrow(operation.path, operation.request);
         } catch (error) {
           if (!operation.uncertain && isDefinitiveScoringRejection(error, operation.kind)) {
             goalOperation = null;
+            document.getElementById("save-rejected").hidden = goalPanel.hidden;
             scoreboardState = operation.previousScoreboardState;
             finishedResultState = operation.previousFinishedResultState;
-            showError(error instanceof Error ? error.message : "The goal change was rejected.");
-            setStatus(operation.kind === "delete" ? "The goal was not deleted. Review the error and try again."
-              : operation.kind === "undo" ? "The latest goal was not undone. Review the error and try again."
-                : "Goal was not saved. Review the error and try again.", "error");
+            showError(operation.kind === "undo" && ["latest_goal_changed", "not_latest_goal"].includes(error.responseCode)
+              ? "The latest goal changed. Check the goal list before trying again."
+              : error instanceof Error ? error.message : "The goal change was rejected.");
+            setStatus(deleting ? "The goal was not deleted. Review the error and try again."
+              : "Goal was not saved. Review the error and try again.", "error");
           } else {
             operation.uncertain = true;
             scoreboardState = "uncertain";
             if (isGameFinished()) finishedResultState = "uncertain";
-            const message = operation.kind === "delete" ? "Could not confirm the deletion. Retry the same action."
-              : operation.kind === "undo" ? "Could not confirm the undo. Retry the same action."
-                : "Could not confirm whether the goal was saved. Retry with the same details.";
+            const message = deleting ? "Could not confirm the deletion. Retry the same action."
+              : "Could not confirm whether the goal was saved. Retry with the same details.";
             showError(message, { includesOutcome: true });
           }
           return;
@@ -5362,7 +5555,7 @@
         goalOperation = null;
         const finishedCorrection = isGameFinished();
         if (finishedCorrection) finishedResultState = "saved-unavailable";
-        applyGoalMutationResult(result);
+        applyGoalMutationResult();
         if (operation.kind === "create" || operation.kind === "edit" || (operation.editingGoalId && operation.editingGoalId === operation.eventId)) resetGoalForm();
         else {
           editingGoalId = operation.editingGoalId;
@@ -5381,7 +5574,7 @@
             : `${saved}, but the latest scores and goal timeline could not be loaded. Reload to try again.`, { includesOutcome: true });
         } else if (!gameRefreshed) {
           showError(`${saved}, but the finished result could not be refreshed.`, { includesOutcome: true });
-        } else finishGameFeedback(`${saved}.`, feedback);
+        } else finishGameFeedback(`${saved}.`, feedback, operation.kind === "create");
       } catch {
         // Refresh/render failure after a confirmed commit is not a failed write.
         if (committed) {
@@ -5396,9 +5589,12 @@
         renderTimer();
         if (ownsFocus) {
           if (operation.uncertain && !retryGoalButton.disabled) retryGoalButton.focus();
-          else if (committed && (operation.kind === "create" || operation.kind === "edit")) focusNextGoal();
+          else if (committed && errorElement && !errorElement.hidden) {
+            errorElement.tabIndex = -1;
+            errorElement.focus();
+          } else if (committed && (operation.kind === "create" || operation.kind === "edit")) focusNextGoal(operation.eventId);
           else if ((operation.kind === "create" || operation.kind === "edit") && !saveGoalButton.disabled) saveGoalButton.focus();
-          else focusGoalLogAction(operation);
+          else focusNextGoal(operation.eventId, true);
         }
       }
     }
@@ -5471,9 +5667,7 @@
       const trigger = [...root.querySelectorAll('button[data-action="toggle-transfer"]')].find(
         (candidate) => candidate.getAttribute("data-player-id") === playerId,
       );
-      if (trigger instanceof HTMLButtonElement) {
-        trigger.focus();
-      }
+      if (trigger instanceof HTMLButtonElement) trigger.focus({ preventScroll: true });
     }
 
     function transferControl(playerId, currentTeamId) {
@@ -5561,13 +5755,28 @@
       const section = playerPoolElement.closest('[data-ui="player-pool"]');
       if (section instanceof HTMLElement) section.hidden = !isLeagueOperator();
       if (!isLeagueOperator()) {
+        allocation = null;
+        assignPlayers.hidden = assignmentBar.hidden = true;
         patchReadOnlyMarkup(playerPoolElement, "");
         return;
       }
       const candidates = new Map((rosterUnassignedPlayers ?? rosterPlayers).map((player) => [player.playerId, player]));
       for (const player of pendingCreatedPlayers.values()) candidates.set(player.playerId, player);
-      const players = [...candidates.values()].filter((player) => !assignmentByPlayerId(player.playerId))
+      let players = [...candidates.values()].filter((player) => !assignmentByPlayerId(player.playerId))
         .sort((left, right) => left.nickname.localeCompare(right.nickname) || left.playerId.localeCompare(right.playerId));
+      if (!canManageRoster()) allocation = null;
+      assignPlayers.hidden = !canManageRoster() || !players.length;
+      assignPlayers.disabled = finishedRosterControlsLocked() || rosterMutationPending || playerCreatePending;
+      assignPlayers.textContent = `Assign ${players.length} player${players.length === 1 ? "" : "s"}`;
+      assignmentBar.hidden = !allocation;
+      assignmentDone.disabled = rosterMutationPending;
+      if (allocation) {
+        // Keep the order the organiser saw. Never replace a tapped row with the next arrival.
+        for (const player of players) allocation.add(player.playerId);
+        players = [...allocation].map(id => assignmentByPlayerId(id) ? playerById(id) : candidates.get(id)).filter(Boolean);
+        document.getElementById("team-counts").innerHTML = rosterTeams.map(team =>
+          `<span${teamSwatchStyle(team)}><span data-ui="team-swatch"></span>${escapeHtml(team.name)} <b>${rosterAssignments.filter(a => a.teamId === team.teamId).length}</b></span>`).join("");
+      }
       const limitedNote = rosterUnassignedPlayers === null && rosterDataLoaded
         ? '<p data-ui="empty-note">The full Unassigned list is unavailable. Retry loading players to check the latest list.</p>' : "";
       if (players.length === 0) {
@@ -5585,11 +5794,9 @@
           return `<article data-ui="roster-player" ${playerIdentityAttribute(player.playerId)}>
             <div data-ui="player-row">
               ${renderRosterIdentity(player)}
-              <div data-ui="player-actions">${playerAccessPanel(player)}</div>
+              ${allocation ? "" : `<div data-ui="player-actions">${playerAccessPanel(player)}</div>`}
             </div>
-            <div data-ui="row-action-buttons">
-              ${canManageRoster() ? assignmentButtons(player.playerId, assignment?.teamId ?? null) : ""}
-            </div>
+            ${allocation ? `<div data-ui="row-action-buttons">${assignmentButtons(player.playerId, assignment?.teamId)}</div>` : ""}
           </article>`;
         })
         .join("") + limitedNote);
@@ -5637,14 +5844,22 @@
     }
 
     function renderRosterSetup() {
+      if (!root.isConnected) return;
+      if (rosterHistoryDeferred && !rosterMutationPending && !playerCreatePending) {
+        rosterHistoryDeferred = false;
+        queueMicrotask(restoreRosterTask);
+      }
       syncGameCapabilities();
       const retry = document.getElementById("roster-retry");
       if (retry) {
         const failed = playerDetailsState === "unavailable" || (playerDetailsState !== "loading" && rosterUnassignedPlayers === null);
         // Public polling can discover a new player without private enrichment.
         // Keep an explicit recovery path without giving other roles admin reads.
-        retry.hidden = !isLeagueOperator() || !(failed || currentLeagueRole === "admin");
+        retry.hidden = !isLeagueOperator() || !(failed || (currentLeagueRole === "admin" && !allocation && playerCreateRegion.hidden));
         retry.textContent = failed ? "Retry loading players" : "Refresh player details";
+      }
+      if (!canManageRoster() && !playerCreateRegion.hidden) {
+        setDisclosureState(playerCreateToggle, playerCreateRegion, false, { restoreFocus: false });
       }
       const focus = captureRosterFocus();
       const active = document.activeElement;
@@ -5654,27 +5869,41 @@
       }
       if (quickCreatePlayerButton instanceof HTMLButtonElement) {
         quickCreatePlayerButton.disabled = rosterLocked || playerCreatePending || rosterMutationPending;
+        const label = playerCreateAttempt?.uncertain ? "Retry adding" : "Create and add";
+        quickCreatePlayerButton.setAttribute("aria-label", label);
+        quickCreatePlayerButton.querySelector('[data-ui="button-text"]').textContent = label;
       }
       if (playerNicknameInput instanceof HTMLInputElement) {
         playerNicknameInput.disabled = rosterLocked;
       }
       renderPlayerPool();
-      renderRosterTeams();
+      root.querySelector('[data-ui="roster-actions"]').hidden = !!allocation || !playerCreateRegion.hidden;
+      root.querySelector('[data-ui="roster-workspace"]').hidden = !playerCreateRegion.hidden;
+      root.querySelector('[data-ui="roster-board"]').hidden = !!allocation;
+      document.getElementById("player-pool-title").hidden = !!allocation;
+      if (allocation) rosterTeamsElement.replaceChildren();
+      else renderRosterTeams();
       syncGameModeState();
       if (openActionMenu && (playerPoolElement?.contains(openActionMenu.menu) || rosterTeamsElement?.contains(openActionMenu.menu))) {
-        // Older browsers may close a native popover when its row moves. Keep
-        // the same surface/trigger and restore only its presentation state.
-        if (openActionMenu.topLayer) {
-          try {
-            if (!openActionMenu.surface.matches(":popover-open")) openActionMenu.surface.showPopover({ source: openActionMenu.trigger });
-          } catch {
-            openActionMenu.topLayer = false;
-            openActionMenu.surface.removeAttribute("popover");
-          }
-        }
-        positionActionMenu();
+        restoreActionMenu();
       } else if (openActionMenu && !openActionMenu.menu.isConnected) closeActionMenu();
       if (focus && !active.isConnected) restoreRosterFocus(focus);
+    }
+
+    function restoreActionMenu() {
+      if (!openActionMenu) return;
+      if (!openActionMenu.menu.isConnected) return closeActionMenu();
+      // Older browsers may close a native popover when its row moves. Keep
+      // the same surface/trigger and restore only its presentation state.
+      if (openActionMenu.topLayer) {
+        try {
+          if (!openActionMenu.surface.matches(":popover-open")) openActionMenu.surface.showPopover({ source: openActionMenu.trigger });
+        } catch {
+          openActionMenu.topLayer = false;
+          openActionMenu.surface.removeAttribute("popover");
+        }
+      }
+      positionActionMenu();
     }
 
     function captureRosterFocus() {
@@ -5867,18 +6096,22 @@
         scoreboardTeams = teams;
         scoreboardState = "authoritative";
       } else if (!(isGameFinished() && finishedResultState === "authoritative" && resultTeams().length)) {
-        scoreboardTeams = [];
         scoreboardState = "unavailable";
       }
       if (!goalTimelineLoaded && !isGameFinished()) showError("The match log could not be loaded. Reload to try again.", { includesOutcome: true });
       renderLiveScoring();
-      return goalTimelineLoaded;
+      return goalTimelineLoaded && scoreboardState === "authoritative";
     }
 
     async function loadGame() {
+      const revision = refreshEpoch;
       const game = await requestJsonOrThrow(`/v1/games/${encodeURIComponent(gameId)}`, {
         method: "GET",
       });
+      if (revision !== refreshEpoch) {
+        requestFullRefresh();
+        return;
+      }
       applyGameView(game, true);
     }
 
@@ -6005,10 +6238,69 @@
     const pickerMore = document.getElementById("game-player-picker-more");
     const pickerRetry = document.getElementById("game-player-picker-retry");
     const newPlayerToggle = document.getElementById("game-player-new-toggle");
+    const creationForm = document.getElementById("player-create-form");
+    const searchTask = document.getElementById("player-search-task");
+    let searchPosition = 0, prefilledName = "";
+    function enterRosterTask(rosterTask) {
+      if (gameNav.offsetHeight && gameModeFromHash() === "players" && window.history.state?.rosterTask !== rosterTask) {
+        window.history.pushState({ rosterTask }, "");
+      }
+    }
+    function leaveRosterTask(task) {
+      if (window.history.state?.rosterTask === task && gameModeFromHash() === "players") window.history.back();
+    }
+    function returnToSearch() {
+      nameSuggestions.clear();
+      creationForm.hidden = true;
+      searchTask.hidden = false;
+      newPlayerToggle.setAttribute("aria-expanded", "false");
+    }
+    function cancelNewPlayer() {
+      if (playerCreateAttempt || playerCreatePending) {
+        setDisclosureState(playerCreateToggle, playerCreateRegion, false);
+        return;
+      }
+      leaveRosterTask("create");
+      returnToSearch();
+      if (playerNicknameInput.value === prefilledName) playerNicknameInput.value = "";
+      setFieldMessage("player-nickname");
+      newPlayerToggle.focus({ preventScroll: true });
+      if (searchPosition) window.scrollTo(0, searchPosition);
+    }
+    creationForm.addEventListener("keydown", event => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        cancelNewPlayer();
+      }
+    });
+    creationForm.querySelector('[data-action="cancel-new-player"]').addEventListener("click", cancelNewPlayer);
+    assignPlayers.addEventListener("click", () => {
+      if (assignPlayers.disabled || !canManageRoster() || !playerCreateRegion.hidden) return;
+      closeActionMenu();
+      openTransferPlayerId = null;
+      enterRosterTask("assign");
+      allocation = new Set();
+      renderRosterSetup();
+      assignmentDone.focus();
+      if (gameNav.offsetHeight) window.scrollTo(0, gameNavTop());
+    });
+    function endAllocation() {
+      if (rosterMutationPending || !allocation) return;
+      leaveRosterTask("assign");
+      allocation = null;
+      renderRosterSetup();
+      (assignPlayers.hidden ? playerCreateToggle : assignPlayers).focus();
+    }
+    assignmentDone.addEventListener("click", endAllocation);
+    document.getElementById("game-mode-players").addEventListener("keydown", event => {
+      if (event.key === "Escape" && allocation) endAllocation();
+    });
     const nameSuggestions = attachPlayerNameSuggestions({ input: playerNicknameInput, panel: document.getElementById("game-player-name-matches"),
       leagueId: () => currentLeagueId, canRead: () => canManageRoster() && !refreshAccountLocked && !playerCreatePending && !playerCreateAttempt && !existingPlayerAttempt && !signOutPending && !signOutUnconfirmed,
       useExisting: nickname => {
-        document.getElementById("player-create-form").hidden = true; newPlayerToggle.setAttribute("aria-expanded", "false");
+        leaveRosterTask("create");
+        returnToSearch();
         pickerScope.value = "league"; pickerSearch.value = nickname; pickerSearch.focus(); void loadPicker();
       } });
     let pickerCursor = null, pickerVersion = 0, pickerQuery = "", pickerSeason = "", pickerLoading = false;
@@ -6033,7 +6325,7 @@
         button.setAttribute("data-variant", "secondary"); button.setAttribute("data-action", "add-existing-player");
         button.setAttribute("data-player-id", player.playerId);
         button.disabled = locked || pickerLoading || player.inGame || Boolean(existingPlayerAttempt && existingPlayerAttempt.playerId !== player.playerId);
-        button.textContent = player.inGame ? "Already in game" : existingPlayerAttempt?.playerId === player.playerId ? "Retry adding" : "Add";
+        button.textContent = player.added ? "Added" : player.inGame ? "Already in game" : existingPlayerAttempt?.playerId === player.playerId ? "Retry adding" : "Add";
         button.setAttribute("aria-label", `${button.textContent} ${player.nickname}`); heading.append(button); row.append(heading);
         const context = document.createElement("p");
         context.id = `game-player-picker-context-${pickerList.children.length}`;
@@ -6046,7 +6338,8 @@
       pickerScope.disabled = locked || Boolean(existingPlayerAttempt);
       pickerMore.disabled = locked || pickerLoading || Boolean(existingPlayerAttempt);
       pickerRetry.disabled = locked || pickerLoading || Boolean(existingPlayerAttempt);
-      newPlayerToggle.disabled = locked || Boolean(existingPlayerAttempt);
+      newPlayerToggle.disabled = (locked && !playerCreateAttempt?.uncertain) || Boolean(existingPlayerAttempt) || !canManageRoster() || refreshWriteLocked;
+      newPlayerToggle.textContent = playerCreateAttempt?.uncertain ? "Review pending addition" : "Create player";
       if (focusedPlayerId) [...pickerList.querySelectorAll("button")].find(button => button.getAttribute("data-player-id") === focusedPlayerId && !button.disabled)?.focus({ preventScroll: true });
     }
     function cancelPickerRead({ clear = true } = {}) {
@@ -6124,16 +6417,28 @@
     pickerScope?.addEventListener("change", () => schedulePickerSearch(true));
     pickerMore?.addEventListener("click", () => { void loadPicker(true); });
     pickerRetry?.addEventListener("click", () => { if (!pickerRetry.disabled) void loadPicker(pickerRetryAppend, pickerRetry); });
-    playerCreateRegion?.addEventListener("disclosurechange", event => { if (!event.detail.open) cancelPickerRead(); });
+    playerCreateRegion?.addEventListener("disclosurechange", event => {
+      if (!event.detail.open) {
+        cancelPickerRead();
+        if (!playerCreateAttempt) returnToSearch();
+        leaveRosterTask("search");
+      }
+      renderRosterSetup();
+    });
     newPlayerToggle?.addEventListener("click", () => {
       if (newPlayerToggle.disabled || existingPlayerAttempt) return;
-      const form = document.getElementById("player-create-form");
-      const open = form.hidden; form.hidden = !open; newPlayerToggle.setAttribute("aria-expanded", String(open));
-      if (open) {
-        if (!playerNicknameInput.value) playerNicknameInput.value = pickerSearch.value.trim();
-        playerNicknameInput.focus();
-        void nameSuggestions.check();
+      enterRosterTask("create");
+      searchPosition = window.scrollY;
+      creationForm.hidden = false;
+      searchTask.hidden = true;
+      newPlayerToggle.setAttribute("aria-expanded", "true");
+      if (playerCreateAttempt) {
+        quickCreatePlayerButton.focus();
+        return;
       }
+      if (!playerNicknameInput.value) playerNicknameInput.value = prefilledName = pickerSearch.value.trim();
+      playerNicknameInput.focus();
+      void nameSuggestions.check();
     });
     pickerList?.addEventListener("click", async event => {
       const button = event.target instanceof Element ? event.target.closest('[data-action="add-existing-player"]') : null;
@@ -6155,7 +6460,7 @@
         if (!usableEntityId(response.registration?.playerId) || typeof response.registration.alreadyInGame !== "boolean") throw new Error("Unconfirmed registration");
         committed = true;
         const player = { playerId: response.registration.playerId, nickname: existingPlayerAttempt.nickname };
-        existingPlayerAttempt = null; selected.inGame = true;
+        existingPlayerAttempt = null; selected.inGame = true; selected.added = !response.registration.alreadyInGame;
         if (refreshAccountLocked || authorityAtDispatch !== authorityRevision) return;
         pendingCreatedPlayers.set(player.playerId, player); knownRosterPlayers.set(player.playerId, player);
         ++playersReadVersion;
@@ -6171,7 +6476,16 @@
         }
       } finally {
         rosterMutationPending = false; renderRosterSetup(); renderPicker();
-        if (finishFocus() && !playerCreateRegion.hidden) { pickerStatus.tabIndex = -1; pickerStatus.focus(); }
+        if (finishFocus() && !playerCreateRegion.hidden) {
+          if (existingPlayerAttempt) pickerList.querySelector("button:enabled")?.focus();
+          else if (pickerSearch.getBoundingClientRect().top >= gameNav.getBoundingClientRect().bottom) {
+            pickerSearch.focus({ preventScroll: true });
+            pickerSearch.select();
+          } else {
+            const row = [...pickerList.children].find(item => item.getAttribute("data-player-id") === selected.playerId);
+            row?.querySelector("a")?.focus({ preventScroll: true });
+          }
+        }
       }
     });
     const playerInvitation = initPlayerInvitation({
@@ -6198,7 +6512,14 @@
     }
     attachDisclosure(gameEditToggle, gameEditRegion);
     attachDisclosure(playerCreateToggle, playerCreateRegion, { onOpen: () => {
-      if (!existingPlayerAttempt && !playerCreateAttempt) schedulePickerSearch(true);
+      if (window.history.state?.rosterTask !== "create") enterRosterTask("search");
+      if (playerCreateAttempt) {
+        creationForm.hidden = false;
+        searchTask.hidden = true;
+      } else if (!existingPlayerAttempt) {
+        returnToSearch();
+        schedulePickerSearch(true);
+      }
       if (existingPlayerAttempt) pickerList.querySelector('[data-action="add-existing-player"]:not(:disabled)')?.focus();
       else if (playerCreateAttempt) quickCreatePlayerButton.focus();
       else pickerSearch.focus();
@@ -6235,6 +6556,7 @@
       setFieldMessage("game-edit-kickoff");
 
       gameMetadataPending = true;
+      renderTimer();
       const saveNavigation = gameNavigationRevision;
       const finishSaveFocus = trackInteractionFocus(gameEditRegion);
       saveButton.disabled = true;
@@ -6325,9 +6647,12 @@
     });
 
     function newClockOperation(kind, third = null) {
+      const hold = kind === "pause" || kind === "resume";
+      const version = clockVersion(activeClock());
+      const query = hold || (kind === "finish" && version) ? "?expectedVersion=" + version : "";
       return {
-        kind, third, uncertain: false,
-        path: "/v1/games/" + encodeURIComponent(gameId) + (kind === "finish-game" ? "/finish" : "/thirds/" + encodeURIComponent(third) + "/" + kind),
+        kind, third, version, hold, uncertain: false,
+        path: "/v1/games/" + encodeURIComponent(gameId) + (kind === "finish-game" ? "/finish" : "/thirds/" + encodeURIComponent(third) + "/" + kind + query),
         request: Object.freeze({ method: "POST", ...(kind === "finish-game" ? {
           headers: Object.freeze({ "Idempotency-Key": createIdempotencyKey("finish-game", gameId) }),
         } : {}) }),
@@ -6338,6 +6663,7 @@
       if (isGameFinished()) return true;
       if (operation.kind === "finish-game") return false;
       const third = buildTimerState(currentGame).thirds.find((segment) => segment.third === Number(operation.third));
+      if (operation.hold) return Boolean(third?.finishedAt) || clockVersion(third) > operation.version;
       return operation.kind === "start" ? Boolean(third?.startedAt) : Boolean(third?.finishedAt);
     }
 
@@ -6346,6 +6672,7 @@
       try {
         const game = await requestJsonOrThrow("/v1/games/" + encodeURIComponent(gameId), { method: "GET", cache: "no-store" });
         if (refreshAccountLocked || refreshWriteLocked) return false;
+        if ((operation.hold || operation.version > 0) && !refreshGameValid(game)) return false;
         currentGame = game;
         if (clockOutcomeObserved(operation)) {
           clockOperation = null;
@@ -6389,7 +6716,15 @@
         }
       }
       if (!metadataDirty) statusInput.value = currentGame.status;
-      const success = operation.kind === "finish-game" ? "Game finished." : "Third " + operation.third + (operation.kind === "start" ? " started." : " finished.");
+      // The clock's live region already reports routine phase changes.
+      let success = "";
+      if (isGameFinished() && operation.kind !== "finish-game") {
+        success = draftThird ? "Game finished. Your goal wasn’t saved. Check Results." : "Game finished. See Results.";
+      } else if (operation.hold) {
+        const active = activeClock();
+        if (active?.third !== operation.third) success = "Third " + operation.third + " ended. Check the match log.";
+        else success = draftThird && clockVersion(active) % 2 === 0 ? "Check the goal before saving." : "";
+      }
       if (!resultAvailable) showError("Game finished. The latest result could not be loaded. Reload to try again.", { includesOutcome: true });
       else if (!accessAvailable) showError("Game finished. Player details could not be refreshed. Reload to try again.", { includesOutcome: true });
       else { finishGameFeedback(success, feedback); }
@@ -6401,7 +6736,11 @@
       const navigationRevision = gameNavigationRevision;
       timerMutationPending = true;
       clearError();
-      const feedback = beginGameFeedback(readOnly ? "Checking clock…" : operation.kind === "finish-game" ? "Finishing game…" : (operation.kind === "start" ? "Starting third " : "Finishing third ") + operation.third + "…");
+      const progress = {
+        pause: "Pausing…", resume: "Resuming…", "finish-game": "Finishing game…",
+        start: `Starting third ${operation.third}…`, finish: `Finishing third ${operation.third}…`,
+      };
+      const feedback = beginGameFeedback(readOnly ? "Checking clock…" : progress[operation.kind]);
       renderTimer();
       renderLiveScoring();
       let confirmed = false;
@@ -6410,18 +6749,30 @@
           confirmed = await reconcileClockOperation(operation);
         } else {
           try {
-            currentGame = await requestJsonOrThrow(operation.path, operation.request);
+            const updated = await requestJsonOrThrow(operation.path, operation.request);
+            if (operation.hold && !refreshGameValid(updated)) throw new Error("Clock update unavailable.");
+            currentGame = updated;
+            if (operation.hold && !clockOutcomeObserved(operation)) throw new Error("Check the clock.");
             clockOperation = null;
             confirmed = true;
           } catch (error) {
-            if (!operation.uncertain && isDefinitiveScoringRejection(error, operation.kind)) {
+            if (!operation.uncertain && error.statusCode === 409 && ["timer_state_changed", "pause_limit"].includes(error.responseCode)) {
+              confirmed = await reconcileClockOperation(operation);
+              if (!confirmed) {
+                clockOperation = null;
+                showError(error.message);
+                setStatus("Check the clock before trying again.", "error");
+                return;
+              }
+            } else if (!operation.uncertain && isDefinitiveScoringRejection(error, operation.kind)) {
               clockOperation = null;
               showError(error instanceof Error ? error.message : "The clock change was rejected.");
-              setStatus(operation.kind === "finish-game" ? "Game finish failed." : operation.kind === "start" ? "Third start failed." : "Third finish failed.", "error");
+              setStatus(operation.hold ? "Clock change failed." : operation.kind === "finish-game" ? "Game finish failed." : operation.kind === "start" ? "Third start failed." : "Third finish failed.", "error");
               return;
+            } else {
+              operation.uncertain = true;
+              confirmed = await reconcileClockOperation(operation);
             }
-            operation.uncertain = true;
-            confirmed = await reconcileClockOperation(operation);
           }
         }
         if (confirmed) await acceptClockOutcome(operation, feedback);
@@ -6442,13 +6793,14 @@
           // must not switch modes and hide their new recovery/navigation target.
           if (ownsFocus && refreshRetry instanceof HTMLButtonElement && !refreshRetry.disabled && refreshRetry.isConnected && actionElementVisible(refreshRetry)) refreshRetry.focus();
         } else if (confirmed && navigationRevision === gameNavigationRevision) {
-          if (isGameFinished()) setGameMode("final", { focusPanel: ownsFocus });
-          else if (operation.kind === "start") {
+          if (isGameFinished()) {
+            if (operation.kind === "finish-game") setGameMode("final", { focusPanel: ownsFocus });
+          } else if (operation.kind === "start") {
             setGameMode("run");
             if (ownsFocus) focusNextGoal();
           } else if (ownsFocus) {
-            const next = !startThirdButton.disabled ? startThirdButton : !finishGameButton.disabled ? finishGameButton : null;
-            next?.focus();
+            const next = !holdClock.disabled ? holdClock : !startThirdButton.disabled ? startThirdButton : !finishGameButton.disabled ? finishGameButton : null;
+            next?.focus({ preventScroll: next === holdClock });
           }
         } else if (ownsFocus) {
           if (operation.uncertain && refreshGameStateButton instanceof HTMLButtonElement && !refreshGameStateButton.disabled) refreshGameStateButton.focus();
@@ -6458,26 +6810,55 @@
     }
 
     startThirdButton.addEventListener("click", () => {
-      if (startThirdButton.disabled || clockOperation || goalOperation || goalMutationInFlight || timerMutationPending || !canScoreGame() || isGameFinished()) return;
+      if (!goalPanel.hidden || startThirdButton.disabled || clockOperation || goalOperation || goalMutationInFlight || timerMutationPending || !canScoreGame() || isGameFinished()) return;
       const third = startThirdButton.getAttribute("data-third");
       if (!third) return;
       clockOperation = newClockOperation("start", third);
       void performClockOperation(clockOperation, startThirdButton);
     });
 
+    holdClock.addEventListener("click", () => {
+      const segment = activeClock();
+      if (holdClock.disabled || !segment || !canScoreGame() || isGameFinished() || (clockOperation && !clockOperation.hold)) return;
+      clockOperation ??= newClockOperation(clockVersion(segment) % 2 ? "resume" : "pause", segment.third);
+      void performClockOperation(clockOperation, holdClock);
+    });
+
+    // The other scorer can advance or pause play while this dialog is open.
+    function canEndThird(active) {
+      return !finishThirdButton.disabled && canScoreGame() && !isGameFinished() && goalPanel.hidden &&
+        !clockOperation && !goalOperation && !goalMutationInFlight && !timerMutationPending &&
+        active && active.third === proposedEnd?.third && clockVersion(active) === proposedEnd.version;
+    }
+
     finishThirdButton.addEventListener("click", () => {
-      if (finishThirdButton.disabled || clockOperation || goalOperation || goalMutationInFlight || timerMutationPending || !canScoreGame() || isGameFinished()) return;
-      const third = finishThirdButton.getAttribute("data-third");
-      if (!third) return;
-      clockOperation = newClockOperation("finish", third);
+      const active = activeClock();
+      if (!active || endThirdDialog.open) return;
+      proposedEnd = newClockOperation("finish", active.third);
+      if (!canEndThird(active)) return;
+      document.getElementById("end-third-title").textContent = `End third ${active.third}?`;
+      finishThirdButton.focus({ preventScroll: true });
+      endThirdDialog.showModal();
+    });
+    document.getElementById("cancel-end-third").addEventListener("click", () => endThirdDialog.close());
+    document.getElementById("confirm-end-third").addEventListener("click", () => {
+      if (!endThirdDialog.open) return;
+      endThirdDialog.close();
+      if (!canEndThird(activeClock())) return;
+      clockOperation = proposedEnd;
       void performClockOperation(clockOperation, finishThirdButton);
+    });
+    // Enter held across a focus change must not activate the next clock action.
+    for (const surface of [scoreHeader, endThirdDialog]) surface.addEventListener("keydown", event => {
+      if (event.key === "Enter" && event.repeat) event.preventDefault();
     });
 
     finishGameButton.addEventListener("click", () => {
-      if (finishGameButton.disabled || goalOperation || goalMutationInFlight || timerMutationPending || !canScoreGame() || isGameFinished()) return;
+      if (!goalPanel.hidden || finishGameButton.disabled || goalOperation || goalMutationInFlight || timerMutationPending || !canScoreGame() || isGameFinished()) return;
       if (clockOperation && clockOperation.kind !== "finish-game") return;
       if (!clockOperation) {
         if (buildTimerState(currentGame).status !== "complete") return;
+        if (!window.confirm("Finish this game and record the result?")) return;
         clockOperation = newClockOperation("finish-game");
       }
       void performClockOperation(clockOperation, finishGameButton);
@@ -6560,6 +6941,7 @@
       });
 
       playerNicknameInput.addEventListener("input", () => {
+        prefilledName = "";
         ++playerNicknameGeneration;
         setFieldMessage("player-nickname");
       });
@@ -6629,7 +7011,13 @@
           playerCreatePending = false;
           quickCreatePlayerButton.disabled = finishedRosterControlsLocked() || rosterMutationPending;
           renderRosterSetup();
-          if (finishFocus() && !playerNicknameInput.disabled) playerNicknameInput.focus();
+          const ownsFocus = finishFocus();
+          if (committed && !playerNicknameInput.value && !playerCreateRegion.hidden) {
+            leaveRosterTask("create");
+            returnToSearch();
+            schedulePickerSearch(true);
+            if (ownsFocus) { pickerSearch.focus(); pickerSearch.select(); }
+          } else if (ownsFocus && !playerNicknameInput.disabled) playerNicknameInput.focus();
         }
       });
 
@@ -6752,12 +7140,16 @@
           return;
         }
 
+        if (assignmentByPlayerId(playerId)?.teamId === teamId) return;
+        if (target.getAttribute("data-context") === "assign" && !allocation?.has(playerId)) return;
         const originalFocus = captureRosterFocus();
         const finishFocus = trackInteractionFocus(target.closest('[data-player-id]'));
         rosterMutationPending = true;
         ++rosterReadVersion;
         target.disabled = true;
-        const isTransferAssignment = target.closest('[data-ui="transfer-menu"]') !== null;
+        const source = target.closest('[data-ui="roster-member"]');
+        const isTransferAssignment = !!source;
+        const neighbour = source?.nextElementSibling ?? source?.previousElementSibling;
         renderRosterSetup();
         clearError();
         const feedback = beginGameFeedback("Assigning player…");
@@ -6788,7 +7180,10 @@
           const ownsFocus = finishFocus();
           renderRosterSetup();
           if (ownsFocus && refreshWriteLocked) refreshRetry?.focus();
-          else if (ownsFocus) restoreRosterFocus(originalFocus);
+          else if (ownsFocus && allocation) {
+            errorElement.tabIndex = -1;
+            errorElement.focus();
+          } else if (ownsFocus) restoreRosterFocus(originalFocus);
           return;
         }
 
@@ -6801,6 +7196,7 @@
           ...(committedAssignment && typeof committedAssignment === "object" ? committedAssignment : {}),
           gameId, playerId, teamId, player: existingAssignment?.player ?? playerById(playerId),
         };
+        if (!goalPanel.hidden) draftRosterChanged = true;
         pendingAssignments.set(playerId, assignment);
         rosterAssignments = [
           ...rosterAssignments.filter((assignment) => assignment.playerId !== playerId),
@@ -6816,7 +7212,14 @@
         const ownsFocus = finishFocus();
         renderRosterSetup();
         renderLiveScoring();
-        if (ownsFocus) focusTransferTrigger(playerId);
+        if (ownsFocus && allocation) restoreRosterFocus(originalFocus);
+        else if (ownsFocus) {
+          const nearby = neighbour?.querySelector('[data-action="toggle-transfer"]');
+          const moved = [...rosterTeamsElement.querySelectorAll('[data-action="toggle-transfer"]')]
+            .find(button => button.getAttribute("data-player-id") === playerId)?.getBoundingClientRect();
+          if (nearby?.isConnected && moved && (moved.top < gameNav.offsetHeight || moved.bottom > window.innerHeight)) nearby.focus({ preventScroll: true });
+          else focusTransferTrigger(playerId);
+        }
       });
     }
 
@@ -6824,6 +7227,44 @@
       goalScoringTeamInput.addEventListener("change", () => {
         renderLiveScoring();
       });
+
+      openGoal.addEventListener("click", () => {
+        if (openGoal.disabled || openGoal.hidden || !canScoreGame()) return;
+        draftThird = activeThirdNumber();
+        displayEditor(true);
+        focusEditor();
+      });
+      regularGoal.addEventListener("click", () => {
+        if (goalOwnGoalInput.checked) goalOwnGoalInput.click();
+      });
+      scorerOptions.addEventListener("click", event => {
+        const button = event.target.closest("button[data-player-id]");
+        if (!button || button.disabled || goalScorerInput.disabled) return;
+        goalScorerInput.value = button.dataset.playerId;
+        renderLiveScoring();
+      });
+      showGoals.addEventListener("click", () => {
+        const expand = showGoals.getAttribute("aria-expanded") !== "true";
+        showGoals.setAttribute("aria-expanded", String(expand));
+        showGoals.textContent = expand ? "Show latest goals" : "Show all goals";
+        if (expand) goalTimelineElement.children[3]?.querySelector("button")?.focus();
+      });
+      chooseAssists.addEventListener("click", () => {
+        if (window.history.state?.goalTask === goalTask) {
+          if (goalAssistsDropdown.open) window.history.back();
+          else window.history.pushState({ goalTask, assists: true }, "");
+        }
+        toggleAssistView();
+      });
+      function toggleAssistView() {
+        goalAssistsDropdown.open = !goalAssistsDropdown.open;
+        renderGoalControls({}, true);
+        const target = goalAssistsDropdown.open ? goalAssistsElement.querySelector("input:not(:disabled)")
+          : scorerOptions.querySelector('[aria-pressed="true"]');
+        target?.focus({ preventScroll: true });
+        if (goalAssistsDropdown.open) scrollToGoalControl(target);
+        else if (gameNav.offsetHeight) target?.scrollIntoView({ block: "center" });
+      }
 
       goalConcedingTeamInput.addEventListener("change", () => {
         renderLiveScoring();
@@ -6844,13 +7285,13 @@
         renderGoalControls({}, true);
       });
 
-      goalAssistsDropdown.addEventListener("keydown", (event) => {
-        if (event.key !== "Escape" || !goalAssistsDropdown.open) {
-          return;
-        }
+      goalForm.addEventListener("keydown", event => {
+        if (event.key !== "Escape") return;
         event.preventDefault();
-        goalAssistsDropdown.open = false;
-        goalAssistsDropdown.querySelector("summary")?.focus();
+        if (goalAssistsDropdown.open) {
+          chooseAssists.click();
+          chooseAssists.focus();
+        } else cancelGoalEditButton.click();
       });
 
       goalForm.addEventListener("submit", (event) => {
@@ -6873,17 +7314,8 @@
 
       cancelGoalEditButton.addEventListener("click", () => {
         if (goalMutationInFlight || goalOperation || timerMutationPending || clockOperation) return;
-        resetGoalForm();
+        closeGoalEditor();
         setStatus("");
-        focusNextGoal();
-      });
-
-      undoLastGoalButton.addEventListener("click", () => {
-        if (goalMutationInFlight || goalOperation || timerMutationPending || clockOperation || !canScoreGame() || !goalTimelineLoaded) return;
-        const latest = goalTimeline.at(-1);
-        if (!latest) return;
-        goalOperation = newGoalOperation("undo", latest.eventId);
-        void performGoalOperation(goalOperation, undoLastGoalButton);
       });
 
       root.addEventListener("click", (event) => {
@@ -6892,16 +7324,21 @@
         const action = target.getAttribute("data-action");
         if (action !== "edit-goal" && action !== "delete-goal") return;
         if (target.disabled || goalMutationInFlight || goalOperation || timerMutationPending || clockOperation || !canScoreGame() || !goalTimelineLoaded) return;
-        const eventId = target.getAttribute("data-event-id");
-        const goal = goalTimeline.find((item) => item.eventId === eventId);
-        if (!goal || !goalEventControlAvailable(eventId)) return;
+        const menu = actionMenuParts(target.closest('[data-ui="action-menu"]'));
+        if (!menu || !goalTimelineElement.contains(menu.menu)) return;
+        const goal = goalTimeline.find((item) => goalMenuId(item.eventId) === menu.surface.id);
+        if (!goal) return;
+        const undo = action === "delete-goal" && canUndoGoal(goal.eventId);
+        if (!undo && !goalEventControlAvailable(goal.eventId)) return;
+        menu.trigger.focus({ preventScroll: true });
         if (action === "edit-goal") {
           populateGoalForm(goal);
           return;
         }
         if (!window.confirm("Delete " + playerNickname(goal.scorerPlayerId) + " goal at " + goalDisplayTime(goal) + "?")) return;
-        goalOperation = newGoalOperation("delete", eventId);
-        void performGoalOperation(goalOperation, target);
+        // Freeze the exact target and transport before a retry or a remote score.
+        goalOperation = newGoalOperation(undo ? "undo" : "delete", goal.eventId);
+        void performGoalOperation(goalOperation, menu.trigger);
       });
     }
 
@@ -6937,6 +7374,7 @@
 
     function setRefreshNotice(message = "") {
       if (refreshWriteLocked && !refreshAccountLocked) message = "An earlier change is unconfirmed. Reload to check before making more changes.";
+      document.getElementById("scores-stale").hidden = !refreshFailures && !refreshAccountLocked && !refreshWriteLocked;
       const ownedFocus = !message && refreshNotice?.contains(document.activeElement);
       if (refreshNotice) refreshNotice.hidden = !message;
       if (refreshMessage && refreshMessage.textContent !== message) refreshMessage.textContent = message;
@@ -7065,9 +7503,17 @@
 
     function discardPrivateEnrichment() {
       playerInvitation.discard();
+      allocation = null;
+      if (!playerCreateAttempt || refreshAccountLocked) playerNicknameInput.value = "";
       cancelPickerRead();
       pickerVersion += 1; pickerPlayers.clear(); pickerList.replaceChildren(); pickerCursor = null; pickerMore.hidden = true;
       pickerSearch.value = ""; pickerMessage("");
+      if (!playerCreateAttempt || refreshAccountLocked) returnToSearch();
+      else nameSuggestions.clear();
+      if (existingPlayerAttempt && !refreshAccountLocked) {
+        const { playerId, nickname } = existingPlayerAttempt;
+        pickerPlayers.set(playerId, { playerId, nickname, inGame: false });
+      }
       ++playersReadVersion;
       knownRosterPlayers.clear();
       verifiedAdminPlayers.clear();
@@ -7115,6 +7561,19 @@
         if (!segment || ![1, 2, 3].includes(segment.third) ||
           ![segment.startedAt, segment.finishedAt].every((value) => value === null || (typeof value === "string" && Number.isFinite(Date.parse(value)))) ||
           (segment.finishedAt && (!segment.startedAt || Date.parse(segment.finishedAt) < Date.parse(segment.startedAt)))) return false;
+        if (segment.holds !== undefined) {
+          if (!Array.isArray(segment.holds) || segment.holds.length > 100) return false;
+          let prior = Date.parse(segment.startedAt);
+          for (const hold of segment.holds) {
+            if (!(Date.parse(hold?.pausedAt) >= prior)) return false;
+            if (hold.resumedAt === null) {
+              if (segment.finishedAt || hold !== segment.holds.at(-1)) return false;
+            } else {
+              prior = Date.parse(hold.resumedAt);
+              if (!(prior >= Date.parse(hold.pausedAt)) || prior > Date.parse(segment.finishedAt)) return false;
+            }
+          }
+        }
         if (game.timer && segment.status !== (segment.finishedAt ? "finished" : segment.startedAt ? "running" : "not_started")) return false;
       }
       const sorted = [...segments].sort((left, right) => left.third - right.third);
@@ -7141,9 +7600,6 @@
         renderGoalTimeline();
         renderRosterSetup();
         renderPicker();
-        for (const button of goalTimelineElement?.querySelectorAll("button[data-event-id]") ?? []) {
-          button.disabled = !canScoreGame() || !goalTimeline.some((goal) => goal.eventId === button.getAttribute("data-event-id"));
-        }
       } finally {
         refreshingPresentation = false;
       }
@@ -7207,6 +7663,7 @@
           authorityRevision += 1;
           discardPrivateEnrichment();
           currentLeagueRole = role;
+          renderPicker();
           renderRosterSetup();
           renderTimer();
           renderGoalControls({}, true);

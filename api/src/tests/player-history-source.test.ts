@@ -105,6 +105,26 @@ test('complete raw match assembles canonical credit with evidenced historical ti
   assert.deepEqual(input, copy);
 });
 
+test('historical timing subtracts only breaks before each goal and rejects credit inside a break', () => {
+  const input = fixture();
+  const { thirds } = JSON.parse(input.game.data!.S!);
+  thirds[0].holds = [
+    { pausedAt: '2026-01-01T10:01:00.000Z', resumedAt: '2026-01-01T10:02:00.000Z' },
+    { pausedAt: '2026-01-01T10:07:00.000Z', resumedAt: '2026-01-01T10:07:30.000Z' },
+  ];
+  change(input.game, { thirds });
+  change(input.goals[0], { timingProvenance: { version: 1, kind: 'live' } });
+  input.goals[0].createdAt = { S: '2026-01-01T10:06:00.000Z' };
+  const facts = assembleMatchFacts(input)!;
+  assert.deepEqual(facts.thirdEndsSeconds, [1110, 1200, 1200]);
+  assert.equal(facts.goals[0].timing, 'live');
+  assert.equal(facts.goals[0].elapsedSeconds, 300);
+  thirds[0].holds[1] = { pausedAt: '2026-01-01T10:06:00.000Z', resumedAt: '2026-01-01T10:06:30.000Z' };
+  change(input.game, { thirds });
+  input.goals[0].createdAt = { S: '2026-01-01T10:06:10.000Z' };
+  assert.equal(assembleMatchFacts(input)!.goals[0].timing, 'unknown');
+});
+
 test('missing audit, changed raw time and incomplete historical fields remain unknown, never opening-time defaults', () => {
   for (const scenario of ['no-audit', 'bad-audit', 'missing-time']) {
     const input = fixture();

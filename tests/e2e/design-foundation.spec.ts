@@ -127,6 +127,7 @@ async function mountRunningGame(page: Page) {
   });
   await page.goto("http://fixture.invalid/games/fixture-game#score");
   await page.addStyleTag({content:styles+icons});
+  await page.addScriptTag({content:readFileSync(resolve("app/dist/ui/player-presentation-browser.js"), "utf8")});
   await page.addScriptTag({content:setupScript});
   await expect(page.locator('[data-ui="score-team"]')).toHaveCount(3);
   await expect(page.getByTestId("game-mode-run")).toBeVisible();
@@ -141,20 +142,21 @@ for (const colorScheme of ["light", "dark"] as const) {
     const unexpected = await mountRunningGame(page);
     await expect(page.getByTestId("start-third")).toBeDisabled();
     await expect(page.getByTestId("finish-third")).toBeEnabled();
+    await page.locator("#open-goal").click();
     const scoringTeam = page.getByTestId("goal-scoring-team").getByRole("radio", {name:"Red",exact:true});
     const concedingTeam = page.getByTestId("goal-conceding-team").getByRole("radio", {name:"Blue",exact:true});
-    await scoringTeam.check();
-    await concedingTeam.check();
+    await scoringTeam.locator("..").click();
+    await concedingTeam.locator("..").click();
     await expect(scoringTeam).toBeChecked();
     await expect(concedingTeam).toBeChecked();
-    await page.getByTestId("goal-scorer").selectOption("player-0");
+    await page.locator('#scorer-choices [data-player-id="player-0"]').click();
     await page.getByTestId("add-goal").focus();
     await expect(page.getByTestId("add-goal")).toHaveCSS("outline-width","3px");
     for (const scale of [100,200]) {
       await page.evaluate(value => document.documentElement.style.fontSize = `${value}%`,scale);
       await expectNoOverflow(page,320);
       // Word fragmentation is a reflow failure even when the page fits.
-      const assistText = page.locator("#goal-assists-summary");
+      const assistText = page.locator("#choose-assists");
       const assistWidth = await assistText.evaluate(element => element.getBoundingClientRect().width);
       const longestWordWidth = await assistText.evaluate(element => {
         const canvas = document.createElement("canvas");
@@ -166,6 +168,10 @@ for (const colorScheme of ["light", "dark"] as const) {
       for (const row of await page.locator('[data-ui="score-team"] dl > div').all()) {
         const label = await row.locator("dt").boundingBox();
         const value = await row.locator("dd").boundingBox();
+        if (label!.width < 2) {
+          await expect(page.locator('[data-ui="score-axis"]')).toBeVisible();
+          continue;
+        }
         expect(label!.x + label!.width <= value!.x || label!.y + label!.height <= value!.y).toBeTruthy();
       }
       await page.screenshot({path:testInfo.outputPath(`scoring-${colorScheme}-${scale}.png`),fullPage:true});
