@@ -2,6 +2,7 @@ import { GetItemCommand, QueryCommand, TransactWriteItemsCommand,
   type GetItemCommandOutput, type QueryCommandOutput, type TransactWriteItem } from '@aws-sdk/client-dynamodb';
 import { z } from 'zod';
 import { PlayerIdentityPlanner } from './player-identity.js';
+import { HistoryGameFacts, historyCreditIds } from './player-history-game-facts.js';
 import { HistorySource, assembleMatchFacts, type HistoryGamePart } from './player-history-source.js';
 import { historyBody, historyHash, historyKey, historyPartition, historyRow, PlayerHistoryError,
   type HistoryClient, type HistoryContext, type HistoryItem } from './player-history-model.js';
@@ -29,9 +30,10 @@ interface CanonicalCache { originalId: string; canonicalId: string }
 const initial = (): State => ({ phase: 'reference', refCursor: null, game: null, gameIndex: 0,
   part: 0, partCursor: null, rows: 0, bytes: 0, canonicalBytes: 0, resolved: 0 });
 
-/** Trusted worker callback. A receipt and its immutable source rows commit together.
+/** Trusted worker callback. A receipt and any facts or staging rows commit together.
  * Replaying a cursor reads that exact receipt rather than repeating a live page read.
- * Each step qualifies one reverse reference, fetches one source page (25 rows), or resolves up to
+ * A verified bounded game can be assembled directly from shared facts. The resumable path
+ * qualifies one reverse reference, fetches one source page (25 rows), or resolves up to
  * 25 rows with at most four uncached identities of at most twenty members each.
  * Canonical mappings are cached within this member/generation/context, across
  * matches, and commit with their resolved rows and receipt. Final assembly has an
@@ -41,10 +43,12 @@ const initial = (): State => ({ phase: 'reference', refCursor: null, game: null,
 export class ResumableHistoryCollector {
   private readonly source: HistorySource;
   private readonly identities: PlayerIdentityPlanner;
+  private readonly gameFacts: HistoryGameFacts;
   constructor(private readonly client: HistoryClient, private readonly tableName: string, private readonly generation: string) {
     text.parse(generation); text.parse(tableName);
     this.source = new HistorySource(client, tableName);
     this.identities = new PlayerIdentityPlanner(client, tableName);
+    this.gameFacts = new HistoryGameFacts(client, tableName, this.source);
   }
 
   private async get(pk: string, sk: string): Promise<HistoryItem | null> {
@@ -102,21 +106,29 @@ export class ResumableHistoryCollector {
     }
     this.validateState(state);
     let next: State | null = { ...state };
+    let cacheAction: TransactWriteItem | undefined;
     const matches: Result['matches'] = [], rows: HistoryItem[] = [];
     const gameBase = `${base}GAME#${pad(state.gameIndex)}#`;
-    const finishReference = () => { next = state.refCursor === null ? null : { ...initial(), refCursor: state.refCursor, gameIndex: step + 1 }; };
+    const finishReference = (refCursor: string | null) => { next = refCursor === null ? null : { ...initial(), refCursor, gameIndex: step + 1 }; };
     if (state.phase === 'reference') {
       const page = await this.source.memberGamesPage(context, memberId, state.refCursor ?? undefined, 1);
       next.refCursor = page.cursor;
-      if (!page.items.length) next = page.cursor === null ? null : { ...initial(), refCursor: page.cursor, gameIndex: step + 1 };
+      if (!page.items.length) finishReference(page.cursor);
       else {
         const reference = page.items[0];
         const disposition = await this.source.disposition(reference);
         if (disposition.kind === 'skip' || !await this.source.isRosteredReference(reference, context.members))
-          next = page.cursor === null ? null : { ...initial(), refCursor: page.cursor, gameIndex: step + 1 };
+          finishReference(page.cursor);
         else {
-          next.game = disposition.game; next.bytes = Buffer.byteLength(JSON.stringify(disposition.game)); next.phase = 'parts';
-          if (next.bytes > MAX_BYTES) unavailable('Game source exceeds assembly byte budget.');
+          const direct = await this.gameFacts.read(context, reference.gameId, disposition.game);
+          if (direct) {
+            matches.push(direct.facts);
+            cacheAction = direct.cacheAction;
+            finishReference(page.cursor);
+          } else {
+            next.game = disposition.game; next.bytes = Buffer.byteLength(JSON.stringify(disposition.game)); next.phase = 'parts';
+            if (next.bytes > MAX_BYTES) unavailable('Game source exceeds assembly byte budget.');
+          }
         }
       }
     } else if (state.phase === 'parts') {
@@ -156,9 +168,7 @@ export class ResumableHistoryCollector {
         const cache = new Map<string, string | null>();
         let cold = 0;
         for (const raw of rawRows) {
-          const data = JSON.parse(raw.item.data!.S!) as Record<string, unknown>;
-          const ids = [...new Set(raw.part === 'roster' ? [text.parse(data.playerId)] : raw.part === 'goals'
-            ? [text.parse(data.scorerPlayerId), ...z.array(text).max(3).parse(data.assistPlayerIds)] : [])];
+          const ids = [...new Set(historyCreditIds(raw.part, raw.item))];
           for (const id of ids) if (!cache.has(id)) {
             const cacheSk = `${base}CANONICAL#${historyHash(id)}`, cached = await this.get(pk, cacheSk);
             if (!cached) cache.set(id, null);
@@ -191,12 +201,13 @@ export class ResumableHistoryCollector {
         unavailable('Source collection is incomplete.');
       const complete = await this.assemble(pk, gameBase, state, context);
       if (complete) matches.push(complete);
-      finishReference();
+      finishReference(state.refCursor);
     }
     const result: Result = { matches, cursor: next ? this.cursor(binding, step + 1) : null };
     const receipt: Receipt = { binding, step, result, next };
     rows.push(historyRow(pk, receiptSk, 'playerHistoryCollectionReceipt', receipt));
-    const actions: TransactWriteItem[] = [...context.checks, historyStagingOpen(this.tableName, pk, this.generation), ...rows.map(Item => ({ Put: {
+    const actions: TransactWriteItem[] = [...context.checks, historyStagingOpen(this.tableName, pk, this.generation),
+      ...(cacheAction ? [cacheAction] : []), ...rows.map(Item => ({ Put: {
       TableName: this.tableName, Item, ConditionExpression: 'attribute_not_exists(pk)',
     } }))];
     // Resolve commits at most 41 fences + 25 rows + 4 cache entries + 1 receipt.

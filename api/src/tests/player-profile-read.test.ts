@@ -5,6 +5,7 @@ import { ACHIEVEMENT_RULE_VERSION, type AchievementUnlock, type PlayerAppearance
 import { emptyAccumulator } from '../achievements/evaluate.js';
 import { PlayerProfileReadService, type ProfileAccessReader } from '../data/player-profile-read.js';
 import { historyHash, historyKey, historyPartition, historyRow, type HistoryItem } from '../data/player-history-model.js';
+import { HISTORY_COVERAGE_SK, HISTORY_COVERAGE_TYPE, createHistoryCoverage, extendHistoryCoverage } from '../data/player-history-coverage.js';
 import { PlayerIdentityError, identityCondition } from '../data/player-identity.js';
 const at = '2026-10-03T01:00:00.000Z', pk = historyPartition('league', 'canonical'), prefix = `GEN#${historyHash('generation')}#`;
 const input = { leagueId: 'league', playerId: 'alias', userId: 'account', userIds: ['account', 'private@example.test'], viewerPlayerId: 'viewer' };
@@ -123,6 +124,58 @@ test('stale or disabled history returns null data, never old totals, zero progre
     assert.equal(performance.freshness.status, disabled ? 'unavailable' : 'updating');
     await assert.rejects(service.history({ ...input, cursor: 'old' }), /changed/);
   }
+});
+
+test('a proved unrelated game change preserves statistics and the original generation cursor', async () => {
+  const { client, service, publication, fences } = fixture();
+  const first = await service.history(input);
+  assert(first.cursor);
+  const scoped = extendHistoryCoverage(createHistoryCoverage('league', 'source1', publication.readinessRevision), 'source2', ['other'], 'game')!;
+  client.seed('LEAGUE#league', 'HISTORY_SOURCE', 'playerHistorySource', { version: 1, leagueId: 'league', revision: 'source2' });
+  client.seed('LEAGUE#league', HISTORY_COVERAGE_SK, HISTORY_COVERAGE_TYPE, scoped);
+  const performance = await service.performance(input);
+  assert.equal(performance.freshness.status, 'ready');
+  assert.equal(performance.freshness.revision, 'source2');
+  assert.equal(performance.career?.goals, 10);
+  assert(fences.at(-1)!.some(action => action.ConditionCheck?.Key?.sk?.S === HISTORY_COVERAGE_SK));
+  const second = await service.history({ ...input, cursor: first.cursor });
+  assert.equal(second.matches?.length, 5);
+
+  client.seed('LEAGUE#league', HISTORY_COVERAGE_SK, HISTORY_COVERAGE_TYPE, {
+    ...scoped, targets: { [historyHash('canonical')]: 1 }
+  });
+  assert.equal((await service.performance(input)).freshness.status, 'updating');
+  await assert.rejects(service.history({ ...input, cursor: first.cursor }), /changed/);
+});
+
+test('an unrelated scoped change preserves zero appearances using the current season catalogue', async () => {
+  const { client, service, publication } = fixture();
+  client.seed(pk, 'PUBLISHED', 'playerHistoryPublication', { ...publication, latest: null, seasons: [] });
+  client.seed(pk, `${prefix}STATE#career`, 'playerHistorySummary', { state: emptyAccumulator() });
+  client.seed(pk, `${prefix}META`, 'playerHistoryGeneration', { phase: 'published',
+    spec: { generation: 'generation', context: { leagueId: 'league', playerId: 'canonical' } },
+    summaryKeys: { CAREER: `${prefix}STATE#career` } });
+  client.seed('LEAGUE#league', 'HISTORY_SOURCE', 'playerHistorySource', { version: 1, leagueId: 'league', revision: 'source2' });
+  client.seed('LEAGUE#league', HISTORY_COVERAGE_SK, HISTORY_COVERAGE_TYPE,
+    extendHistoryCoverage(createHistoryCoverage('league', 'source1', publication.readinessRevision), 'source2', ['other'], 'game'));
+  const catalogue = JSON.parse(client.read('LEAGUE#league', 'PROFILE_SEASON_DEFAULT')!.data.S!);
+  assert.equal((await service.performance(input)).freshness.status, 'updating');
+  client.seed('LEAGUE#league', 'PROFILE_SEASON_DEFAULT', 'playerProfileSeasonDefault', { ...catalogue, sourceRevision: 'source2' });
+  const performance = await service.performance(input);
+  assert.equal(performance.freshness.status, 'ready');
+  assert.equal(performance.selectedSeasonId, 'winter');
+  assert.equal(performance.career?.played, 0);
+});
+
+test('a coverage change at the final read fence cannot expose an older publication', async () => {
+  const { client, service, publication, changeBeforeFence } = fixture();
+  client.seed('LEAGUE#league', 'HISTORY_SOURCE', 'playerHistorySource', { version: 1, leagueId: 'league', revision: 'source2' });
+  const ledger = extendHistoryCoverage(createHistoryCoverage('league', 'source1', publication.readinessRevision), 'source2', ['other'], 'game')!;
+  client.seed('LEAGUE#league', HISTORY_COVERAGE_SK, HISTORY_COVERAGE_TYPE, ledger);
+  changeBeforeFence(() => client.seed('LEAGUE#league', HISTORY_COVERAGE_SK, HISTORY_COVERAGE_TYPE, {
+    ...ledger, targets: { [historyHash('canonical')]: 1 }
+  }));
+  await assert.rejects(service.performance(input), (error: any) => error.code === 'player_profile_changed');
 });
 
 test('a source or publication change at final authority fence rejects the assembled response', async () => {

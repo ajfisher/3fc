@@ -66,6 +66,10 @@ Within `LEAGUE#{leagueId}`:
 | Sort key | Ownership and access |
 | --- | --- |
 | `HISTORY_SWEEP` | Coalesced directory fanout/verification checkpoint, source/readiness fences |
+| `HISTORY_GAME_SCOPE#{revision}` | Atomic predecessor proof for an ordinary finished-game mutation |
+| `HISTORY_SCOPE_SWEEP` | Bounded roster for a scoped sweep, bound to the v1 sweep ID and revision |
+| `HISTORY_COVERAGE` | Bounded proven revision order and affected canonical player and game ordinals |
+| `HISTORY_GAME_FACT#{gameDigest}` | One replaceable validated fact record per finished game for bounded direct collection |
 | `HISTORY_JOB#{playerDigest}` | Canonical player generation and pending/done/failed state |
 | `HISTORY_ACK#{revision}` | Strict receipt proving a marker satisfied by a completed sweep or scope deletion |
 | `HISTORY_COMPARE#{comparisonId}` | Resumable isolated career-summary comparison; never changes publication |

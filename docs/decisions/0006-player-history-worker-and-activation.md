@@ -32,6 +32,20 @@ conditionally initialise a missing history source. A concurrent match writer
 wins that initialization race. Finished-game changes, identity consolidation
 and requested rebuilds still advance the history source revision.
 
+Ordinary finish, goal and roster writes can prove the preceding history source
+revision in the same transaction as the unchanged v1 work marker. The worker
+can narrow a proved successor of a completed sweep to the changed finished
+game's complete canonical roster. Current roster writers add or transfer a
+player, so that roster covers the prior participants too. A roster removal
+writer must provide the removed identity or use the full sweep. The bounded
+coverage ledger records revision order and each affected player and game's most
+recent change. Readers and workers condition on that exact ledger before
+reusing earlier results. An accompanying directory change also reconciles the
+active directory so newly eligible profiles get built. Unproved predecessors,
+legacy repairs, structural writes or an exhausted ledger require a full sweep.
+Roster proof also carries the verified default-season catalogue to the new
+source revision.
+
 Collection persists immutable receipts and raw source pages, then resolves up to
 25 consecutive rows with at most four uncached identities per step. Canonical
 mapping caches bind the generation, member and full source context. Resolved
@@ -48,6 +62,15 @@ facts. A missing or contradictory roster read blocks completion. Collector
 writes also condition on the absence of a generation staging seal. This permits
 a future operator to retire the temporary rows of a verified superseded
 generation while preserving its published facts, summaries and awards.
+
+For a complete small game, read and validate all four source ranges and solve
+canonical identity before writing the collection receipt. One replaceable
+shared record per game stores the validated facts. Participants reuse the
+record at its source revision or when current coverage proves the game was
+unaffected. Receipt commits check the source and identity fences and either
+compare-and-set the shared record or check the coverage used for reuse. A
+paginated or oversized game uses the existing bounded resumable collector.
+Both paths use the same clock and goal timing validation.
 
 Each invocation advances up to eight durable steps or five seconds, retaining
 15 seconds of Lambda time for completion. A step settles before another starts.
@@ -108,6 +131,12 @@ Recovery replays persisted checkpoints; it never edits authoritative scoring
 records. Disable feature exposure and consumers to roll back, preserving source
 records, pending obligations and unlock audit history. AJ retains merge and
 production release authority.
+
+On rollback from scoped history, prepare a fresh full source revision before
+restarting a v1 worker. The v1 reader understands exact-current publications
+and does not reuse other revisions from the coverage ledger. Confirm that the
+full sweep has completed before restoring profile and achievement exposure.
+Keep the staging seal guard in place if compaction has executed.
 
 ## Evidence
 

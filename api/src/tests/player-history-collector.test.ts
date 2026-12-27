@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { BatchGetItemCommand, GetItemCommand, QueryCommand, TransactWriteItemsCommand, type TransactWriteItem } from '@aws-sdk/client-dynamodb';
 import { ResumableHistoryCollector } from '../data/player-history-collector.js';
+import { HISTORY_COVERAGE_SK, HISTORY_COVERAGE_TYPE } from '../data/player-history-coverage.js';
+import { historyGameFactsKey } from '../data/player-history-game-facts.js';
 import { HistorySource } from '../data/player-history-source.js';
-import { historyPartition, historyRow, type HistoryContext, type HistoryItem } from '../data/player-history-model.js';
+import { historyHash, historyPartition, historyRow, type HistoryContext, type HistoryItem } from '../data/player-history-model.js';
 import { historyStagingSealSk } from '../data/player-history-staging.js';
 import { identityGameSk, identityTombstoneSk } from '../data/player-identity.js';
 import { goalSk, goalAuditSk } from '../data/keys.js';
@@ -19,8 +21,8 @@ class MemoryClient {
   unprocessedRosterKeys = false;
   beforeNextCommit?: () => void;
   loseNextAcknowledgement = false; failBeforeCommit = false;
-  sourcePageLimit = 2; stagedRawPageLimit = 25;
-  seed(pk: string, sk: string, type: string, data: unknown, createdAt = at) {
+  sourcePageLimit = 2; directPageLimit = 2; stagedRawPageLimit = 25;
+  seed(pk: string, sk: string, type: string, data: unknown, createdAt = at): HistoryItem {
     const item = { ...historyRow(pk, sk, type, data), createdAt: { S: createdAt }, updatedAt: { S: createdAt } };
     this.items.set(key(item), item); return item;
   }
@@ -34,14 +36,16 @@ class MemoryClient {
     if (command instanceof BatchGetItemCommand) {
       const request = command.input.RequestItems!.table;
       assert.equal(request.ConsistentRead, true); assert(request.Keys?.length);
-      this.rosterBatchSizes.push(request.Keys.length);
-      const keys = this.unprocessedRosterKeys ? request.Keys.slice(0, -1) : request.Keys;
+      const roster = request.Keys.every(candidate => candidate.pk!.S!.startsWith('GAME#') && candidate.sk!.S!.startsWith('ROSTER#'));
+      assert(roster || request.Keys.every(candidate => candidate.pk!.S!.startsWith('PLAYER#') && candidate.sk!.S === 'IDENTITY'));
+      if (roster) this.rosterBatchSizes.push(request.Keys.length);
+      const partial = roster && this.unprocessedRosterKeys;
+      const keys = partial ? request.Keys.slice(0, -1) : request.Keys;
       const rows = keys.flatMap(candidate => {
-        assert(candidate.pk!.S!.startsWith('GAME#') && candidate.sk!.S!.startsWith('ROSTER#'));
         const item = this.items.get(key(candidate));
         return item ? [structuredClone(item)] : [];
       });
-      return { Responses: { table: rows }, UnprocessedKeys: this.unprocessedRosterKeys
+      return { Responses: { table: rows }, UnprocessedKeys: partial
         ? { table: { Keys: request.Keys.slice(-1) } } : {} };
     }
     if (command instanceof QueryCommand) {
@@ -51,7 +55,7 @@ class MemoryClient {
       const candidates = [...this.items.values()].filter(item => item.pk!.S === pk && item.sk!.S!.startsWith(prefix)
         && (!start || Buffer.compare(Buffer.from(item.sk!.S!), Buffer.from(start)) > 0))
         .sort((a, b) => Buffer.compare(Buffer.from(a.sk!.S!), Buffer.from(b.sk!.S!)));
-      const limit = pk.startsWith('GAME#') ? Math.min(input.Limit, this.sourcePageLimit)
+      const limit = pk.startsWith('GAME#') ? Math.min(input.Limit, input.Limit === 64 ? this.directPageLimit : this.sourcePageLimit)
         : prefix.endsWith('#RAW#') ? Math.min(input.Limit, this.stagedRawPageLimit) : input.Limit;
       const rows = candidates.slice(0, limit), last = rows.at(-1);
       return { Items: structuredClone(rows), ...(last && candidates.length > rows.length
@@ -138,6 +142,129 @@ const putRows = (actions: TransactWriteItem[], entity: string) => actions.flatMa
   action.Put?.Item?.entityType?.S === entity ? [action.Put.Item] : []);
 const resolveTransactions = (client: MemoryClient) => client.transactions.filter(actions =>
   putRows(actions, 'playerHistoryCollectionResolved').length > 0);
+const cacheRows = (client: MemoryClient) => [...client.items.values()].filter(item => item.entityType!.S === 'playerHistoryGameFacts');
+
+test('a complete small game shares canonical facts across players with no full-match staging', async () => {
+  const { client, context, collector } = await fixture(); client.directPageLimit = 64;
+  client.seed('PLAYER#blue', identityGameSk('game'), 'playerGameMembership', {
+    playerId: 'blue', gameId: 'game', leagueId: 'league', seasonId: 'winter', gameStartTs: at,
+  });
+  const legacy = await fixture();
+  for (const subject of [client, legacy.client]) {
+    const game = subject.read('GAME#game', 'METADATA')!, metadata = value(game);
+    metadata.thirds[0].holds = [{ pausedAt: '2026-01-01T10:05:00.000Z', resumedAt: '2026-01-01T10:06:00.000Z' }];
+    game.data = { S: JSON.stringify(metadata) };
+  }
+  const expected = await collect(legacy.collector, legacy.context);
+  const direct = await collector.readPage({ context, memberId: 'alias', cursor: null, limit: 5 });
+  assert.deepEqual(direct.matches, expected);
+  assert.equal(direct.matches[0].thirdEndsSeconds[0], 1140, 'finished third timing excludes the new clock-hold data');
+  assert.equal(direct.cursor, null);
+  assert.equal(cacheRows(client).length, 1);
+  const keys = client.transactions.flatMap(actions => actions.flatMap(action => action.Put?.Item?.entityType?.S ?? []));
+  assert.deepEqual(keys, ['playerHistoryGameFacts', 'playerHistoryCollectionReceipt']);
+  const queries = client.queryCount, before = client.transactions.length;
+  const blue = await new HistorySource(client, 'table').captureContext('league', 'blue');
+  const reused = await new ResumableHistoryCollector(client, 'table', 'blue-generation')
+    .readPage({ context: blue, memberId: 'blue', cursor: null, limit: 5 });
+  assert.deepEqual(reused, direct);
+  assert.equal(client.queryCount, queries + 1, 'only the reverse membership requires a query on cache hit');
+  assert.equal(cacheRows(client).length, 1);
+  assert.deepEqual(client.transactions.slice(before).flatMap(actions => actions.flatMap(action => action.Put?.Item?.entityType?.S ?? [])),
+    ['playerHistoryCollectionReceipt']);
+});
+
+test('a competing shared cache publication leaves no partial receipt and the retry reuses the winner', async () => {
+  const { client, context, collector } = await fixture(); client.directPageLimit = 64;
+  const request = { context, memberId: 'alias', cursor: null, limit: 5 };
+  client.beforeNextCommit = () => {
+    const winner = putRows(client.transactions.at(-1)!, 'playerHistoryGameFacts')[0];
+    assert(winner); client.items.set(key(winner), structuredClone(winner));
+  };
+  await assert.rejects(collector.readPage(request), /changed/);
+  assert.equal([...client.items.values()].filter(item => item.entityType!.S === 'playerHistoryCollectionReceipt').length, 0);
+  const queries = client.queryCount;
+  client.loseNextAcknowledgement = true;
+  await assert.rejects(collector.readPage(request), /lost acknowledgement/);
+  const replay = await collector.readPage(request);
+  assert.equal(replay.matches.length, 1);
+  assert.equal(client.queryCount, queries + 1, 'retry uses winner and lost acknowledgement replays the receipt');
+  assert.equal(cacheRows(client).length, 1);
+});
+
+test('a source change refreshes the shared entry once and an old worker cannot replace it', async () => {
+  const { client, context, collector } = await fixture(); client.directPageLimit = 64;
+  const first = await collect(collector, context);
+  assert.equal(first[0].goals[0].assistPlayerIds[0], 'blue');
+  client.seed('PLAYER#blue', 'IDENTITY', 'playerIdentity', { playerId: 'blue', rootId: 'new-blue', members: [],
+    writeVersion: 'w2', identityVersion: 2, displayName: 'blue', formerNames: [] });
+  client.seed('PLAYER#new-blue', 'IDENTITY', 'playerIdentity', { playerId: 'new-blue', rootId: 'new-blue', members: ['new-blue', 'blue'],
+    writeVersion: 'w2', identityVersion: 2, displayName: 'blue', formerNames: [] });
+  client.seed('LEAGUE#league', 'HISTORY_SOURCE', 'playerHistorySource', { leagueId: 'league', version: 1, revision: 'r2' });
+  const revised = await new HistorySource(client, 'table').captureContext('league', 'alias');
+  const updated = await collect(new ResumableHistoryCollector(client, 'table', 'new-generation'), revised);
+  assert.equal(updated[0].goals[0].assistPlayerIds[0], 'new-blue');
+  assert.equal(cacheRows(client).length, 1);
+  await assert.rejects(collect(new ResumableHistoryCollector(client, 'table', 'stale-generation'), context), /changed/);
+  const { pk, sk } = historyGameFactsKey('league', 'game');
+  assert.equal(value(client.read(pk, sk)!).facts.sourceRevision, 'r2');
+});
+
+test('scoped coverage permits unchanged game reuse and fences a late ledger update', async () => {
+  const { client, context, collector } = await fixture(); client.directPageLimit = 64;
+  const first = (await collect(collector, context))[0];
+  client.seed('LEAGUE#league', 'HISTORY_SOURCE', 'playerHistorySource', { leagueId: 'league', version: 1, revision: 'r2' });
+  const proof = { version: 1, leagueId: 'league', sourceRevision: 'r2', readinessRevision: context.readinessRevision,
+    revisions: ['r1', 'r2'], targets: { [historyHash('blue')]: 1 }, games: { [historyHash('other-game')]: 1 } };
+  const scope = client.seed('LEAGUE#league', HISTORY_COVERAGE_SK, HISTORY_COVERAGE_TYPE, proof);
+  const revised = await new HistorySource(client, 'table').captureContext('league', 'alias');
+  const queries = client.queryCount;
+  const reused = await collect(new ResumableHistoryCollector(client, 'table', 'unchanged-game'), revised);
+  assert.deepEqual(reused, [{ ...first, sourceRevision: 'r2' }]);
+  assert.equal(client.queryCount, queries + 1, 'cross-revision reuse reads only the reverse membership page');
+  assert.equal(value(cacheRows(client)[0]).facts.sourceRevision, 'r1');
+  const fence = client.transactions.at(-1)!.find(action => action.ConditionCheck?.Key?.sk?.S === HISTORY_COVERAGE_SK)?.ConditionCheck;
+  assert.deepEqual(fence?.ExpressionAttributeValues?.[':data'], scope.data);
+
+  const collectorDuringRace = new ResumableHistoryCollector(client, 'table', 'changed-coverage');
+  const before = [...client.items.values()].filter(item => item.entityType!.S === 'playerHistoryCollectionReceipt').length;
+  client.beforeNextCommit = () => client.seed('LEAGUE#league', HISTORY_COVERAGE_SK, HISTORY_COVERAGE_TYPE,
+    { ...proof, games: { [historyHash('game')]: 1 } });
+  await assert.rejects(collect(collectorDuringRace, revised), /changed/);
+  assert.equal([...client.items.values()].filter(item => item.entityType!.S === 'playerHistoryCollectionReceipt').length, before);
+  assert.equal(value(cacheRows(client)[0]).facts.sourceRevision, 'r1');
+  assert.deepEqual(await collect(collectorDuringRace, revised), reused);
+  assert.equal(cacheRows(client).length, 1);
+  assert.equal(value(cacheRows(client)[0]).facts.sourceRevision, 'r2');
+});
+
+test('the direct receipt and shared match cache respect the generation staging seal', async () => {
+  const { client, context, collector } = await fixture(); client.directPageLimit = 64;
+  client.beforeNextCommit = () => client.seed(historyPartition('league', 'root'), historyStagingSealSk('generation'), 'playerHistoryStagingSeal', {});
+  await assert.rejects(collect(collector, context), /changed/);
+  assert.equal(cacheRows(client).length, 0);
+  assert.equal([...client.items.values()].filter(item => item.entityType!.S === 'playerHistoryCollectionReceipt').length, 0);
+});
+
+test('oversized direct inputs retain the resumable path without storing an incomplete shared entry', async () => {
+  const { client, context, collector } = await fixture(); client.directPageLimit = 64;
+  for (const teamId of ['red', 'blue', 'yellow']) {
+    const row = client.read('GAME#game', `TEAM#${teamId}`)!;
+    row.data = { S: JSON.stringify({ ...value(row), padding: 'x'.repeat(90_000) }) };
+  }
+  const matches = await collect(collector, context);
+  assert.equal(matches[0].goals.length, 3);
+  assert.equal(cacheRows(client).length, 0);
+  assert.equal([...client.items.values()].filter(item => item.entityType!.S === 'playerHistoryCollectionRaw').length, 12);
+});
+
+test('a complete direct read with contradictory totals fails before any cache or staging write', async () => {
+  const { client, context, collector } = await fixture(); client.directPageLimit = 64;
+  const team = client.read('GAME#game', 'TEAM#red')!;
+  team.data = { S: JSON.stringify({ ...value(team), scored: 4 }) };
+  await assert.rejects(collect(collector, context), /Goal history and team totals disagree/);
+  assert.deepEqual(client.transactions, []);
+});
 
 async function reachResolve(client: MemoryClient, collector: ResumableHistoryCollector, context: HistoryContext) {
   let cursor: string | null = null;

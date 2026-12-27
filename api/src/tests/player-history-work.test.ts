@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { GetItemCommand, TransactWriteItemsCommand } from '@aws-sdk/client-dynamodb';
-import { historyMutationItems, historyMutationReasons, historyWorkSchema, sendHistoryTransaction, type HistoryMutationInput } from '../data/player-history-work.js';
+import { historyGameMutationItems, historyGameScopeKey, historyGameScopeSchema, historyMutationItems, historyMutationReasons,
+  historyWorkSchema, sendHistoryTransaction, type HistoryMutationInput } from '../data/player-history-work.js';
+import { historyRow } from '../data/player-history-model.js';
 
 const at = '2026-10-03T21:00:00+11:00';
+const oldRevision = '137854a2-5b50-4932-aa00-81409fb2203d';
+const rosterMutation = { leagueId: 'league', reason: 'roster-changed' as const, gameId: 'game', playerId: 'alias-root' };
+const storedSource = historyRow('LEAGUE#league', 'HISTORY_SOURCE', 'playerHistorySource',
+  { leagueId: 'league', version: 1, revision: oldRevision });
 test('source revision and durable work share one fresh token in exactly two bounded transaction actions', () => {
   const first = historyMutationItems('table', { leagueId: 'league', reason: 'goal-changed', gameId: 'opaque/game' }, at);
   const second = historyMutationItems('table', { leagueId: 'league', reason: 'goal-changed', gameId: 'opaque/game' }, at);
@@ -19,6 +25,82 @@ test('source revision and durable work share one fresh token in exactly two boun
   assert.equal(work.createdAt, '2026-10-03T10:00:00.000Z'); assert.equal(work.gameId, 'opaque/game');
   assert.notEqual(JSON.parse(second[0].Put!.Item!.data.S!).revision, sourceData.revision, 'equal timestamps cannot reuse a generation token');
   assert.equal('coverage' in sourceData, false, 'writing a dirty marker is not a coverage assertion');
+});
+
+async function scopedActions() {
+  return historyGameMutationItems({ async send(command) {
+    assert(command instanceof GetItemCommand);
+    assert.equal(command.input.ConsistentRead, true);
+    assert.deepEqual(command.input.Key, { pk: storedSource.pk, sk: storedSource.sk });
+    return { Item: storedSource };
+  } }, 'table', rosterMutation, at);
+}
+
+test('scoped source writes preserve the v1 marker and atomically link only to the asserted predecessor', async () => {
+  const [source, marker, sidecar] = (await scopedActions()).map(item => item.Put!);
+  const work = historyWorkSchema.parse(JSON.parse(marker.Item!.data.S!));
+  assert.equal(work.playerId, 'alias-root');
+  assert.deepEqual(JSON.parse(source.Item!.data.S!), { leagueId: 'league', version: 1, revision: work.revision });
+  assert.deepEqual(source.ExpressionAttributeValues, { ':previousData': storedSource.data, ':previousType': storedSource.entityType });
+  assert.equal(source.ConditionExpression, '#previousData = :previousData AND #previousType = :previousType');
+  assert.equal(sidecar.Item!.sk.S, historyGameScopeKey('league', work.revision).sk);
+  assert.equal(sidecar.Item!.entityType.S, 'playerHistoryGameScope');
+  assert.equal(sidecar.ConditionExpression, 'attribute_not_exists(pk)');
+  assert.deepEqual(historyGameScopeSchema.parse(JSON.parse(sidecar.Item!.data.S!)),
+    { version: 1, leagueId: 'league', gameId: 'game', revision: work.revision, previousRevision: oldRevision });
+});
+
+test('missing, malformed, cross-league and legacy predecessors conservatively publish v1 without a scope claim', async () => {
+  for (const Item of [undefined, { ...storedSource, data: { S: '{not json' } },
+    { ...storedSource, data: { S: JSON.stringify({ version: 1, leagueId: 'league', revision: 'legacy' }) } },
+    { ...storedSource, data: { S: JSON.stringify({ version: 1, leagueId: 'other', revision: oldRevision }) } }]) {
+    const actions = await historyGameMutationItems({ async send() { return { Item }; } }, 'table', rosterMutation, at);
+    assert.equal(actions.length, 2);
+    assert.equal(actions[0].Put!.ConditionExpression, undefined);
+    assert.equal(historyWorkSchema.parse(JSON.parse(actions[1].Put!.Item!.data.S!)).reason, 'roster-changed');
+  }
+});
+
+test('isolated predecessor cancellation falls back to broad invalidation with the same domain actions and v1 revision', async () => {
+  const actions = await scopedActions();
+  const domain = { ConditionCheck: { TableName: 'table', Key: { pk: { S: 'GAME#game' }, sk: { S: 'METADATA' } },
+    ConditionExpression: 'attribute_exists(pk)' } };
+  const initial = new TransactWriteItemsCommand({ ClientRequestToken: 'initial-operation', TransactItems: [...actions, domain] });
+  const attempts: TransactWriteItemsCommand[] = [];
+  await sendHistoryTransaction({ async send(command) {
+    assert(command instanceof TransactWriteItemsCommand);
+    attempts.push(command);
+    if (attempts.length === 1) throw Object.assign(new Error('stale league source'), { name: 'TransactionCanceledException',
+      CancellationReasons: ['ConditionalCheckFailed', 'None', 'None', 'None'].map(Code => ({ Code })) });
+    return {};
+  } }, initial, { sleep: async () => { assert.fail('resolved source race does not require a delay'); } });
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0], initial);
+  const retry = attempts[1].input;
+  assert.notEqual(retry.ClientRequestToken, initial.input.ClientRequestToken);
+  assert.equal(retry.TransactItems!.length, 3);
+  assert.equal(retry.TransactItems![0].Put!.ConditionExpression, undefined);
+  assert.deepEqual(retry.TransactItems![0].Put!.Item, actions[0].Put!.Item);
+  assert.deepEqual(retry.TransactItems!.slice(1), [actions[1], domain]);
+  assert.match(initial.input.TransactItems![0].Put!.ConditionExpression!, /previousData/);
+});
+
+test('one scoped fallback cannot hide domain cancellation, incomplete reasons or ambiguous delivery', async () => {
+  const scoped = await scopedActions();
+  const command = new TransactWriteItemsCommand({ TransactItems: scoped });
+  const errors = [
+    ...[['None', 'None', 'ConditionalCheckFailed'], ['ConditionalCheckFailed', 'ConditionalCheckFailed', 'None'],
+      ['ConditionalCheckFailed', 'None'], ['ConditionalCheckFailed', 'None', 'TransactionConflict']].map(codes =>
+      Object.assign(new Error('not a predecessor-only cancellation'), {
+        name: 'TransactionCanceledException', CancellationReasons: codes.map(Code => ({ Code })),
+      })),
+    Object.assign(new Error('unknown commit'), { name: 'TimeoutError' }),
+  ];
+  for (const error of errors) {
+    let calls = 0;
+    await assert.rejects(sendHistoryTransaction({ async send() { calls++; throw error; } }, command), value => value === error);
+    assert.equal(calls, 1);
+  }
 });
 
 test('all source-change reasons require enough identity to schedule bounded reconciliation', () => {

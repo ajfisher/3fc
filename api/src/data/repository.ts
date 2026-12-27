@@ -25,7 +25,7 @@ import { OwnerPlayerProfileService } from "./owner-player-profile.js";
 import { PlayerProfileAccess } from "./player-profile-access.js";
 import { PlayerProfileReadService } from "./player-profile-read.js";
 import { OwnedPlayerJoinService } from "./owned-player-join.js";
-import { historyMutationItems, sendHistoryTransaction } from "./player-history-work.js";
+import { historyGameMutationItems, historyMutationItems, sendHistoryTransaction } from "./player-history-work.js";
 import { IdentityReadCache } from "./identity-read-cache.js";
 import { PlayerIdentityPlanner, PlayerIdentityError, boundedIdentityTransaction,
   identityCondition, identityDirectorySk, validateIdentity, validPlayerIdentityId,
@@ -1161,6 +1161,15 @@ export class ThreeFcRepository {
     private readonly playerClaimMode: PlayerClaimMode = parsePlayerClaimMode(process.env.PLAYER_CLAIM_MODE),
     private readonly homeWriterSha = process.env.API_WRITER_SHA,
   ) { this.identities = new PlayerIdentityPlanner(client, tableName); }
+
+  private async finishedHistoryMutationItems(stored: StoredEntity<unknown>, game: Omit<GameRecord, "createdAt" | "updatedAt">,
+    now: string, options: { reason: 'goal-changed' | 'roster-changed'; playerId?: string; repairs?: boolean }): Promise<TransactWriteItem[]> {
+    const mutation = { leagueId: game.leagueId, gameId: game.gameId, seasonId: game.seasonId, reason: options.reason,
+      ...(options.playerId ? { playerId: options.playerId } : {}) };
+    if (options.repairs || !game.finishedAt || !isCompleteGameResult(game.result) || repairsFinishedHistory(stored, game, game))
+      return historyMutationItems(this.tableName, mutation, now);
+    return historyGameMutationItems(this.client, this.tableName, mutation, now);
+  }
 
   private async planPlayerMembership(game: Pick<GameRecord, "gameId" | "leagueId" | "seasonId" | "gameStartTs">,
     requestedPlayerId: string, nickname: string, now: string): Promise<{
@@ -3149,7 +3158,7 @@ export class ThreeFcRepository {
               now,
             }),
             ...this.buildTeamConditionChecks(teams, teamStatesById),
-            ...historyMutationItems(this.tableName, { leagueId: existing.leagueId, gameId: existing.gameId,
+            ...await historyGameMutationItems(this.client, this.tableName, { leagueId: existing.leagueId, gameId: existing.gameId,
               seasonId: existing.seasonId, reason: 'game-finished' }, now),
           ]),
         }),
@@ -3804,8 +3813,9 @@ export class ThreeFcRepository {
         { gameId: input.gameId, playerId: rootId }, now), ConditionExpression: "attribute_not_exists(pk) AND attribute_not_exists(sk)" } });
       if (input.teamId) actions.push({ Put: { TableName: this.tableName, Item: buildItem(gamePk(input.gameId), rosterSk(input.teamId, rootId), ENTITY_TYPE.roster,
         { gameId: input.gameId, teamId: input.teamId, playerId: rootId }, now), ConditionExpression: "attribute_not_exists(pk) AND attribute_not_exists(sk)" } });
-      if (input.teamId && game.status === 'finished') actions.push(...historyMutationItems(this.tableName,
-        { leagueId: game.leagueId, gameId: game.gameId, seasonId: game.seasonId, playerId: rootId, reason: 'roster-changed' }, now));
+      if (input.teamId && game.status === 'finished') {
+        actions.push(...await this.finishedHistoryMutationItems(gameItem, game, now, { reason: 'roster-changed', playerId: rootId }));
+      }
     }
     await sendHistoryTransaction(this.client,new TransactWriteItemsCommand({ TransactItems: boundedIdentityTransaction(actions) }),
       { retryTransactionConflicts: true });
@@ -5066,8 +5076,8 @@ export class ThreeFcRepository {
     const transactionItems: TransactWriteItem[] = [
       ...membership.actions,
       this.buildGameConditionCheck(input.gameId, gameItem),
-      ...(game.status === 'finished' ? historyMutationItems(this.tableName, { leagueId: game.leagueId,
-        gameId: game.gameId, seasonId: game.seasonId, playerId: membership.identity.root.value.playerId, reason: 'roster-changed' }, now) : []),
+      ...(game.status === 'finished' ? await this.finishedHistoryMutationItems(gameItem, game, now,
+        { reason: 'roster-changed', playerId: membership.identity.root.value.playerId }) : []),
       ...currentAssignmentsForPlayer.filter(assignment => assignment.teamId !== input.teamId).map((assignment) => ({
         Delete: {
           TableName: this.tableName,
@@ -6016,8 +6026,8 @@ export class ThreeFcRepository {
       await sendHistoryTransaction(this.client,
         new TransactWriteItemsCommand({
           TransactItems: boundedIdentityTransaction([
-            ...(game.status === 'finished' ? historyMutationItems(this.tableName,
-              { leagueId: game.leagueId, gameId: game.gameId, seasonId: game.seasonId, reason: 'goal-changed' }, now) : []),
+            ...(game.status === 'finished' ? await this.finishedHistoryMutationItems(gameItem, game, now,
+              { reason: 'goal-changed', repairs: repairsTeamHistory(teams, teamStatesById) }) : []),
             ...(updatedFinishedGame
               ? [
                   this.buildGamePutTransactionItem({
@@ -6297,8 +6307,9 @@ export class ThreeFcRepository {
       await sendHistoryTransaction(this.client,
         new TransactWriteItemsCommand({
           TransactItems: boundedIdentityTransaction([
-            ...(game.status === 'finished' && (changesHistory || repairsHistory) ? historyMutationItems(this.tableName,
-              { leagueId: game.leagueId, gameId: game.gameId, seasonId: game.seasonId, reason: 'goal-changed' }, now) : []),
+            ...(game.status === 'finished' && (changesHistory || repairsHistory) ? await this.finishedHistoryMutationItems(gameItem, game, now,
+              { reason: 'goal-changed', repairs: !changesHistory || repairsTeamHistory(teams, teamStatesById)
+                || historyGoalSignature(existing.stored.data) !== historyGoalSignature(previousGoal) }) : []),
             ...this.buildTeamPutTransactionItems(nextTeams, teamStatesById, now),
             ...(updatedFinishedGame
               ? [
@@ -6498,8 +6509,9 @@ export class ThreeFcRepository {
       await sendHistoryTransaction(this.client,
         new TransactWriteItemsCommand({
           TransactItems: boundedIdentityTransaction([
-            ...(game.status === 'finished' ? historyMutationItems(this.tableName,
-              { leagueId: game.leagueId, gameId: game.gameId, seasonId: game.seasonId, reason: 'goal-changed' }, now) : []),
+            ...(game.status === 'finished' ? await this.finishedHistoryMutationItems(gameItem, game, now,
+              { reason: 'goal-changed', repairs: repairsTeamHistory(teams, teamStatesById)
+                || historyGoalSignature(existing.stored.data) !== historyGoalSignature(existing.goal) }) : []),
             ...this.buildTeamPutTransactionItems(nextTeams, teamStatesById, now),
             ...(updatedFinishedGame
               ? [
