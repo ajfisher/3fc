@@ -241,9 +241,12 @@ export function renderSetupHomePage(apiBaseUrl: string): string {
 </html>`;
 }
 
-function renderPlayerInvitationPanel(): string {
-  return `    <section id="player-invitation-panel" data-ui="disclosure-panel" aria-labelledby="player-invitation-title" hidden>
-      <h3 id="player-invitation-title" tabindex="-1">Invite to link profile</h3>
+function renderPlayerInvitationDialog(): string {
+  return `<dialog id="player-invitation-panel" aria-labelledby="player-invitation-title">
+      <header>
+        <h2 id="player-invitation-title" tabindex="-1" autofocus>Invite to link profile</h2>
+        ${renderButton("Close", "ghost", { type: "button", id: "player-invitation-close" })}
+      </header>
       <p id="player-invitation-status" role="status" aria-live="polite" hidden></p>
       <form data-ui="auth-form" id="player-invitation-email-form" hidden>
         <div data-ui="field">
@@ -252,8 +255,8 @@ function renderPlayerInvitationPanel(): string {
           <p data-ui="field-hint" id="player-invitation-email-hint">Use the player’s usual 3FC sign-in address if they have one.</p>
         </div>
         <div data-ui="button-row">
-          <button data-ui="button-primary" type="submit" id="player-invitation-email-send">Send invitation</button>
-          <button data-ui="button-secondary" type="submit" id="player-invitation-email-replace" hidden>Replace email invitation</button>
+          ${renderButton("Send invitation", "primary", { type: "submit", id: "player-invitation-email-send" })}
+          ${renderButton("Replace email invitation", "secondary", { type: "submit", id: "player-invitation-email-replace", hidden: "" })}
         </div>
       </form>
       <p>Anyone with this link can link this player to their account. Share it privately.</p>
@@ -262,15 +265,16 @@ function renderPlayerInvitationPanel(): string {
         <input data-ui="input" id="player-invitation-link" type="text" readonly autocomplete="off" />
       </div>
       <div data-ui="button-row">
-        <button data-ui="button-primary" type="button" id="player-invitation-copy" hidden>Copy link</button>
-        <button data-ui="button-secondary" type="button" id="player-invitation-show-qr" aria-controls="player-invitation-qr" aria-expanded="false" hidden disabled>Show QR code</button>
-        <button data-ui="button-secondary" type="button" id="player-invitation-self" hidden disabled>Link to my account</button>
-        <button data-ui="button-secondary" type="button" id="player-invitation-create">Create private link</button>
-        <button data-ui="button-secondary" type="button" id="player-invitation-revoke" hidden>Revoke link</button>
-        <button data-ui="button-ghost" type="button" id="player-invitation-close">Close</button>
+        ${renderButton("Copy link", "secondary", { type: "button", id: "player-invitation-copy", hidden: "" })}
+        ${renderButton("Show QR code", "secondary", {
+          type: "button", id: "player-invitation-show-qr", "aria-controls": "player-invitation-qr", "aria-expanded": "false", hidden: "", disabled: "",
+        })}
+        ${renderButton("Link to my account", "secondary", { type: "button", id: "player-invitation-self", hidden: "", disabled: "" })}
+        ${renderButton("Create private link", "secondary", { type: "button", id: "player-invitation-create" })}
+        ${renderButton("Revoke link", "danger", { type: "button", id: "player-invitation-revoke", hidden: "" })}
       </div>
-      <div id="player-invitation-qr" data-ui="join-qr" style="max-inline-size: 15rem" hidden></div>
-    </section>`;
+      <div id="player-invitation-qr" data-ui="join-qr" hidden></div>
+    </dialog>`;
 }
 
 export function renderLeaguePage(apiBaseUrl: string, leagueId: string): string {
@@ -431,7 +435,6 @@ export function renderLeaguePage(apiBaseUrl: string, leagueId: string): string {
           <p id="league-player-status" data-ui="status-note" role="status" aria-live="polite" hidden></p>
           <div id="league-player-combine-host"></div>
           <ul id="league-player-list" data-ui="directory-list" aria-label="League players"></ul>
-          ${renderPlayerInvitationPanel()}
           ${renderButton("Load more players", "secondary", { type: "button", id: "league-player-more", hidden: "" })}
           <div data-ui="button-row">${renderButton("Create new player", "secondary", { type: "button", id: "league-player-create-toggle", "data-management-only": "", hidden: "", disabled: "", "aria-expanded": "false", "aria-controls": "league-player-create-region" })}</div>
           <section id="league-player-create-region" data-ui="disclosure-panel" hidden>
@@ -452,6 +455,7 @@ export function renderLeaguePage(apiBaseUrl: string, leagueId: string): string {
           </section>
           <p data-ui="status-note" id="organiser-invite-email-status" role="status" aria-live="polite" hidden></p>
         </section>
+        ${renderPlayerInvitationDialog()}
       </section>
     </main>
     ${renderSetupScriptTag()}
@@ -968,7 +972,7 @@ export function renderPlayerLinkPage(apiBaseUrl: string): string {
         <h1>Link your player profile</h1>
         <div id="player-link-details" hidden>
           <h2 id="player-link-name"></h2>
-          <p id="player-link-league"></p>
+          <p>League: <strong id="player-link-league"></strong></p>
           <p>Link to <strong id="player-link-account"></strong></p>
         </div>
         <p id="player-link-status" role="status" aria-live="polite" hidden></p>
@@ -977,14 +981,16 @@ export function renderPlayerLinkPage(apiBaseUrl: string): string {
             <label for="player-link-email">Email address</label>
             <input data-ui="input" id="player-link-email" type="email" autocomplete="email" maxlength="254" required />
           </div>
-          <button data-ui="button-primary" type="submit">Email me a sign-in link</button>
-          <button data-ui="button-ghost" id="player-link-keep-account" type="button" hidden>Back to current account</button>
+          <div data-ui="button-row">
+            ${renderButton("Email me a sign-in link", "primary", { type: "submit" })}
+            ${renderButton("Back to current account", "ghost", { type: "button", id: "player-link-keep-account", hidden: "" })}
+          </div>
         </form>
         <div data-ui="button-row">
-          <button type="button" data-ui="button-primary" id="player-link-confirm" hidden>Link this player to my account</button>
-          <button type="button" data-ui="button-secondary" id="player-link-retry" hidden>Check link again</button>
-          <a data-ui="button-primary" id="player-link-signin" href="/sign-in" hidden>Sign in to continue</a>
-          <button type="button" data-ui="button-secondary" id="player-link-switch-account" hidden>Use a different account</button>
+          ${renderButton("Link this player to my account", "primary", { type: "button", id: "player-link-confirm", hidden: "" })}
+          ${renderButton("Check link again", "secondary", { type: "button", id: "player-link-retry", hidden: "" })}
+          <a data-ui="button" data-variant="primary" id="player-link-signin" href="/sign-in" hidden>Sign in to continue</a>
+          ${renderButton("Use a different account", "secondary", { type: "button", id: "player-link-switch-account", hidden: "" })}
         </div>
       </section>
     </main>
@@ -1253,7 +1259,6 @@ export function renderGamePage(apiBaseUrl: string, input: GameContextPageInput):
         </div>
       </form>
     </div>
-    ${renderPlayerInvitationPanel()}
     <p id="roster-retry-status" data-ui="status-note" role="status" hidden></p>
     ${renderButton("Retry loading players", "secondary", { type: "button", id: "roster-retry", hidden: "" })}
     <div data-ui="roster-workspace" data-testid="roster-workspace">
@@ -1452,6 +1457,7 @@ export function renderGamePage(apiBaseUrl: string, input: GameContextPageInput):
             ${finalPanel}
           </section>
         </section>
+        ${renderPlayerInvitationDialog()}
         <dialog id="end-third-dialog" aria-labelledby="end-third-title" aria-describedby="end-third-note">
           <h2 id="end-third-title">End third?</h2>
           <p id="end-third-note">This third can’t be restarted.</p>
