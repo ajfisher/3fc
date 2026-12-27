@@ -3,19 +3,28 @@
 ## Presentation and actors
 
 Score keeps the last confirmed totals and server-owned clock visible in a
-compact header. A stale or pending read is labelled. Narrow or short windows
-allow the header to scroll to leave controls accessible. The match log initially
-shows three events. Third history lives in Overview. Results owns the final
-outcome, contributions and full match log.
+compact header. Scrolling past the tabs reduces the pinned header height until
+the tabs unpin. A short visual viewport lets the score scroll out of the way.
+Routine goal saves are announced without moving the page. The clock reports
+phase changes. A stale or pending read is labelled. The match log initially
+shows three events. Each goal has an actions menu for edits and confirmed
+deletion. Third history lives in Overview. FT means the playing time has ended.
+The ref still confirms Finish game. Results uses the same team totals and a
+contribution table keyed by player ID. The selected Goals or Assists sort stays
+local to this game view across refreshes. Own goals have a separate column only
+when present. At high zoom the table scrolls horizontally within Results.
+The full match log stays available below it.
 
 Add goal opens a native form. Select the scoring team, who they scored against,
 then the scorer. The named buttons use the existing roster and exact player IDs.
 Own goals require only the conceding team. A–Z assists span every team and
 preserve the original order on unchanged edits. Switching destinations keeps the
 draft. End third is blocked during entry and a remote third change requires
-cancelling that draft. An explicit final confirmation opens Results. The site
-uses the same profile, achievement and history flags as the API to describe
-asynchronous processing only where enabled.
+cancelling that draft. End third opens an in-app dialog bound to the current
+third and clock version. A change to either invalidates the confirmation.
+An explicit final confirmation opens Results. The finish
+action names achievements only when enabled. Results shows the outcome directly
+and retains recovery messages if the finish or subsequent read is uncertain.
 
 Existing league-scoped scorers and organisers may score unfinished games.
 Finished corrections still require an organiser and explicit correction entry.
@@ -25,8 +34,11 @@ check the current capability; backend authorization remains authoritative.
 ## Goal mutation ownership
 
 One unresolved operation owns its kind, method, path, serialized body,
-idempotency key and event identity. Undo additionally captures the expected
-latest event. A retry cannot use edited fields, a new event, a newer last goal
+idempotency key and event identity. Deleting the newest goal uses
+the guarded undo endpoint with the expected event ID. Deleting an older goal
+addresses that exact event. A legacy ID with surrounding whitespace also uses
+the exact event endpoint because the undo contract trims its input. A target
+that neither request can represent exactly is read-only. A retry cannot use edited fields, a new event, a newer last goal
 or a fresh key. Pending and uncertain operations block competing goal and clock
 writes; read-only navigation remains available. There is no automatic retry.
 
