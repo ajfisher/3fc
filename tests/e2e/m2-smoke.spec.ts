@@ -617,6 +617,8 @@ async function createAndAssignPlayer(
   await page.locator("#player-nickname").fill(nickname);
   await page.getByTestId("quick-create-player").click();
 
+  await page.locator('[data-action="cancel-player-create"]').click();
+  await page.locator("#assign-players").click();
   const playerCard = page.locator('[data-ui="roster-player"]').filter({ hasText: nickname }).first();
   await expect(playerCard).toBeVisible();
 
@@ -627,6 +629,7 @@ async function createAndAssignPlayer(
   onCreatedPlayerId(playerId);
 
   await playerCard.locator(`[data-action="assign-player"][data-team-id="${teamId}"]`).click();
+  await page.locator("#assignment-done").click();
   await expect(page.locator(`[data-ui="roster-team"][data-team-id="${teamId}"]`)).toContainText(nickname);
 
   return playerId;
@@ -1118,7 +1121,9 @@ test.describe("M2 local-stack smoke", () => {
       await page.locator('[data-action="edit-finished-teams"]').click();
       await openNewPlayerForm(page);
       await expect(page.getByTestId("quick-create-player")).toBeEnabled();
-      await expectAllEnabled(page.locator('[data-action="assign-player"]'));
+      await page.locator('[data-action="cancel-new-player"]').click();
+      await page.locator('[data-action="cancel-player-create"]').click();
+      await expectAllEnabled(page.locator('[data-action="toggle-transfer"]'));
       await selectGameMode(page, "final");
       await page.locator('[data-action="correct-finished-result"]').click();
       await expect(page.getByTestId("game-mode-run")).toBeVisible();

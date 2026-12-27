@@ -3385,6 +3385,22 @@
     let rosterAssignments = [];
     let existingPlayerAttempt = null;
     let openTransferPlayerId = null;
+    let allocation = null;
+    const assignPlayers = document.getElementById("assign-players");
+    const assignmentDone = document.getElementById("assignment-done");
+    const modePositions = new Map();
+    const gameNav = root.querySelector('[data-ui="game-mode-nav"]');
+    const assignmentBar = document.getElementById("assignment-bar");
+    if (window.ResizeObserver) {
+      const resize = new ResizeObserver(() => {
+        root.style.setProperty("--nav-height", gameNav.offsetHeight + "px");
+        root.style.setProperty("--allocation-height", assignmentBar.offsetHeight + "px");
+      });
+      resize.observe(gameNav);
+      resize.observe(assignmentBar);
+    }
+    const gameNavTop = () => root.querySelector('[data-ui="game-mode-panels"]').getBoundingClientRect().top
+      + window.scrollY - gameNav.offsetHeight - 10;
     let scoreboardTeams = [];
     let scoreboardState = "loading";
     let goalTimeline = [];
@@ -3576,6 +3592,9 @@
       }
       if (mode === "run" && !canScoreGame()) mode = isGameFinished() ? "final" : "structure";
       if (mode === "final" && !isGameFinished()) mode = canScoreGame() && buildTimerState(currentGame)?.status === "complete" ? "run" : "structure";
+      if (previousMode && previousMode !== mode && options.focusPanel) {
+        modePositions.set(previousMode, Math.max(0, window.scrollY - gameNavTop()));
+      }
       if (previousMode !== mode && statusElement?.getAttribute("data-state") === "success" && (!errorElement || errorElement.hidden)) setStatus("");
       const hashes = { structure: "overview", players: "teams", run: "score", final: "results" };
       if (options.history !== false) {
@@ -3619,7 +3638,7 @@
         const panel = gameModePanels.find((candidate) => candidate.getAttribute("data-game-mode") === mode);
         if (panel instanceof HTMLElement) {
           panel.focus({ preventScroll: true });
-          panel.scrollIntoView?.({ block: "start" });
+          if (gameNav.offsetHeight) window.scrollTo(0, gameNavTop() + (modePositions.get(mode) ?? 0));
         }
       }
     }
@@ -3659,10 +3678,35 @@
       return "structure";
     }
 
+    let rosterHistoryDeferred = false;
+    function restoreRosterTask() {
+      rosterHistoryDeferred = false;
+      if (gameModeFromHash() !== "players" || !root.isConnected) return;
+      if (rosterMutationPending || playerCreatePending) {
+        rosterHistoryDeferred = true;
+        return;
+      }
+      const task = window.history.state?.rosterTask;
+      if (allocation && task !== "assign") endAllocation();
+      if (!playerCreateRegion.hidden && (!task || task === "assign")) setDisclosureState(playerCreateToggle, playerCreateRegion, false);
+      if (task === "assign" && !allocation && !assignPlayers.hidden) assignPlayers.click();
+      if ((task === "search" || task === "create") && playerCreateRegion.hidden && !playerCreateToggle.hidden) playerCreateToggle.click();
+      if (task === "search" && !playerCreateRegion.hidden && !creationForm.hidden) {
+        if (playerCreateAttempt) {
+          returnToSearch();
+          renderPicker();
+          newPlayerToggle.focus();
+        } else cancelNewPlayer();
+      }
+      if (task === "create" && creationForm.hidden && !playerCreateRegion.hidden) newPlayerToggle.click();
+    }
     const handleGameHistory = () => {
-      if (lastHandledGameHash === window.location.hash || !currentGame) return;
-      manualGameModeSelected = true;
-      setGameMode(gameModeFromHash() ?? (isGameFinished() ? "final" : "structure"), { history: "replace", focusPanel: true });
+      if (!currentGame) return;
+      if (lastHandledGameHash !== window.location.hash) {
+        manualGameModeSelected = true;
+        setGameMode(gameModeFromHash() ?? (isGameFinished() ? "final" : "structure"), { history: "replace", focusPanel: true });
+      }
+      restoreRosterTask();
     };
     window.addEventListener("popstate", handleGameHistory);
     window.addEventListener("hashchange", handleGameHistory);
@@ -5397,9 +5441,7 @@
       const trigger = [...root.querySelectorAll('button[data-action="toggle-transfer"]')].find(
         (candidate) => candidate.getAttribute("data-player-id") === playerId,
       );
-      if (trigger instanceof HTMLButtonElement) {
-        trigger.focus();
-      }
+      if (trigger instanceof HTMLButtonElement) trigger.focus({ preventScroll: true });
     }
 
     function transferControl(playerId, currentTeamId) {
@@ -5487,13 +5529,28 @@
       const section = playerPoolElement.closest('[data-ui="player-pool"]');
       if (section instanceof HTMLElement) section.hidden = !isLeagueOperator();
       if (!isLeagueOperator()) {
+        allocation = null;
+        assignPlayers.hidden = assignmentBar.hidden = true;
         patchReadOnlyMarkup(playerPoolElement, "");
         return;
       }
       const candidates = new Map((rosterUnassignedPlayers ?? rosterPlayers).map((player) => [player.playerId, player]));
       for (const player of pendingCreatedPlayers.values()) candidates.set(player.playerId, player);
-      const players = [...candidates.values()].filter((player) => !assignmentByPlayerId(player.playerId))
+      let players = [...candidates.values()].filter((player) => !assignmentByPlayerId(player.playerId))
         .sort((left, right) => left.nickname.localeCompare(right.nickname) || left.playerId.localeCompare(right.playerId));
+      if (!canManageRoster()) allocation = null;
+      assignPlayers.hidden = !canManageRoster() || !players.length;
+      assignPlayers.disabled = finishedRosterControlsLocked() || rosterMutationPending || playerCreatePending;
+      assignPlayers.textContent = `Assign ${players.length} player${players.length === 1 ? "" : "s"}`;
+      assignmentBar.hidden = !allocation;
+      assignmentDone.disabled = rosterMutationPending;
+      if (allocation) {
+        // Keep the order the organiser saw. Never replace a tapped row with the next arrival.
+        for (const player of players) allocation.add(player.playerId);
+        players = [...allocation].map(id => assignmentByPlayerId(id) ? playerById(id) : candidates.get(id)).filter(Boolean);
+        document.getElementById("team-counts").innerHTML = rosterTeams.map(team =>
+          `<span${teamSwatchStyle(team)}><span data-ui="team-swatch"></span>${escapeHtml(team.name)} <b>${rosterAssignments.filter(a => a.teamId === team.teamId).length}</b></span>`).join("");
+      }
       const limitedNote = rosterUnassignedPlayers === null && rosterDataLoaded
         ? '<p data-ui="empty-note">The full Unassigned list is unavailable. Retry loading players to check the latest list.</p>' : "";
       if (players.length === 0) {
@@ -5511,11 +5568,9 @@
           return `<article data-ui="roster-player" ${playerIdentityAttribute(player.playerId)}>
             <div data-ui="player-row">
               ${renderRosterIdentity(player)}
-              <div data-ui="player-actions">${playerAccessPanel(player)}</div>
+              ${allocation ? "" : `<div data-ui="player-actions">${playerAccessPanel(player)}</div>`}
             </div>
-            <div data-ui="row-action-buttons">
-              ${canManageRoster() ? assignmentButtons(player.playerId, assignment?.teamId ?? null) : ""}
-            </div>
+            ${allocation ? `<div data-ui="row-action-buttons">${assignmentButtons(player.playerId, assignment?.teamId)}</div>` : ""}
           </article>`;
         })
         .join("") + limitedNote);
@@ -5563,14 +5618,22 @@
     }
 
     function renderRosterSetup() {
+      if (!root.isConnected) return;
+      if (rosterHistoryDeferred && !rosterMutationPending && !playerCreatePending) {
+        rosterHistoryDeferred = false;
+        queueMicrotask(restoreRosterTask);
+      }
       syncGameCapabilities();
       const retry = document.getElementById("roster-retry");
       if (retry) {
         const failed = playerDetailsState === "unavailable" || (playerDetailsState !== "loading" && rosterUnassignedPlayers === null);
         // Public polling can discover a new player without private enrichment.
         // Keep an explicit recovery path without giving other roles admin reads.
-        retry.hidden = !isLeagueOperator() || !(failed || currentLeagueRole === "admin");
+        retry.hidden = !isLeagueOperator() || !(failed || (currentLeagueRole === "admin" && !allocation && playerCreateRegion.hidden));
         retry.textContent = failed ? "Retry loading players" : "Refresh player details";
+      }
+      if (!canManageRoster() && !playerCreateRegion.hidden) {
+        setDisclosureState(playerCreateToggle, playerCreateRegion, false, { restoreFocus: false });
       }
       const focus = captureRosterFocus();
       const active = document.activeElement;
@@ -5580,12 +5643,20 @@
       }
       if (quickCreatePlayerButton instanceof HTMLButtonElement) {
         quickCreatePlayerButton.disabled = rosterLocked || playerCreatePending || rosterMutationPending;
+        const label = playerCreateAttempt?.uncertain ? "Retry adding" : "Create and add";
+        quickCreatePlayerButton.setAttribute("aria-label", label);
+        quickCreatePlayerButton.querySelector('[data-ui="button-text"]').textContent = label;
       }
       if (playerNicknameInput instanceof HTMLInputElement) {
         playerNicknameInput.disabled = rosterLocked;
       }
       renderPlayerPool();
-      renderRosterTeams();
+      root.querySelector('[data-ui="roster-actions"]').hidden = !!allocation || !playerCreateRegion.hidden;
+      root.querySelector('[data-ui="roster-workspace"]').hidden = !playerCreateRegion.hidden;
+      root.querySelector('[data-ui="roster-board"]').hidden = !!allocation;
+      document.getElementById("player-pool-title").hidden = !!allocation;
+      if (allocation) rosterTeamsElement.replaceChildren();
+      else renderRosterTeams();
       syncGameModeState();
       if (openActionMenu && (playerPoolElement?.contains(openActionMenu.menu) || rosterTeamsElement?.contains(openActionMenu.menu))) {
         // Older browsers may close a native popover when its row moves. Keep
@@ -5931,10 +6002,69 @@
     const pickerMore = document.getElementById("game-player-picker-more");
     const pickerRetry = document.getElementById("game-player-picker-retry");
     const newPlayerToggle = document.getElementById("game-player-new-toggle");
+    const creationForm = document.getElementById("player-create-form");
+    const searchTask = document.getElementById("player-search-task");
+    let searchPosition = 0, prefilledName = "";
+    function enterRosterTask(rosterTask) {
+      if (gameNav.offsetHeight && gameModeFromHash() === "players" && window.history.state?.rosterTask !== rosterTask) {
+        window.history.pushState({ rosterTask }, "");
+      }
+    }
+    function leaveRosterTask(task) {
+      if (window.history.state?.rosterTask === task && gameModeFromHash() === "players") window.history.back();
+    }
+    function returnToSearch() {
+      nameSuggestions.clear();
+      creationForm.hidden = true;
+      searchTask.hidden = false;
+      newPlayerToggle.setAttribute("aria-expanded", "false");
+    }
+    function cancelNewPlayer() {
+      if (playerCreateAttempt || playerCreatePending) {
+        setDisclosureState(playerCreateToggle, playerCreateRegion, false);
+        return;
+      }
+      leaveRosterTask("create");
+      returnToSearch();
+      if (playerNicknameInput.value === prefilledName) playerNicknameInput.value = "";
+      setFieldMessage("player-nickname");
+      newPlayerToggle.focus({ preventScroll: true });
+      if (searchPosition) window.scrollTo(0, searchPosition);
+    }
+    creationForm.addEventListener("keydown", event => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        cancelNewPlayer();
+      }
+    });
+    creationForm.querySelector('[data-action="cancel-new-player"]').addEventListener("click", cancelNewPlayer);
+    assignPlayers.addEventListener("click", () => {
+      if (assignPlayers.disabled || !canManageRoster() || !playerCreateRegion.hidden) return;
+      closeActionMenu();
+      openTransferPlayerId = null;
+      enterRosterTask("assign");
+      allocation = new Set();
+      renderRosterSetup();
+      assignmentDone.focus();
+      if (gameNav.offsetHeight) window.scrollTo(0, gameNavTop());
+    });
+    function endAllocation() {
+      if (rosterMutationPending || !allocation) return;
+      leaveRosterTask("assign");
+      allocation = null;
+      renderRosterSetup();
+      (assignPlayers.hidden ? playerCreateToggle : assignPlayers).focus();
+    }
+    assignmentDone.addEventListener("click", endAllocation);
+    document.getElementById("game-mode-players").addEventListener("keydown", event => {
+      if (event.key === "Escape" && allocation) endAllocation();
+    });
     const nameSuggestions = attachPlayerNameSuggestions({ input: playerNicknameInput, panel: document.getElementById("game-player-name-matches"),
       leagueId: () => currentLeagueId, canRead: () => canManageRoster() && !refreshAccountLocked && !playerCreatePending && !playerCreateAttempt && !existingPlayerAttempt && !signOutPending && !signOutUnconfirmed,
       useExisting: nickname => {
-        document.getElementById("player-create-form").hidden = true; newPlayerToggle.setAttribute("aria-expanded", "false");
+        leaveRosterTask("create");
+        returnToSearch();
         pickerScope.value = "league"; pickerSearch.value = nickname; pickerSearch.focus(); void loadPicker();
       } });
     let pickerCursor = null, pickerVersion = 0, pickerQuery = "", pickerSeason = "", pickerLoading = false;
@@ -5959,7 +6089,7 @@
         button.setAttribute("data-variant", "secondary"); button.setAttribute("data-action", "add-existing-player");
         button.setAttribute("data-player-id", player.playerId);
         button.disabled = locked || pickerLoading || player.inGame || Boolean(existingPlayerAttempt && existingPlayerAttempt.playerId !== player.playerId);
-        button.textContent = player.inGame ? "Already in game" : existingPlayerAttempt?.playerId === player.playerId ? "Retry adding" : "Add";
+        button.textContent = player.added ? "Added" : player.inGame ? "Already in game" : existingPlayerAttempt?.playerId === player.playerId ? "Retry adding" : "Add";
         button.setAttribute("aria-label", `${button.textContent} ${player.nickname}`); heading.append(button); row.append(heading);
         const context = document.createElement("p");
         context.id = `game-player-picker-context-${pickerList.children.length}`;
@@ -5972,7 +6102,8 @@
       pickerScope.disabled = locked || Boolean(existingPlayerAttempt);
       pickerMore.disabled = locked || pickerLoading || Boolean(existingPlayerAttempt);
       pickerRetry.disabled = locked || pickerLoading || Boolean(existingPlayerAttempt);
-      newPlayerToggle.disabled = locked || Boolean(existingPlayerAttempt);
+      newPlayerToggle.disabled = (locked && !playerCreateAttempt?.uncertain) || Boolean(existingPlayerAttempt) || !canManageRoster() || refreshWriteLocked;
+      newPlayerToggle.textContent = playerCreateAttempt?.uncertain ? "Review pending addition" : "Create player";
       if (focusedPlayerId) [...pickerList.querySelectorAll("button")].find(button => button.getAttribute("data-player-id") === focusedPlayerId && !button.disabled)?.focus({ preventScroll: true });
     }
     function cancelPickerRead({ clear = true } = {}) {
@@ -6050,16 +6181,28 @@
     pickerScope?.addEventListener("change", () => schedulePickerSearch(true));
     pickerMore?.addEventListener("click", () => { void loadPicker(true); });
     pickerRetry?.addEventListener("click", () => { if (!pickerRetry.disabled) void loadPicker(pickerRetryAppend, pickerRetry); });
-    playerCreateRegion?.addEventListener("disclosurechange", event => { if (!event.detail.open) cancelPickerRead(); });
+    playerCreateRegion?.addEventListener("disclosurechange", event => {
+      if (!event.detail.open) {
+        cancelPickerRead();
+        if (!playerCreateAttempt) returnToSearch();
+        leaveRosterTask("search");
+      }
+      renderRosterSetup();
+    });
     newPlayerToggle?.addEventListener("click", () => {
       if (newPlayerToggle.disabled || existingPlayerAttempt) return;
-      const form = document.getElementById("player-create-form");
-      const open = form.hidden; form.hidden = !open; newPlayerToggle.setAttribute("aria-expanded", String(open));
-      if (open) {
-        if (!playerNicknameInput.value) playerNicknameInput.value = pickerSearch.value.trim();
-        playerNicknameInput.focus();
-        void nameSuggestions.check();
+      enterRosterTask("create");
+      searchPosition = window.scrollY;
+      creationForm.hidden = false;
+      searchTask.hidden = true;
+      newPlayerToggle.setAttribute("aria-expanded", "true");
+      if (playerCreateAttempt) {
+        quickCreatePlayerButton.focus();
+        return;
       }
+      if (!playerNicknameInput.value) playerNicknameInput.value = prefilledName = pickerSearch.value.trim();
+      playerNicknameInput.focus();
+      void nameSuggestions.check();
     });
     pickerList?.addEventListener("click", async event => {
       const button = event.target instanceof Element ? event.target.closest('[data-action="add-existing-player"]') : null;
@@ -6081,7 +6224,7 @@
         if (!usableEntityId(response.registration?.playerId) || typeof response.registration.alreadyInGame !== "boolean") throw new Error("Unconfirmed registration");
         committed = true;
         const player = { playerId: response.registration.playerId, nickname: existingPlayerAttempt.nickname };
-        existingPlayerAttempt = null; selected.inGame = true;
+        existingPlayerAttempt = null; selected.inGame = true; selected.added = !response.registration.alreadyInGame;
         if (refreshAccountLocked || authorityAtDispatch !== authorityRevision) return;
         pendingCreatedPlayers.set(player.playerId, player); knownRosterPlayers.set(player.playerId, player);
         ++playersReadVersion;
@@ -6097,7 +6240,16 @@
         }
       } finally {
         rosterMutationPending = false; renderRosterSetup(); renderPicker();
-        if (finishFocus() && !playerCreateRegion.hidden) { pickerStatus.tabIndex = -1; pickerStatus.focus(); }
+        if (finishFocus() && !playerCreateRegion.hidden) {
+          if (existingPlayerAttempt) pickerList.querySelector("button:enabled")?.focus();
+          else if (pickerSearch.getBoundingClientRect().top >= gameNav.getBoundingClientRect().bottom) {
+            pickerSearch.focus({ preventScroll: true });
+            pickerSearch.select();
+          } else {
+            const row = [...pickerList.children].find(item => item.getAttribute("data-player-id") === selected.playerId);
+            row?.querySelector("a")?.focus({ preventScroll: true });
+          }
+        }
       }
     });
     const playerInvitation = initPlayerInvitation({
@@ -6124,7 +6276,14 @@
     }
     attachDisclosure(gameEditToggle, gameEditRegion);
     attachDisclosure(playerCreateToggle, playerCreateRegion, { onOpen: () => {
-      if (!existingPlayerAttempt && !playerCreateAttempt) schedulePickerSearch(true);
+      if (window.history.state?.rosterTask !== "create") enterRosterTask("search");
+      if (playerCreateAttempt) {
+        creationForm.hidden = false;
+        searchTask.hidden = true;
+      } else if (!existingPlayerAttempt) {
+        returnToSearch();
+        schedulePickerSearch(true);
+      }
       if (existingPlayerAttempt) pickerList.querySelector('[data-action="add-existing-player"]:not(:disabled)')?.focus();
       else if (playerCreateAttempt) quickCreatePlayerButton.focus();
       else pickerSearch.focus();
@@ -6486,6 +6645,7 @@
       });
 
       playerNicknameInput.addEventListener("input", () => {
+        prefilledName = "";
         ++playerNicknameGeneration;
         setFieldMessage("player-nickname");
       });
@@ -6555,7 +6715,13 @@
           playerCreatePending = false;
           quickCreatePlayerButton.disabled = finishedRosterControlsLocked() || rosterMutationPending;
           renderRosterSetup();
-          if (finishFocus() && !playerNicknameInput.disabled) playerNicknameInput.focus();
+          const ownsFocus = finishFocus();
+          if (committed && !playerNicknameInput.value && !playerCreateRegion.hidden) {
+            leaveRosterTask("create");
+            returnToSearch();
+            schedulePickerSearch(true);
+            if (ownsFocus) { pickerSearch.focus(); pickerSearch.select(); }
+          } else if (ownsFocus && !playerNicknameInput.disabled) playerNicknameInput.focus();
         }
       });
 
@@ -6678,12 +6844,16 @@
           return;
         }
 
+        if (assignmentByPlayerId(playerId)?.teamId === teamId) return;
+        if (target.getAttribute("data-context") === "assign" && !allocation?.has(playerId)) return;
         const originalFocus = captureRosterFocus();
         const finishFocus = trackInteractionFocus(target.closest('[data-player-id]'));
         rosterMutationPending = true;
         ++rosterReadVersion;
         target.disabled = true;
-        const isTransferAssignment = target.closest('[data-ui="transfer-menu"]') !== null;
+        const source = target.closest('[data-ui="roster-member"]');
+        const isTransferAssignment = !!source;
+        const neighbour = source?.nextElementSibling ?? source?.previousElementSibling;
         renderRosterSetup();
         clearError();
         const feedback = beginGameFeedback("Assigning player…");
@@ -6714,7 +6884,10 @@
           const ownsFocus = finishFocus();
           renderRosterSetup();
           if (ownsFocus && refreshWriteLocked) refreshRetry?.focus();
-          else if (ownsFocus) restoreRosterFocus(originalFocus);
+          else if (ownsFocus && allocation) {
+            errorElement.tabIndex = -1;
+            errorElement.focus();
+          } else if (ownsFocus) restoreRosterFocus(originalFocus);
           return;
         }
 
@@ -6742,7 +6915,14 @@
         const ownsFocus = finishFocus();
         renderRosterSetup();
         renderLiveScoring();
-        if (ownsFocus) focusTransferTrigger(playerId);
+        if (ownsFocus && allocation) restoreRosterFocus(originalFocus);
+        else if (ownsFocus) {
+          const nearby = neighbour?.querySelector('[data-action="toggle-transfer"]');
+          const moved = [...rosterTeamsElement.querySelectorAll('[data-action="toggle-transfer"]')]
+            .find(button => button.getAttribute("data-player-id") === playerId)?.getBoundingClientRect();
+          if (nearby?.isConnected && moved && (moved.top < gameNav.offsetHeight || moved.bottom > window.innerHeight)) nearby.focus({ preventScroll: true });
+          else focusTransferTrigger(playerId);
+        }
       });
     }
 
@@ -6991,9 +7171,17 @@
 
     function discardPrivateEnrichment() {
       playerInvitation.discard();
+      allocation = null;
+      if (!playerCreateAttempt || refreshAccountLocked) playerNicknameInput.value = "";
       cancelPickerRead();
       pickerVersion += 1; pickerPlayers.clear(); pickerList.replaceChildren(); pickerCursor = null; pickerMore.hidden = true;
       pickerSearch.value = ""; pickerMessage("");
+      if (!playerCreateAttempt || refreshAccountLocked) returnToSearch();
+      else nameSuggestions.clear();
+      if (existingPlayerAttempt && !refreshAccountLocked) {
+        const { playerId, nickname } = existingPlayerAttempt;
+        pickerPlayers.set(playerId, { playerId, nickname, inGame: false });
+      }
       ++playersReadVersion;
       knownRosterPlayers.clear();
       verifiedAdminPlayers.clear();
@@ -7133,6 +7321,7 @@
           authorityRevision += 1;
           discardPrivateEnrichment();
           currentLeagueRole = role;
+          renderPicker();
           renderRosterSetup();
           renderTimer();
           renderGoalControls({}, true);

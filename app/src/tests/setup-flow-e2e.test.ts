@@ -6709,7 +6709,7 @@ test("match player native submit latches SVG clicks and retries the frozen origi
   assert.equal(input.value, "New player");
   assert.match(page.document.getElementById("setup-error")?.textContent ?? "", /original nickname/);
   assert.equal(interactionVisible(toggle), false, "pending and failed renders must not duplicate Add player");
-  const cancel = page.document.querySelector('[data-action="cancel-player-create"]');
+  const cancel = form.querySelector('[data-action="cancel-new-player"]');
   assert(cancel instanceof page.window.HTMLButtonElement);
   cancel.focus(); dispatchClick(cancel);
   assert.equal(interactionVisible(toggle), true);
@@ -7326,6 +7326,7 @@ test("game page quick-creates and assigns roster players", async () => {
   assert(createdPlayer);
   assert.equal(createdPlayer.nickname, "Ari");
 
+  dispatchClick(gamePage.document.getElementById("assign-players")!);
   const assignRedButton = gamePage.document.querySelector(
     `[data-action="assign-player"][data-player-id="${createdPlayer.playerId}"][data-team-id="red"]`,
   );
@@ -7333,6 +7334,7 @@ test("game page quick-creates and assigns roster players", async () => {
   dispatchClick(assignRedButton);
   await flushAsync();
 
+  dispatchClick(gamePage.document.getElementById("assignment-done")!);
   const assignment = apiState.roster.get(`game-1:${createdPlayer.playerId}`);
   assert.equal(assignment?.teamId, "red");
   assert.match(rosterTeams.textContent ?? "", /Ari/);
@@ -11853,6 +11855,7 @@ test("setup smoke completes live game through finish", async () => {
   const ari = [...apiState.players.values()].find((player) => player.nickname === "Ari");
   assert(ari);
 
+  dispatchClick(gamePage.document.getElementById("assign-players")!);
   const assignAriRedButton = gamePage.document.querySelector(
     `[data-action="assign-player"][data-player-id="${ari.playerId}"][data-team-id="red"]`,
   );
@@ -11860,6 +11863,7 @@ test("setup smoke completes live game through finish", async () => {
   dispatchClick(assignAriRedButton);
   await flushAsync();
 
+  dispatchClick(gamePage.document.getElementById("assignment-done")!);
   nicknameInput.value = "Cy";
   nicknameInput.dispatchEvent(new gamePage.window.Event("input", { bubbles: true }));
   dispatchClick(quickCreateButton);
@@ -11867,6 +11871,7 @@ test("setup smoke completes live game through finish", async () => {
   const cy = [...apiState.players.values()].find((player) => player.nickname === "Cy");
   assert(cy);
 
+  dispatchClick(gamePage.document.getElementById("assign-players")!);
   const assignCyBlueButton = gamePage.document.querySelector(
     `[data-action="assign-player"][data-player-id="${cy.playerId}"][data-team-id="blue"]`,
   );
@@ -11874,6 +11879,7 @@ test("setup smoke completes live game through finish", async () => {
   dispatchClick(assignCyBlueButton);
   await flushAsync();
 
+  dispatchClick(gamePage.document.getElementById("assignment-done")!);
   dispatchClick(startThirdButton);
   await flushAsync();
 
@@ -12114,6 +12120,7 @@ test("game page allows admins to correct finished goals and refresh result", asy
   const dee = [...apiState.players.values()].find((player) => player.nickname === "Dee");
   assert(dee);
 
+  dispatchClick(page.document.getElementById("assign-players")!);
   const assignDeeRedButton = page.document.querySelector(
     `[data-action="assign-player"][data-player-id="${dee.playerId}"][data-team-id="red"]`,
   );
@@ -12121,6 +12128,7 @@ test("game page allows admins to correct finished goals and refresh result", asy
   assert.equal(assignDeeRedButton.disabled, false);
   dispatchClick(assignDeeRedButton);
   await flushAsync();
+  dispatchClick(page.document.getElementById("assignment-done")!);
   assert.equal(apiState.roster.get(`game-admin-finished-correction:${dee.playerId}`)?.teamId, "red");
 
   setGoalTeamValue(scoringTeamInput, "red");
@@ -14373,12 +14381,17 @@ for (const close of ["Cancel", "Escape"] as const) {
       assert.equal(page.document.activeElement, input);
       input.value = "Consecutive player"; dispatchSubmit(form); await flushAsync();
       assert.equal(input.value, ""); assert.equal(interactionVisible(toggle), false, "a capability redraw cannot reveal a duplicate entry action");
+      assert.equal(page.document.activeElement?.id, "game-player-picker-search");
+      dispatchClick(page.document.getElementById("game-player-new-toggle")!);
       input.value = "Next draft"; input.dispatchEvent(new page.window.Event("input", { bubbles: true }));
       dispatchClick(nav.overview); dispatchClick(nav.teams);
       assert.equal(interactionVisible(toggle), false); assert.equal(interactionVisible(form), true); assert.equal(input.value, "Next draft");
-      if (close === "Cancel") { cancel.focus(); dispatchClick(cancel); }
+      if (close === "Cancel") dispatchClick(form.querySelector('[data-action="cancel-new-player"]')!);
       else { input.focus(); input.dispatchEvent(new page.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); }
-      assert.equal(interactionVisible(form), false); assert.equal(interactionVisible(toggle), true); assert.equal(page.document.activeElement, toggle);
+      assert.equal(interactionVisible(form), false); assert.equal(interactionVisible(toggle), false);
+      assert.equal(page.document.activeElement?.id, "game-player-new-toggle");
+      cancel.focus(); dispatchClick(cancel);
+      assert.equal(interactionVisible(toggle), true); assert.equal(page.document.activeElement, toggle);
       dispatchClick(toggle); assert.equal(interactionVisible(toggle), false); assert.equal(input.value, "Next draft"); assert.equal(page.document.activeElement?.id, "game-player-picker-search");
       assert.equal([...apiState.players.values()].filter((player) => player.nickname === "Consecutive player").length, 1);
       assert.equal([...apiState.players.values()].filter((player) => player.nickname === "Next draft").length, 0);
@@ -14777,11 +14790,13 @@ test("ux09 assigning a public Unassigned player stays single through a stale Una
     },
   });
   try {
+    dispatchClick(page.document.getElementById("assign-players")!);
     const rows = ux09PlayerRows(page, '[data-ui="roster-player"]', "public-joined"); assert.equal(rows.length, 1);
     const choice = rows[0].querySelector('[data-action="assign-player"][data-team-id="yellow"]');
     assert(choice instanceof page.window.HTMLButtonElement);
     choice.focus(); dispatchClick(choice); dispatchClick(choice); await flushAsync(); assert.equal(assignments, 1); assert(release);
     release(); await flushAsync();
+    dispatchClick(page.document.getElementById("assignment-done")!);
     assert.equal(apiState.roster.get("ux09-assignment:public-joined")?.teamId, "yellow");
     assert.equal(ux09PlayerRows(page, '[data-ui="roster-player"]', "public-joined").length, 0);
     const assigned = ux09PlayerRows(page, '[data-ui="roster-member"]', "public-joined"); assert.equal(assigned.length, 1);
@@ -14905,12 +14920,15 @@ test("ux09 committed player survives search acknowledgement while complete roste
     assert.equal(creates, 1); assert.equal(searches, 1);
     assert.equal(page.document.getElementById("setup-status")?.textContent, "Player added.");
     assert.equal(ux09PlayerRows(page, '[data-ui="roster-player"]', created.playerId).length, 1);
+    dispatchClick(page.document.querySelector('#game-player-picker-form [data-action="cancel-player-create"]')!);
     for (let attempt = 0; attempt < 2; attempt++) {
       dispatchClick(retry); await flushAsync();
+      dispatchClick(page.document.getElementById("assign-players")!); await flushAsync();
       const rows = ux09PlayerRows(page, '[data-ui="roster-player"]', created.playerId);
       assert.equal(rows.length, 1, "private search acknowledgement cannot retire a public-roster overlay the stale complete list still needs");
       const choice = rows[0].querySelector('[data-action="assign-player"][data-team-id="red"]');
       assert(choice instanceof page.window.HTMLButtonElement); assert.equal(choice.disabled, false);
+      dispatchClick(page.document.getElementById("assignment-done")!);
       assert.equal(ux09PlayerRows(page, '[data-ui="roster-member"]', created.playerId).length, 0);
     }
     assert.equal(searches, 3); assert.equal(creates, 1);
@@ -14940,6 +14958,7 @@ for (const collision of ["CR-LF", "NUL-replacement"] as const) {
     try {
       const pool = page.document.getElementById("player-pool"); assert(pool instanceof page.window.HTMLElement);
       assert.equal(pool.querySelectorAll('[data-ui="roster-player"]').length, 2);
+      dispatchClick(page.document.getElementById("assign-players")!);
       // Choose as a person would, by the displayed name. Before the fix, parsed
       // attributes changed this card's identity to the distinct other player.
       const intendedCard = [...pool.querySelectorAll('[data-ui="roster-player"]')]
@@ -14953,13 +14972,18 @@ for (const collision of ["CR-LF", "NUL-replacement"] as const) {
       assert.deepEqual(writes, [{ path: exactPath, body: JSON.stringify({ teamId: "red" }) }]);
       assert.equal(apiState.roster.get("ux09-opaque-roster:" + intendedId)?.teamId, "red");
       assert.equal(apiState.roster.has("ux09-opaque-roster:" + otherId), false);
+      assert.equal(page.document.activeElement, assign);
+      assert.equal(assign.getAttribute("aria-pressed"), "true");
+      dispatchClick(assign); await flushAsync();
+      assert.equal(writes.length, 1, "repeated taps do not change the next player");
+      dispatchClick(page.document.getElementById("assignment-done")!);
       assert.equal(ux09PlayerRows(page, '[data-ui="roster-player"]', intendedId).length, 0);
       assert.equal(ux09PlayerRows(page, '[data-ui="roster-player"]', otherId).length, 1);
       let members = ux09PlayerRows(page, '[data-ui="roster-member"]', intendedId); assert.equal(members.length, 1);
       const transfer = members[0].querySelector('[data-action="toggle-transfer"]');
       assert(transfer instanceof page.window.HTMLButtonElement);
       assert.equal(transfer.getAttribute("data-player-id"), intendedId);
-      assert.equal(page.document.activeElement, transfer, "assignment redraw restores focus to this exact identity");
+      assert.equal(page.document.activeElement?.id, "assign-players");
       dispatchClick(transfer);
       members = ux09PlayerRows(page, '[data-ui="roster-member"]', intendedId); assert.equal(members.length, 1);
       const menu = members[0].querySelector('[data-ui="transfer-menu"]'); assert(menu instanceof page.window.HTMLElement);
@@ -15039,8 +15063,12 @@ test("ux10 a confirmed new player can be assigned and transferred while reconcil
     const add = page.document.querySelector('[data-action="quick-create-player"]');
     assert(toggle instanceof page.window.HTMLButtonElement && form instanceof page.window.HTMLFormElement);
     assert(nickname instanceof page.window.HTMLInputElement && add instanceof page.window.HTMLButtonElement);
-    toggle.click(); nickname.value = "Bea"; nickname.focus(); dispatchSubmit(form); await flushAsync();
+    toggle.click(); page.document.getElementById("game-player-new-toggle")!.click(); nickname.value = "Bea"; nickname.focus(); dispatchSubmit(form); await flushAsync();
     assert.equal(creates, 1); assert(createdPlayerId);
+    dispatchClick(page.document.querySelector('[data-action="cancel-player-create"]')!);
+    const existingTransfer = page.document.querySelector('[data-action="toggle-transfer"][data-player-id="player-ari"]');
+    assert(existingTransfer instanceof page.window.HTMLButtonElement); assert.equal(existingTransfer.disabled, false);
+    page.document.getElementById("assign-players")!.click();
     page.timers.advanceBy(0); await flushAsync();
     assert(releaseRoster);
     assert.equal(apiState.players.get(createdPlayerId)?.nickname, "Bea", "creation is already committed while its follow-up read is held");
@@ -15052,11 +15080,10 @@ test("ux10 a confirmed new player can be assigned and transferred while reconcil
     assert.equal(blue.disabled, false, "confirmed creation releases assignment before the roster read settles");
     assert.equal(add.disabled, false);
     assert.equal(page.document.getElementById("setup-status")?.textContent, "Player added.");
-    const existingTransfer = page.document.querySelector('[data-action="toggle-transfer"][data-player-id="player-ari"]');
-    assert(existingTransfer instanceof page.window.HTMLButtonElement); assert.equal(existingTransfer.disabled, false);
     blue.focus(); blue.click(); blue.click(); await flushAsync();
     assert.deepEqual(assignments, [{ method: "PUT", path: `/v1/games/ux10-match/roster/${encodeURIComponent(createdPlayerId)}`, body: { teamId: "blue" } }]);
     assert.equal(apiState.roster.get(`ux10-match:${createdPlayerId}`)?.teamId, "blue");
+    dispatchClick(page.document.getElementById("assignment-done")!);
     assert.equal(ux09PlayerRows(page, '[data-ui="roster-player"]', createdPlayerId).length, 0);
     const assigned = ux09PlayerRows(page, '[data-ui="roster-member"]', createdPlayerId);
     assert.equal(assigned.length, 1); assert.equal(assigned[0].closest('[data-ui="roster-team"]')?.getAttribute("data-team-id"), "blue");
@@ -15116,9 +15143,11 @@ for (const authority of ['same-role', 'revoked', 'changed-session'] as const) {
       const rows = ux09PlayerRows(page, '[data-ui="roster-player"]', 'existing-perf');
       if (authority === 'same-role') {
         assert.equal(rows.length, 1, 'same-role revalidation cannot discard a confirmed addition');
+        assert.match(page.document.getElementById('game-player-picker-status')?.textContent ?? '', /Existing Perf added/);
+        dispatchClick(page.document.querySelector('[data-action="cancel-player-create"]')!);
+        page.document.getElementById("assign-players")!.click();
         const assign = rows[0].querySelector('[data-action="assign-player"][data-team-id="blue"]') as HTMLButtonElement;
         assert.equal(assign.disabled, false);
-        assert.match(page.document.getElementById('game-player-picker-status')?.textContent ?? '', /Existing Perf added/);
         assign.click(); await flushAsync();
         assert.equal(apiState.roster.get('ux10-match:existing-perf')?.teamId, 'blue');
       } else {
@@ -15161,10 +15190,14 @@ test("ux10 confirmed existing-player addition releases controls while private en
     page.timers.advanceBy(0); await flushAsync(); assert(release);
     const row = ux09PlayerRows(page, '[data-ui="roster-player"]', "existing-perf")[0]; assert(row);
     assert.equal(row.querySelector('[data-ui="claim-badge"]'), null, "confirmed public registration grants no private authority");
+    dispatchClick(page.document.querySelector('[data-action="cancel-player-create"]')!);
+    page.document.getElementById("assign-players")!.click();
     const blue = row.querySelector('[data-action="assign-player"][data-team-id="blue"]') as HTMLButtonElement;
     assert.equal(blue.disabled, false); blue.focus(); blue.click(); await flushAsync();
+    assert.equal(page.document.activeElement, blue);
+    page.document.getElementById("assignment-done")!.click();
     const transfer = page.document.querySelector('[data-action="toggle-transfer"][data-player-id="existing-perf"]') as HTMLButtonElement;
-    assert.equal(transfer.disabled, false); assert.equal(page.document.activeElement, transfer);
+    assert.equal(transfer.disabled, false);
     release(); release = undefined; await flushAsync();
     assert.equal(ux09PlayerRows(page, '[data-ui="roster-member"]', "existing-perf")[0]?.closest('[data-ui="roster-team"]')?.getAttribute("data-team-id"), "blue");
     assert.equal(registrations, 1);
@@ -15209,6 +15242,7 @@ for (const sessionChange of [false, true]) {
         assert.equal((page.document.querySelector('[data-action="quick-create-player"]') as HTMLButtonElement).disabled, true);
       } else {
         const createdPlayer = [...apiState.players.values()].find(player => player.nickname === "Dirty resources")!;
+        page.document.getElementById("assign-players")!.click();
         const assign = page.document.querySelector(`[data-action="assign-player"][data-player-id="${createdPlayer.playerId}"][data-team-id="red"]`) as HTMLButtonElement;
         assert.equal(assign.disabled, false); assign.click(); await flushAsync();
         reads.length = 0; page.timers.advanceBy(0); await flushAsync();
@@ -15329,6 +15363,7 @@ for (const outcome of ["changed", "same", "unavailable", "timeout", "hidden", "d
         grantMockLeagueAccess(apiState, "three-sided-football-club", "other-admin@example.com", "admin");
       }
       observeSession = true; page.window.dispatchEvent(new page.window.Event("focus"));
+      page.document.getElementById("assign-players")!.click();
       const choice = () => page.document.querySelector(`[data-action="assign-player"][data-player-id="${createdId}"][data-team-id="red"]`) as HTMLButtonElement;
       assert.equal(choice().disabled, false); choice().focus(); choice().click(); await flushAsync();
       assert.equal(assignments, 0, "a pending session proof cannot be invalidated by dispatching the write");
@@ -15415,7 +15450,7 @@ test("ux10 a scheduled external join appears at the 15-second public roster refr
     const rows = ux09PlayerRows(page, '[data-ui="roster-player"]', receipt.player.playerId);
     assert.equal(rows.length, 1);
     const row = rows[0]; assert(row instanceof page.window.HTMLElement);
-    assert.equal(interactionVisible(row), true); assert.equal(row.querySelector("strong")?.textContent, "Cy");
+    assert.equal(interactionVisible(row), false); assert.equal(row.querySelector("strong")?.textContent, "Cy");
     assert.equal(page.document.getElementById("player-nickname"), nickname); assert.equal(nickname.value, "Keep this local draft");
     assert.equal(page.document.getElementById("game-player-picker-search"), search); assert.equal(search.value, "Cy");
     assert.equal(page.document.activeElement, search); assert.equal(search.selectionStart, 0); assert.equal(search.selectionEnd, 1);
@@ -15423,6 +15458,8 @@ test("ux10 a scheduled external join appears at the 15-second public roster refr
     assert.equal(page.window.location.hash, "#teams"); assert.equal(page.document.getElementById("setup-status")?.hidden, true);
     const refreshDetails = page.document.getElementById("roster-retry");
     assert(refreshDetails instanceof page.window.HTMLButtonElement);
+    dispatchClick(page.document.querySelector('#game-player-picker-form [data-action="cancel-player-create"]')!);
+    assert.equal(interactionVisible(row), true);
     assert.equal(refreshDetails.hidden, false, "a new public row must retain a private-metadata recovery path");
     assert.equal(refreshDetails.textContent, "Refresh player details");
     assert.equal(row.querySelector('[data-ui="player-initial"]')?.getAttribute("data-link-state"), "unknown");

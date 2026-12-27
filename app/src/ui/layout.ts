@@ -1187,28 +1187,37 @@ export function renderGamePage(apiBaseUrl: string, input: GameContextPageInput):
     "",
     `<div data-ui="roster-actions">
       ${renderIconButton({
-        icon: "circle-plus", label: "Add player", text: "Add player", variant: "primary",
+        icon: "circle-plus", label: "Add players", text: "Add players", variant: "secondary",
         attributes: {
           "data-action": "toggle-player-create", "data-game-capability": "roster", hidden: "", disabled: "",
           "aria-expanded": "false", "aria-controls": "player-create-region", "data-hide-when-expanded": "",
         },
       })}
+      ${renderButton("Assign players", "primary", { type: "button", id: "assign-players", hidden: "" })}
       ${renderIconButton({
         icon: "pencil", label: "Edit teams", text: "Edit teams",
         attributes: { "data-action": "edit-finished-teams", "data-game-capability": "correct", hidden: "", disabled: "" },
       })}
     </div>
+    <div id="assignment-bar" hidden>
+      <div data-ui="assignment-header"><h3>Assign players</h3>${renderButton("Done", "secondary", { type: "button", id: "assignment-done" })}</div>
+      <div id="team-counts"></div>
+    </div>
     <div id="player-create-region" data-ui="disclosure-panel" hidden>
+      <div id="player-search-task">
       <form id="game-player-picker-form" data-ui="management-form" aria-label="Find a player to add">
         <div data-ui="field"><label for="game-player-picker-search">Find an existing player</label><input id="game-player-picker-search" data-ui="input" type="search" maxlength="100" autocomplete="off" /></div>
         <div data-ui="field"><label for="game-player-picker-scope">Player list</label><select id="game-player-picker-scope" data-ui="input"><option value="season">This season</option><option value="league">All league players</option></select></div>
-        <div data-ui="button-row">${renderButton("Cancel", "ghost", { type: "button", "data-action": "cancel-player-create" })}</div>
+        <div data-ui="button-row">
+          ${renderButton("Create player", "secondary", { type: "button", id: "game-player-new-toggle", "aria-expanded": "false", "aria-controls": "player-create-form" })}
+          ${renderButton("Done", "ghost", { type: "button", "data-action": "cancel-player-create" })}
+        </div>
       </form>
       <p id="game-player-picker-status" data-ui="status-note" role="status" aria-live="polite" hidden></p>
       ${renderButton("Retry search", "secondary", { type: "button", id: "game-player-picker-retry", hidden: "" })}
       <ul id="game-player-picker-list" data-ui="directory-list" aria-label="Players available to add"></ul>
       ${renderButton("Load more players", "secondary", { type: "button", id: "game-player-picker-more", hidden: "" })}
-      <div data-ui="button-row">${renderButton("Create new player", "secondary", { type: "button", id: "game-player-new-toggle", "aria-expanded": "false", "aria-controls": "player-create-form" })}</div>
+      </div>
       <form id="player-create-form" data-ui="management-form" aria-label="Create new player" novalidate hidden>
         <div data-ui="inline-create" data-testid="player-create-row">
           <div data-ui="field" data-validated="true">
@@ -1219,8 +1228,8 @@ export function renderGamePage(apiBaseUrl: string, input: GameContextPageInput):
         </div>
         <section id="game-player-name-matches" aria-label="Possible existing players" hidden></section>
         <div data-ui="game-details-actions">
-          <button type="submit" data-ui="icon-button" data-variant="primary" aria-label="Add player" data-action="quick-create-player" data-testid="quick-create-player">${renderIcon("circle-plus")}<span data-ui="button-text">Add player</span></button>
-          ${renderButton("Cancel", "ghost", { type: "button", "data-action": "cancel-player-create" })}
+          <button type="submit" data-ui="icon-button" data-variant="primary" aria-label="Create and add" data-action="quick-create-player" data-testid="quick-create-player">${renderIcon("circle-plus")}<span data-ui="button-text">Create and add</span></button>
+          ${renderButton("Cancel", "ghost", { type: "button", "data-action": "cancel-new-player" })}
         </div>
       </form>
     </div>

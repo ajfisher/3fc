@@ -356,6 +356,7 @@ test("scheduled refresh preserves metadata and Add player drafts search caret an
     await observer.locator('[data-action="toggle-player-create"]').click();
     await observer.locator("#game-player-new-toggle").click();
     await observer.locator("#player-nickname").fill("Keep this local player draft");
+    await observer.locator('[data-action="cancel-new-player"]').click();
     await observer.locator("#game-player-picker-search").fill("Arrival");
     await observer.clock.runFor(200);
     await observer.locator("#game-player-picker-search").evaluate((input: HTMLInputElement) => { input.focus(); input.setSelectionRange(2, 5); });
@@ -377,6 +378,7 @@ test("scheduled refresh preserves metadata and Add player drafts search caret an
     await capture(observer, testInfo, "remote-arrival-preserved-drafts-light-320");
     const arrival = observer.locator('[data-ui="roster-player"]').filter({ hasText: "Arrival Alexandra Francesca Montgomery-Williams" });
     await expect(arrival.locator('[data-ui="player-initial"]')).toHaveAttribute("data-link-state", "unknown");
+    await observer.locator('[data-action="cancel-player-create"]').click();
     await observer.getByRole("button", { name: "Refresh player details", exact: true }).click();
     await expect(arrival.locator('[data-ui="player-initial"]')).toHaveAttribute("data-link-state", "unlinked");
     await expect(arrival.locator('[data-action="toggle-action-menu"]')).toBeVisible();
@@ -416,7 +418,9 @@ for (const control of ["transfer", "actions"] as const) test(`remote roster chan
     await author.locator(`[data-action="assign-player"][data-player-id="${movedId}"][data-team-id="yellow"]`).click();
     await expect(author.locator(`[data-ui="roster-team"][data-team-id="yellow"] [data-ui="roster-member"][data-player-id="${movedId}"]`)).toBeVisible();
     const arrivalId = backend.players[18].playerId;
+    await author.locator("#assign-players").click();
     await author.locator(`[data-ui="roster-player"][data-player-id="${arrivalId}"] [data-action="assign-player"][data-team-id="red"]`).click();
+    await author.locator("#assignment-done").click();
     await expect(author.locator('[data-ui="roster-member"]')).toHaveCount(19);
     await refresh(observer, 15_100);
     await expect(observer.locator(`[data-ui="roster-team"][data-team-id="yellow"] [data-ui="roster-member"][data-player-id="${movedId}"]`)).toHaveCount(1);
