@@ -33,6 +33,7 @@ import {
   type TeamId,
   type ThirdLengthMinutes,
   type ThirdNumber,
+  type ThirdTimerSegment,
 } from "@3fc/contracts";
 
 import {
@@ -72,6 +73,7 @@ import {
   acceptLeagueOrganiserInviteRequestSchema,
   createGameRequestSchema,
   createGoalRequestSchema,
+  expectedClockVersion,
   createLeagueOrganiserInviteRequestSchema,
   createLeagueRequestSchema,
   createSeasonRequestSchema,
@@ -96,6 +98,7 @@ import {
   GameTimerTransitionError,
   GoalCorrectionError,
   GoalCreationError,
+  checkGoalClock,
   LeagueInviteCodeCollisionError,
   LeagueInviteError,
   PlayerClaimError,
@@ -493,11 +496,7 @@ function buildGameResponse(game: {
   status: "scheduled" | "live" | "finished";
   gameStartTs: string;
   thirdLengthMinutes: ThirdLengthMinutes;
-  thirds: Array<{
-    third: ThirdNumber;
-    startedAt: string | null;
-    finishedAt: string | null;
-  }>;
+  thirds: ThirdTimerSegment[];
   finishedAt: string | null;
   result: GameResult | null;
   createdAt: string;
@@ -4623,10 +4622,16 @@ async function start(): Promise<void> {
         return;
       }
 
-      const finishThirdMatch = route.match(/^\/v1\/games\/([^/]+)\/thirds\/([^/]*)\/finish$/);
-      if (method === "POST" && finishThirdMatch) {
-        const gameId = decodeURIComponent(finishThirdMatch[1]);
-        const third = parseThirdRouteParam(decodeURIComponent(finishThirdMatch[2]));
+      const runningThirdMatch = route.match(/^\/v1\/games\/([^/]+)\/thirds\/([^/]*)\/(finish|pause|resume)$/);
+      if (method === "POST" && runningThirdMatch) {
+        const gameId = decodeURIComponent(runningThirdMatch[1]);
+        const third = parseThirdRouteParam(decodeURIComponent(runningThirdMatch[2]));
+        const action = runningThirdMatch[3] as "finish" | "pause" | "resume";
+        const expectedVersion = expectedClockVersion(requestUrl.searchParams, action);
+        if (expectedVersion === null) {
+          status = badRequest(request, response, "Invalid or missing expectedVersion.");
+          return;
+        }
         if (!third) {
           status = badRequest(request, response, "Third must be 1, 2, or 3.");
           return;
@@ -4634,7 +4639,9 @@ async function start(): Promise<void> {
 
         let updated;
         try {
-          updated = await repository.finishGameThird({ gameId, third });
+          const input = { gameId, third, expectedVersion };
+          updated = action === "finish" ? await repository.finishGameThird(input)
+            : await repository.changeRunningThird(input, action);
         } catch (error) {
           if (error instanceof GameTimerTransitionError) {
             status = timerTransitionConflict(request, response, error);
@@ -4722,7 +4729,7 @@ async function start(): Promise<void> {
             route,
             requestPayload: parsedBody.data,
             execute: async () => {
-              const currentGame = await repository.getGame(gameId);
+              const currentGame = await repository.getGame(gameId, { consistentRead: true });
               if (!currentGame) {
                 return {
                   statusCode: 404,
@@ -4744,14 +4751,7 @@ async function start(): Promise<void> {
                 }
               }
 
-              if (!allowFinished && !currentGame.thirds.some((third) => third.startedAt && !third.finishedAt)) {
-                throw new GoalCreationError(
-                  "no_active_third",
-                  409,
-                  "A goal can only be created while a third is running.",
-                );
-              }
-
+              checkGoalClock(currentGame, parsedBody.data.clock);
               await ensureGameTeamsForGame(currentGame, repository, {
                 allowFinished,
                 leagueId: currentGame.leagueId,
@@ -4765,6 +4765,7 @@ async function start(): Promise<void> {
                   route,
                 }),
                 actorUserId: sessionEmail,
+                clock: parsedBody.data.clock,
                 scoringTeamId: parsedBody.data.scoringTeamId,
                 concedingTeamId: parsedBody.data.concedingTeamId,
                 scorerPlayerId: parsedBody.data.scorerPlayerId,

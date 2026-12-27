@@ -15,6 +15,7 @@ import type { RateLimitDecision } from "../auth/rate-limit.js";
 import { DEFAULT_SESSION_TTL_SECONDS } from "../auth/session.js";
 import { PUBLIC_JOIN_NICKNAME_MAX_LENGTH } from "../contracts/core-write.js";
 import {
+  clockVersion,
   createDefaultThirdTimerSegments,
   DEFAULT_THIRD_LENGTH_MINUTES,
   formatThirdDisplayTime,
@@ -1520,6 +1521,15 @@ function createHarness(config: HarnessConfig = {}) {
         };
         games.set(input.gameId, updated);
         return updated;
+      },
+      async changeRunningThird(input, action) {
+        const game = games.get(input.gameId);
+        if (!game) return null;
+        const segment = game.thirds[input.third - 1];
+        if (clockVersion(segment) !== input.expectedVersion) throw new GameTimerTransitionError("timer_state_changed", "Clock changed.");
+        if (action === "pause") segment.holds = [{ pausedAt: "2026-02-23T00:00:01.100Z", resumedAt: null }];
+        else segment.holds![0].resumedAt = "2026-02-23T00:00:01.200Z";
+        return game;
       },
       async finishGameThird(input) {
         const existing = games.get(input.gameId);
@@ -6046,16 +6056,23 @@ test("core lambda lets scorekeepers start and finish thirds", async () => {
   assert.equal(startBody.timer.status, "running");
   assert.equal(startBody.thirds[0].startedAt, "2026-02-23T00:00:01.000Z");
 
-  const finishResponse = await harness.handler(
-    createEvent({
-      method: "POST",
-      path: "/v1/games/game-1/thirds/1/finish",
-      headers: {
-        Cookie: "threefc_session=session-1",
-      },
-    }),
-  );
+  const transition = (action: string, rawQueryString: string) => harness.handler({
+    ...createEvent({ method: "POST", path: `/v1/games/game-1/thirds/1/${action}`,
+      headers: { Cookie: "threefc_session=session-1" } }),
+    rawQueryString,
+  });
+  for (const query of ["", "expectedVersion=0&expectedVersion=1", "expectedVersion=01", "expectedVersion=201"]) {
+    assert.equal((await transition("pause", query)).statusCode, 400);
+  }
+  const paused = await transition("pause", "expectedVersion=0");
+  assert.equal(paused.statusCode, 200);
+  assert.equal(JSON.parse(paused.body).timer.thirds[0].holds[0].resumedAt, null);
+  assert.equal((await transition("pause", "expectedVersion=0")).statusCode, 409);
+  const resumed = await transition("resume", "expectedVersion=1");
+  assert.equal(resumed.statusCode, 200);
+  assert.ok(JSON.parse(resumed.body).timer.thirds[0].holds[0].resumedAt);
 
+  const finishResponse = await transition("finish", "expectedVersion=2");
   assert.equal(finishResponse.statusCode, 200);
   const finishBody = JSON.parse(finishResponse.body) as {
     timer: { status: string; activeThird: number | null; thirds: Array<{ status: string }> };
@@ -6147,6 +6164,12 @@ test("core lambda rejects viewer third timer mutations through ACL", async () =>
     },
   });
 
+  for (const action of ["pause", "resume"]) {
+    const event = createEvent({ method: "POST", path: `/v1/games/game-1/thirds/1/${action}` });
+    event.rawQueryString = "expectedVersion=0";
+    assert.equal((await harness.handler(event)).statusCode, 401);
+    assert.equal((await harness.handler({ ...event, headers: { Cookie: "threefc_session=session-1" } })).statusCode, 403);
+  }
   const response = await harness.handler(
     createEvent({
       method: "POST",

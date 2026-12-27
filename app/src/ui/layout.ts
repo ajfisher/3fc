@@ -1172,10 +1172,9 @@ export function renderGamePage(apiBaseUrl: string, input: GameContextPageInput):
     <h2 id="run-timer-heading" class="sr-only">Clock</h2>
     <div data-ui="timer-board" data-testid="third-timer">
       <div data-ui="run-timer-bar" data-testid="run-timer-bar">
-        <div data-ui="timer-display" id="timer-display" data-testid="timer-display" tabindex="-1">
+        <div data-ui="timer-display" id="timer-display" data-testid="timer-display" tabindex="-1" role="group" aria-labelledby="timer-phase-label">
           <span id="timer-third-label">Third 1</span>
           <strong id="timer-display-value">00:00</strong>
-          <span id="timer-phase-label">Not started</span>
         </div>
         <div data-ui="button-row" data-density="compact">
           ${renderButton("Start Third 1", "primary", {
@@ -1183,9 +1182,15 @@ export function renderGamePage(apiBaseUrl: string, input: GameContextPageInput):
             "data-action": "start-active-third",
             "data-testid": "start-third",
           })}
+          ${renderButton("Pause", "secondary", {
+            type: "button", hidden: "", disabled: "",
+            "data-action": "hold-clock", "data-testid": "hold-clock",
+          })}
           ${renderButton("Finish Third", "secondary", {
             type: "button",
             "data-action": "finish-active-third",
+            "aria-haspopup": "dialog",
+            "aria-controls": "end-third-dialog",
             "data-testid": "finish-third",
           })}
           ${renderButton("Refresh game", "secondary", {
@@ -1194,15 +1199,7 @@ export function renderGamePage(apiBaseUrl: string, input: GameContextPageInput):
           })}
         </div>
       </div>
-      <details data-ui="run-third-history" data-testid="run-third-history">
-        <summary>Third history</summary>
-        <dl data-ui="id-preview" data-testid="timer-context-details">
-          <div><dt>Length</dt><dd id="timer-third-length">20 minutes</dd></div>
-          <div><dt>Status</dt><dd id="timer-status">Not started</dd></div>
-          <div><dt>Active third</dt><dd id="timer-active-third">-</dd></div>
-        </dl>
-        <ol data-ui="third-status-list" id="third-status-list" data-testid="third-status-list"></ol>
-      </details>
+
     </div>
   </section>`;
   const rosterPanel = renderPanel(
@@ -1210,28 +1207,37 @@ export function renderGamePage(apiBaseUrl: string, input: GameContextPageInput):
     "",
     `<div data-ui="roster-actions">
       ${renderIconButton({
-        icon: "circle-plus", label: "Add player", text: "Add player", variant: "primary",
+        icon: "circle-plus", label: "Add players", text: "Add players", variant: "secondary",
         attributes: {
           "data-action": "toggle-player-create", "data-game-capability": "roster", hidden: "", disabled: "",
           "aria-expanded": "false", "aria-controls": "player-create-region", "data-hide-when-expanded": "",
         },
       })}
+      ${renderButton("Assign players", "primary", { type: "button", id: "assign-players", hidden: "" })}
       ${renderIconButton({
         icon: "pencil", label: "Edit teams", text: "Edit teams",
         attributes: { "data-action": "edit-finished-teams", "data-game-capability": "correct", hidden: "", disabled: "" },
       })}
     </div>
+    <div id="assignment-bar" hidden>
+      <div data-ui="assignment-header"><h3>Assign players</h3>${renderButton("Done", "secondary", { type: "button", id: "assignment-done" })}</div>
+      <div id="team-counts"></div>
+    </div>
     <div id="player-create-region" data-ui="disclosure-panel" hidden>
+      <div id="player-search-task">
       <form id="game-player-picker-form" data-ui="management-form" aria-label="Find a player to add">
         <div data-ui="field"><label for="game-player-picker-search">Find an existing player</label><input id="game-player-picker-search" data-ui="input" type="search" maxlength="100" autocomplete="off" /></div>
         <div data-ui="field"><label for="game-player-picker-scope">Player list</label><select id="game-player-picker-scope" data-ui="input"><option value="season">This season</option><option value="league">All league players</option></select></div>
-        <div data-ui="button-row">${renderButton("Cancel", "ghost", { type: "button", "data-action": "cancel-player-create" })}</div>
+        <div data-ui="button-row">
+          ${renderButton("Create player", "secondary", { type: "button", id: "game-player-new-toggle", "aria-expanded": "false", "aria-controls": "player-create-form" })}
+          ${renderButton("Done", "ghost", { type: "button", "data-action": "cancel-player-create" })}
+        </div>
       </form>
       <p id="game-player-picker-status" data-ui="status-note" role="status" aria-live="polite" hidden></p>
       ${renderButton("Retry search", "secondary", { type: "button", id: "game-player-picker-retry", hidden: "" })}
       <ul id="game-player-picker-list" data-ui="directory-list" aria-label="Players available to add"></ul>
       ${renderButton("Load more players", "secondary", { type: "button", id: "game-player-picker-more", hidden: "" })}
-      <div data-ui="button-row">${renderButton("Create new player", "secondary", { type: "button", id: "game-player-new-toggle", "aria-expanded": "false", "aria-controls": "player-create-form" })}</div>
+      </div>
       <form id="player-create-form" data-ui="management-form" aria-label="Create new player" novalidate hidden>
         <div data-ui="inline-create" data-testid="player-create-row">
           <div data-ui="field" data-validated="true">
@@ -1242,8 +1248,8 @@ export function renderGamePage(apiBaseUrl: string, input: GameContextPageInput):
         </div>
         <section id="game-player-name-matches" aria-label="Possible existing players" hidden></section>
         <div data-ui="game-details-actions">
-          <button type="submit" data-ui="icon-button" data-variant="primary" aria-label="Add player" data-action="quick-create-player" data-testid="quick-create-player">${renderIcon("circle-plus")}<span data-ui="button-text">Add player</span></button>
-          ${renderButton("Cancel", "ghost", { type: "button", "data-action": "cancel-player-create" })}
+          <button type="submit" data-ui="icon-button" data-variant="primary" aria-label="Create and add" data-action="quick-create-player" data-testid="quick-create-player">${renderIcon("circle-plus")}<span data-ui="button-text">Create and add</span></button>
+          ${renderButton("Cancel", "ghost", { type: "button", "data-action": "cancel-new-player" })}
         </div>
       </form>
     </div>
@@ -1266,79 +1272,69 @@ export function renderGamePage(apiBaseUrl: string, input: GameContextPageInput):
   const scorePanel = `<div data-ui="run-score-strip" data-testid="run-score-strip" role="group" aria-label="Team scores">
     <div data-ui="live-scoreboard" id="live-scoreboard" data-testid="live-scoreboard"></div>
   </div>`;
-  const livePanel = `<div data-ui="run-scoring-panel" data-testid="panel-game-live">
+  const livePanel = `<div data-ui="run-scoring-panel" data-testid="panel-game-live" hidden>
     <section data-ui="run-primary-scoring" data-testid="run-primary-scoring" aria-labelledby="run-goal-form-heading">
-      <header>
-        <h2 id="run-goal-form-heading">Record goal</h2>
-      </header>
+      <h2 id="run-goal-form-heading" class="sr-only">Add goal</h2>
       <form id="goal-form" data-ui="run-goal-form" aria-labelledby="run-goal-form-heading" novalidate>
-        <label data-ui="check-row" for="goal-own-goal">
-          <input id="goal-own-goal" type="checkbox" data-testid="goal-own-goal" />
-          <span>Own goal</span>
-        </label>
+        <div data-ui="goal-kind">
+          <button type="button" id="regular-goal" aria-pressed="true">Goal</button>
+          <label for="goal-own-goal"><input id="goal-own-goal" type="checkbox" data-testid="goal-own-goal" />Own goal</label>
+        </div>
         <fieldset id="goal-scoring-team" data-ui="goal-team-field" data-testid="goal-scoring-team" disabled>
           <legend>Scoring team</legend>
           <div data-ui="goal-team-options"></div>
         </fieldset>
         <fieldset id="goal-conceding-team" data-ui="goal-team-field" data-testid="goal-conceding-team" disabled>
-          <legend>Conceding team</legend>
+          <legend>Against</legend>
           <div data-ui="goal-team-options"></div>
         </fieldset>
-        <div data-ui="field">
-          <label for="goal-scorer">Scorer</label>
-          <select id="goal-scorer" data-ui="input" data-testid="goal-scorer"></select>
-        </div>
+        <fieldset id="scorer-choices" data-ui="goal-team-field">
+          <legend>Scorer</legend>
+          <select id="goal-scorer" aria-label="Scorer" data-testid="goal-scorer" hidden></select>
+          <div data-ui="scorer-options"></div>
+        </fieldset>
         <details id="goal-assists-dropdown" data-ui="run-secondary-scoring" data-testid="goal-assists-dropdown">
-          <summary><span>Assists</span><span id="goal-assists-summary" data-ui="assist-summary">Choose assists</span>${renderIcon("chevron-down")}</summary>
-          <p data-ui="field-hint">Up to 3 players</p>
+          <summary>Assists</summary>
+          <div data-ui="assist-heading">
+            <p id="assist-context"></p>
+            <span id="assist-count" role="status">Assists · 0 of 3</span>
+          </div>
           <div id="goal-assists" data-ui="assist-list" data-testid="goal-assists"></div>
         </details>
-      <p data-ui="field-hint" id="goal-form-note">Start a third and assign players before scoring.</p>
-      <div data-ui="button-row" data-priority="scoring">
-        ${renderButton("Record goal", "primary", {
-          type: "submit",
-          "data-action": "save-goal",
-          "data-testid": "add-goal",
-        })}
-        ${renderButton("Cancel edit", "secondary", {
-          type: "button",
-          "data-action": "cancel-goal-edit",
-          "data-testid": "cancel-goal-edit",
-        })}
-      </div>
+        <span id="goal-assists-summary" data-ui="assist-summary"></span>
+        <div data-ui="goal-footer">
+          <p data-ui="field-hint" id="goal-form-note">Start a third and assign players before scoring.</p>
+          <p id="save-rejected" hidden>Goal not saved. Check the details and try again.</p>
+          ${renderButton("Cancel", "secondary", { type: "button", "data-action": "cancel-goal-edit", "data-testid": "cancel-goal-edit" })}
+          ${renderButton("Assists", "secondary", { type: "button", id: "choose-assists", "aria-expanded": "false", "aria-controls": "goal-assists-dropdown" })}
+          ${renderButton("Save goal", "primary", { type: "submit", "data-action": "save-goal", "data-testid": "add-goal" })}
+        </div>
       </form>
     </section>
   </div>`;
   const latestGoalsPanel = `<section data-ui="run-latest-goals" data-testid="run-latest-goals" aria-labelledby="latest-goals-heading">
-      <header data-ui="latest-goals-heading">
-        <h2 id="latest-goals-heading">Latest goals</h2>
-        ${renderButton("Undo last goal", "secondary", {
-          type: "button", "data-action": "undo-last-goal", "data-testid": "undo-last-goal",
-        })}
-      </header>
+      <h2 id="latest-goals-heading">Latest goals</h2>
       <ol id="goal-timeline" data-ui="goal-timeline" data-testid="goal-timeline"></ol>
+      ${renderButton("Show all goals", "secondary", { type: "button", id: "show-goals", hidden: "", "aria-controls": "goal-timeline", "aria-expanded": "false" })}
     </section>`;
-  const finalPanel = renderPanel(
-    "Match summary",
-    "",
-    `<div data-ui="finalisation-board" data-testid="finalisation-board">
+  const finalPanel = `<article data-ui="panel" data-testid="panel-game-final">
+    <div data-ui="finalisation-board" data-testid="finalisation-board">
       <dl data-ui="final-summary-status" data-testid="finalisation-context" hidden>
         <div><dt>Status</dt><dd id="final-game-status">Loading…</dd></div>
       </dl>
       <div data-ui="game-result-summary" id="game-result-summary" data-testid="game-result-summary" hidden></div>
-    </div>`,
-    `<div data-ui="mode-actions">
+    </div>
+    <footer data-ui="mode-actions">
       ${renderIconButton({
         icon: "pencil", label: "Correct result", text: "Correct result",
         attributes: {
-        "data-action": "correct-finished-result",
-        "data-game-capability": "correct", hidden: "", disabled: "",
-        "data-testid": "game-mode-back-run",
+          "data-action": "correct-finished-result",
+          "data-game-capability": "correct", hidden: "", disabled: "",
+          "data-testid": "game-mode-back-run",
         },
       })}
-    </div>`,
-    "panel-game-final",
-  );
+    </footer>
+  </article>`;
 
   return `<!doctype html>
 <html lang="en">
@@ -1385,7 +1381,7 @@ export function renderGamePage(apiBaseUrl: string, input: GameContextPageInput):
         </div>
         <p data-ui="hero-copy" id="game-subtitle" hidden></p>
       </section>
-      <section data-ui="setup-flow" id="setup-flow-root" data-testid="setup-flow-root" data-page="game" data-api-base-url="${escapeHtml(apiBaseUrl)}" data-game-id="${gameId}">
+      <section data-ui="setup-flow" id="setup-flow-root" data-testid="setup-flow-root" data-page="game" data-awards="${process.env.PLAYER_PROFILES_ENABLED === "true" && process.env.PLAYER_ACHIEVEMENTS_ENABLED === "true" && process.env.HISTORY_PROCESSING_ENABLED === "true"}" data-api-base-url="${escapeHtml(apiBaseUrl)}" data-game-id="${gameId}">
         ${renderActivityStatus("Loading game data…")}
         <p data-ui="status-note" data-state="error" id="setup-error" role="status" aria-live="polite" hidden></p>
         <section id="game-refresh-notice" data-ui="game-refresh-notice" aria-label="Game updates" hidden>
@@ -1399,13 +1395,22 @@ export function renderGamePage(apiBaseUrl: string, input: GameContextPageInput):
           <div data-ui="game-mode-tabs">
             ${renderGameModeTab({ mode: "structure", label: "Overview", destination: "overview", active: true })}
             ${renderGameModeTab({ mode: "players", label: "Teams", destination: "teams" })}
-            ${renderGameModeTab({ mode: "run", label: "Score game", destination: "score" })}
+            ${renderGameModeTab({ mode: "run", label: "Score", destination: "score" })}
             ${renderGameModeTab({ mode: "final", label: "Results", destination: "results" })}
           </div>
         </nav>
         <section data-ui="game-mode-panels" data-testid="game-grid">
           <section data-ui="game-mode-panel" id="game-mode-structure" aria-labelledby="game-mode-tab-structure" data-game-mode="structure" data-testid="game-mode-structure">
             ${gameDetailsPanel}
+      <details data-ui="run-third-history" data-testid="run-third-history">
+        <summary>Third history</summary>
+        <dl data-ui="id-preview" data-testid="timer-context-details">
+          <div><dt>Length</dt><dd id="timer-third-length">20 minutes</dd></div>
+          <div><dt>Status</dt><dd id="timer-status">Not started</dd></div>
+          <div><dt>Active third</dt><dd id="timer-active-third">-</dd></div>
+        </dl>
+        <ol data-ui="third-status-list" id="third-status-list" data-testid="third-status-list"></ol>
+      </details>
           </section>
           <section data-ui="game-mode-panel" id="game-mode-players" aria-labelledby="game-mode-tab-players" data-game-mode="players" data-testid="game-mode-players" hidden>
             ${rosterPanel}
@@ -1423,6 +1428,13 @@ export function renderGamePage(apiBaseUrl: string, input: GameContextPageInput):
               <section data-ui="run-match-summary" data-testid="run-match-summary" aria-label="Score and clock">
                 ${scorePanel}
                 ${timerPanel}
+                <span id="timer-phase-label" role="status">Not started</span>
+                ${renderButton("Finish game", "primary", {
+                  type: "button", "data-action": "finish-game", "data-testid": "finish-game", hidden: "", disabled: "",
+                })}
+                ${renderButton("Add goal", "primary", { type: "button", id: "open-goal", disabled: "" })}
+                <p id="scores-stale" hidden>Updates paused · Last known score</p>
+                <p id="score-feedback" role="status" hidden></p>
               </section>
               <section id="goal-operation-recovery" data-ui="run-recovery" aria-label="Goal recovery" hidden>
                 <p id="goal-operation-note">Retry uses the original goal change.</p>
@@ -1435,17 +1447,19 @@ export function renderGamePage(apiBaseUrl: string, input: GameContextPageInput):
               ${livePanel}
               ${latestGoalsPanel}
             </div>
-            <div data-ui="mode-actions">
-              ${renderButton("Finish game", "primary", {
-                type: "button", "data-action": "finish-game", "data-testid": "finish-game",
-                "data-game-capability": "score", hidden: "", disabled: "",
-              })}
-            </div>
           </section>
           <section data-ui="game-mode-panel" id="game-mode-final" aria-label="Match summary" data-game-mode="final" data-testid="game-mode-final" hidden>
             ${finalPanel}
           </section>
         </section>
+        <dialog id="end-third-dialog" aria-labelledby="end-third-title" aria-describedby="end-third-note">
+          <h2 id="end-third-title">End third?</h2>
+          <p id="end-third-note">This third can’t be restarted.</p>
+          <div data-ui="button-row">
+            ${renderButton("Cancel", "secondary", { type: "button", id: "cancel-end-third", autofocus: "" })}
+            ${renderButton("End third", "primary", { type: "button", id: "confirm-end-third" })}
+          </div>
+        </dialog>
       </section>
     </main>
     ${renderSetupScriptTag()}

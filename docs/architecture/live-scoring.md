@@ -1,17 +1,30 @@
 # Live-scoring presentation and recovery ownership
 
-Scope: UX-04 (#135), based on the gated action-menu PR #148 at
-`ce429963d4b667a67a0123e5c1ff3094aa43dc7f`. This slice changes the existing
-frontend, not scoring rules, API contracts, server authority or durable storage.
-
 ## Presentation and actors
 
-A single document-flow surface coordinates the scoreboard and server-owned
-clock. Red, Blue and Yellow remain in order. Conceded is primary and Scored is
-separately labelled; changing visual order or emphasis never changes arithmetic.
-Goal entry is a native form with labelled team radio groups, a roster scorer
-select and optional assist checkboxes. The latest log retains dot-only team
-relationships with accessible names, full player names and thirds indicators.
+Score keeps the last confirmed totals and server-owned clock visible in a
+compact header. Scrolling past the tabs reduces the pinned header height until
+the tabs unpin. A short visual viewport lets the score scroll out of the way.
+Routine goal saves are announced without moving the page. The clock reports
+phase changes. A stale or pending read is labelled. The match log initially
+shows three events. Each goal has an actions menu for edits and confirmed
+deletion. Third history lives in Overview. FT means the playing time has ended.
+The ref still confirms Finish game. Results uses the same team totals and a
+contribution table keyed by player ID. The selected Goals or Assists sort stays
+local to this game view across refreshes. Own goals have a separate column only
+when present. At high zoom the table scrolls horizontally within Results.
+The full match log stays available below it.
+
+Add goal opens a native form. Select the scoring team, who they scored against,
+then the scorer. The named buttons use the existing roster and exact player IDs.
+Own goals require only the conceding team. A–Z assists span every team and
+preserve the original order on unchanged edits. Switching destinations keeps the
+draft. End third is blocked during entry and a remote third change requires
+cancelling that draft. End third opens an in-app dialog bound to the current
+third and clock version. A change to either invalidates the confirmation.
+An explicit final confirmation opens Results. The finish
+action names achievements only when enabled. Results shows the outcome directly
+and retains recovery messages if the finish or subsequent read is uncertain.
 
 Existing league-scoped scorers and organisers may score unfinished games.
 Finished corrections still require an organiser and explicit correction entry.
@@ -21,8 +34,11 @@ check the current capability; backend authorization remains authoritative.
 ## Goal mutation ownership
 
 One unresolved operation owns its kind, method, path, serialized body,
-idempotency key and event identity. Undo additionally captures the expected
-latest event. A retry cannot use edited fields, a new event, a newer last goal
+idempotency key and event identity. Deleting the newest goal uses
+the guarded undo endpoint with the expected event ID. Deleting an older goal
+addresses that exact event. A legacy ID with surrounding whitespace also uses
+the exact event endpoint because the undo contract trims its input. A target
+that neither request can represent exactly is read-only. A retry cannot use edited fields, a new event, a newer last goal
 or a fresh key. Pending and uncertain operations block competing goal and clock
 writes; read-only navigation remains available. There is no automatic retry.
 
@@ -38,6 +54,48 @@ The record is local to the mounted page, not new durable or offline state.
 Reloading reads the server and does not automatically replay a saved operation.
 This does not introduce multi-scorekeeper editing or guarantee attribution of
 another actor's concurrent actions.
+
+## Shared match clock
+
+An organiser or scorer can pause or resume the active third. The server
+records the UTC boundaries on the existing game. A paused third is still
+active. The clock freezes at the server's pause time even on a slow handset.
+The browser projects running time locally and reconciles on the normal
+visible-page cadence and after wake. A remote change can take one refresh
+to appear. Device skew can affect the running display. Goal timing always
+comes from the server.
+
+Each completed pause contributes two to the version, an open pause one.
+The pair of third and version identifies a single transition. At most 100
+intervals per third bound the metadata. Pause at the limit returns a conflict
+and leaves End third available. Ending during a hold closes that interval.
+The repository reads the game and latest goal revision consistently and
+conditions both in one transaction. A racing goal also checks the game.
+Only an explicit transaction contention response can trigger up to three
+bounded server retries of that same conditional write. Transport errors and
+failed conditions go directly to the existing recovery path.
+A first losing save with a definite game conflict leaves the draft editable.
+An earlier uncertain write retains its original request and recovery controls.
+
+Live goal creation includes the observed third and version. An open goal
+survives a pause, including its assists. New saves wait for Resume. The ref
+checks and submits the goal at the current playing time. There is no automatic
+save or backdating. Edits retain their original time. Finished corrections
+omit the live clock. Legacy clients can still save in an uninterrupted third.
+Their unversioned saves and end requests are refused once a third has paused.
+
+Playing time at an instant is wall time from the start minus each interval
+up to that instant. Round to seconds once after subtraction. Apply the same
+calculation to the history evidence for goal creation and third ends.
+An event inside a pause cannot establish live timing. Existing matches need
+no backfill. Finishing and score comparison rules are unchanged.
+
+After a lost pause response, first read the game. Advancement of the original
+third's version or completion of that third settles the observed state. A
+negative or unavailable read keeps recovery visible. An explicit retry uses
+the same command and version. A conflict after uncertainty still needs an
+authoritative read. Automatic navigation to Results requires a local Finish
+game operation.
 
 ## Clock recovery and reads
 
@@ -63,13 +121,16 @@ including leaving and returning to the same view while a request is pending.
 
 ## Review, failure and rollback
 
-Review INV-002 (authority), INV-003 (idempotency), INV-005 (own goals and tallies),
-INV-006 (outcome), INV-008 (assists) and INV-009 (existing browser security).
-Architecture/security preparation verified the existing backend contracts before
-implementation; independent final reviews and executed evidence are recorded in
-the PR packet and design acceptance map.
+Review INV-002 (existing operator authority), INV-003 (exact goal retry),
+INV-004 (game metadata), INV-005 and INV-006 (totals and outcomes), INV-008
+(assist identities) and INV-009 (session and response protections).
+The clock adds no account fields, new table, index, IAM grant or migration.
 
-Rollback is redeployment of the validated parent frontend. No schema, API,
-permission, dependency or deployment migration needs reversal. A UI rollback
-does not undo a goal, correction or clock transition already committed. No
-rollback deployment or physical-device approval is implied by this document.
+Deploy the history reader, then the core API, then the site. Check the
+unauthenticated route smoke, two-client clock changes and the final result
+on disposable data. Before the first pause, the parent is a compatible
+rollback. After any pause, keep hold-aware API writers, history readers and
+a site able to resume and end that third. To suspend new pauses, block only
+new pause commands and hide Pause in a follow-up deployment. Preserve Resume,
+End third, stored intervals and versioned goal requests. Never replace game
+metadata with an old snapshot or erase a hold to repair a display issue.

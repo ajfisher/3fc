@@ -1,7 +1,10 @@
 export const ICON_NAMES = [
   "activity",
+  "arrow-down",
   "arrow-left-right",
   "arrow-right",
+  "arrow-up",
+  "arrow-up-down",
   "calendar-clock",
   "calendar-plus",
   "chevron-down",
