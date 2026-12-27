@@ -1268,7 +1268,7 @@
     return codewords;
   }
 
-  function createJoinQrSvg(value) {
+  function createJoinQrSvg(value, label = `Join QR code for ${value}`) {
     const data = qrDataCodewords(value);
     if (!data) {
       return "";
@@ -1382,8 +1382,7 @@
       }
     }
 
-    const label = escapeHtml(`Join QR code for ${value}`);
-    return `<svg data-ui="join-qr-svg" viewBox="0 0 ${viewBoxSize} ${viewBoxSize}" role="img" aria-label="${label}" xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#fff"/><path d="${path}" fill="#111"/></svg>`;
+    return `<svg data-ui="join-qr-svg" viewBox="0 0 ${viewBoxSize} ${viewBoxSize}" role="img" aria-label="${escapeHtml(label)}" xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#fff"/><path d="${path}" fill="#111"/></svg>`;
   }
 
   function renderJoinQrCode(container, joinUrl) {
@@ -2028,12 +2027,18 @@
 
   function initPlayerInvitation({ path, canManage, canOpen, isLocked, playerName, proofPlayerId = playerId => playerId }) {
     const invitationPanel = document.getElementById("player-invitation-panel");
+    const invitationTitle = document.getElementById("player-invitation-title");
     const invitationStatus = document.getElementById("player-invitation-status");
     const invitationCreate = document.getElementById("player-invitation-create");
     const invitationCopy = document.getElementById("player-invitation-copy");
+    const invitationShowQr = document.getElementById("player-invitation-show-qr");
+    const invitationQr = document.getElementById("player-invitation-qr");
+    const invitationSelf = document.getElementById("player-invitation-self");
+    const shareActions = { copy: invitationCopy, qr: invitationShowQr, self: invitationSelf };
     const invitationRevoke = document.getElementById("player-invitation-revoke");
     const invitationClose = document.getElementById("player-invitation-close");
     const invitationLink = document.getElementById("player-invitation-link");
+    let invitationOpenerId = null;
     let invitationPlayerId = null;
     let invitationTarget = null;
     let invitationMetadata = null;
@@ -2043,18 +2048,27 @@
     let invitationRevokeUnconfirmed = false;
     let invitationCleanup = null;
     let invitationGeneration = 0;
+    function hideInvitationQr() {
+      if (!invitationQr || !invitationShowQr) return;
+      invitationQr.hidden = true;
+      invitationQr.replaceChildren();
+      invitationShowQr.textContent = "Show QR code";
+      invitationShowQr.setAttribute("aria-expanded", "false");
+    }
     function discardPlayerInvitation() {
       invitationGeneration += 1;
       invitationLink.value = "";
+      dismissPlayerInvitation();
+      invitationOpenerId = null;
       invitationAttempt = null; invitationMetadata = null; invitationPlayerId = null;
       invitationTarget = null;
       invitationLoaded = false; invitationPending = false; invitationRevokeUnconfirmed = false;
       invitationCleanup = null;
-      invitationPanel.hidden = true;
       invitationMessage("");
     }
     window.addEventListener("threefc:player-proof-cleared", discardPlayerInvitation);
     window.addEventListener("threefc:player-proof-invalidated", discardPlayerInvitation);
+    window.addEventListener("pagehide", hideInvitationQr);
     function invitationMessage(text, error = false) {
       invitationStatus.textContent = text;
       invitationStatus.hidden = !text;
@@ -2075,16 +2089,27 @@
       window.ThreeFcPlayerProof.retireInvitation(invitationCleanup.proofId, invitationCleanup.playerId);
       invitationCleanup = null;
     }
+    function liveInvitation() {
+      return invitationMetadata?.state === "pending" && Date.parse(invitationMetadata.expiresAt) > Date.now();
+    }
+    function canUseInvitation() {
+      return invitationLoaded && !invitationPending && !invitationRevokeUnconfirmed && canManage() && !isLocked();
+    }
     function renderInvitation() {
-      const canIssue = invitationLoaded && canManage() && !isLocked();
-      invitationCreate.disabled = invitationPending || !canIssue || invitationRevokeUnconfirmed;
+      const canUse = canUseInvitation();
+      const canShare = invitationLoaded && !invitationAttempt && (invitationLink.value || !liveInvitation());
+      invitationCreate.hidden = Boolean(invitationShowQr && !invitationAttempt && !invitationMetadata);
+      invitationCreate.disabled = !canUse;
       invitationClose.disabled = invitationPending;
-      invitationCopy.disabled = invitationPending || Boolean(invitationAttempt) || !invitationLoaded;
-      invitationRevoke.disabled = invitationPending || !canIssue || Boolean(invitationAttempt);
+      for (const button of Object.values(shareActions)) {
+        if (!button) continue;
+        button.hidden = !canShare || (!invitationShowQr && !invitationLink.value);
+        button.disabled = !canUse || button.hidden;
+      }
+      invitationRevoke.disabled = invitationPending || !invitationLoaded || !canManage() || isLocked() || Boolean(invitationAttempt);
       invitationCreate.textContent = invitationAttempt ? "Retry link creation" : invitationMetadata ? "Replace private link" : "Create private link";
       invitationRevoke.hidden = !invitationMetadata || invitationMetadata.state !== "pending";
-      invitationCopy.hidden = !invitationLink.value;
-      document.getElementById("player-invitation-link-field").hidden = !invitationLink.value;
+      document.getElementById("player-invitation-link-field").hidden = !invitationLink.value || invitationRevokeUnconfirmed;
     }
     function invitationPath(suffix = "") { return invitationTarget?.paths[suffix] ?? null; }
     async function invitationRequest(path, options, onDispatch = null) {
@@ -2095,15 +2120,17 @@
     }
     async function openPlayerInvitation(playerId) {
       if (invitationPending || !canManage() || !canOpen(playerId)) return;
-      closeActionMenu();
+      closeActionMenu({ restoreFocus: true });
+      invitationOpenerId = playerId;
       if (invitationPlayerId !== playerId && (invitationAttempt || invitationRevokeUnconfirmed)) {
-        invitationPanel.hidden = false;
+        if (!invitationPanel.open) invitationPanel.showModal();
         invitationMessage("Finish checking the previous profile-link request before starting another one.", true);
         return;
       }
-      if (invitationPlayerId === playerId && invitationLoaded) {
-        invitationPanel.hidden = false;
-        document.getElementById("player-invitation-title").focus();
+      if (invitationPlayerId === playerId && invitationLoaded && (invitationPanel.open || invitationAttempt || invitationRevokeUnconfirmed)) {
+        renderInvitation();
+        if (!invitationPanel.open) invitationPanel.showModal();
+        invitationTitle.focus();
         return;
       }
       invitationPlayerId = playerId; invitationMetadata = null; invitationAttempt = null;
@@ -2113,25 +2140,30 @@
       const generation = ++invitationGeneration;
       invitationRevokeUnconfirmed = false;
       invitationLoaded = false; invitationPending = true; invitationLink.value = "";
-      invitationPanel.hidden = false;
-      document.getElementById("player-invitation-title").textContent = `Invite ${playerName(playerId)} to link their profile`;
-      document.getElementById("player-invitation-title").focus();
+      hideInvitationQr();
+      invitationTitle.textContent = `Invite ${playerName(playerId)} to link their profile`;
       invitationMessage("Checking profile link…"); renderInvitation();
+      if (!invitationPanel.open) invitationPanel.showModal();
+      invitationTitle.focus();
       try {
         const result = await invitationRequest(invitationPath(), { method: "GET", cache: "no-store" });
         if (generation !== invitationGeneration) return;
         if (result.invitation !== null && (typeof result.invitation?.proofId !== "string" || typeof result.invitation?.expiresAt !== "string")) throw new Error("invite_unconfirmed");
         invitationMetadata = result.invitation;
         invitationLoaded = true;
-        invitationMessage(invitationMetadata ? "A private link already exists. Replace it if you need a new copy." : "");
+        if (liveInvitation()) {
+          const saved = window.ThreeFcPlayerProof.forPlayer(invitationTarget.playerId);
+          if (saved?.proofId === invitationMetadata.proofId) invitationLink.value = window.ThreeFcPlayerProof.shareLink(saved);
+        }
+        invitationMessage(liveInvitation() && !invitationLink.value ? "A private link already exists. Replace it if you need a new copy." : "");
       } catch {
         if (generation !== invitationGeneration) return;
         invitationMessage("Could not check this player’s link. Close this panel and try again.", true);
       } finally { if (generation === invitationGeneration) { invitationPending = false; renderInvitation(); } }
     }
-    invitationCreate?.addEventListener("click", async () => {
-      if (invitationPending || !invitationLoaded || invitationRevokeUnconfirmed || !canManage() || isLocked()) return;
-      if (!invitationAttempt && invitationMetadata && !window.confirm("Replace this private link? The previous link will stop working. Share the new link privately.")) return;
+    async function createInvitation(action) {
+      if (!canUseInvitation()) return;
+      if (!invitationAttempt && liveInvitation() && !window.confirm("Replace this private link? The previous link will stop working. Share the new link privately.")) return;
       const generation = invitationGeneration;
       let dispatched = false;
       invitationPending = true; renderInvitation(); invitationMessage("Creating private link…");
@@ -2140,20 +2172,23 @@
         if (!invitationAttempt) {
           const proof = await window.ThreeFcPlayerProof.create(`invite:${randomSuffix(24)}`);
           if (generation !== invitationGeneration) return;
-          invitationAttempt = { proof, previousProofId: invitationMetadata?.proofId ?? null, previousLink: invitationLink.value, body: JSON.stringify({ proofId: proof.proofId, verifier: proof.verifier,
+          invitationAttempt = { proof, action, previousProofId: invitationMetadata?.proofId ?? null, previousLink: invitationLink.value, body: JSON.stringify({ proofId: proof.proofId, verifier: proof.verifier,
             replacesProofId: invitationMetadata?.proofId ?? null }) };
         }
         const result = await invitationRequest(invitationPath(), { method: "POST", headers: { "Content-Type": "application/json" }, body: invitationAttempt.body }, () => {
           dispatched = true;
           invitationLink.value = "";
+          hideInvitationQr();
           renderInvitation();
         });
         if (generation !== invitationGeneration) return;
         const record = window.ThreeFcPlayerProof.attach(invitationAttempt.proof, result.invitation, invitationTarget.playerId, invitationAttempt.previousProofId);
         invitationMetadata = { ...result.invitation, state: "pending" };
         invitationLink.value = window.ThreeFcPlayerProof.shareLink(record);
+        action = invitationAttempt.action;
         invitationAttempt = null;
         invitationMessage(`Private link created. It expires on ${new Date(result.invitation.expiresAt).toLocaleString()}.`);
+        return action;
       } catch (error) {
         if (generation !== invitationGeneration) return;
         if (error.statusCode === 503 && error.responseCode === "claims_unavailable" && invitationAttempt && !invitationAttempt.uncertain) {
@@ -2182,7 +2217,7 @@
             : "Your browser could not keep the private link. Allow site storage and try again.", true);
         }
       } finally { if (generation === invitationGeneration) { invitationPending = false; renderInvitation(); } }
-    });
+    }
     invitationRevoke?.addEventListener("click", async () => {
       if (invitationPending || invitationAttempt || !invitationMetadata || !canManage() || isLocked()) return;
       if (!invitationRevokeUnconfirmed && !window.confirm("Revoke this private link? Anyone who received it will no longer be able to use it.")) return;
@@ -2192,7 +2227,7 @@
       invitationPending = true; renderInvitation();
       try {
         finishInvitationCleanup();
-        const result = await invitationRequest(invitationPath("/revoke"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ proofId: invitationMetadata.proofId }) }, () => { dispatched = true; });
+        const result = await invitationRequest(invitationPath("/revoke"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ proofId: invitationMetadata.proofId }) }, () => { dispatched = true; hideInvitationQr(); });
         if (generation !== invitationGeneration) return;
         if (result.revoked !== true) throw new Error("revoke_unconfirmed");
         invitationMetadata.state = "revoked"; invitationLink.value = "";
@@ -2220,29 +2255,76 @@
         const owned = finishFocus();
         if (generation === invitationGeneration) {
           invitationPending = false; renderInvitation();
-          if (owned && invitationRevoke.hidden && !invitationPanel.hidden) { invitationStatus.tabIndex = -1; invitationStatus.focus(); }
+          if (owned && invitationRevoke.hidden && invitationPanel.open) { invitationStatus.tabIndex = -1; invitationStatus.focus(); }
         }
       }
     });
-    invitationCopy?.addEventListener("click", async () => {
-      if (!invitationLink.value || invitationPending || isLocked() || !canManage()) return;
+    async function useInvitation(action) {
+      if (!canUseInvitation()) return;
       const generation = invitationGeneration;
-      try { await navigator.clipboard.writeText(invitationLink.value); if (generation === invitationGeneration) invitationMessage("Private link copied."); }
-      catch { if (generation === invitationGeneration) { invitationLink.focus(); invitationLink.select(); invitationMessage("Copy failed. Select and copy the link above.", true); } }
-    });
+      const finishFocus = trackInteractionFocus(invitationPanel);
+      try {
+        if (action === "replace" || !liveInvitation()) {
+          action = await createInvitation(action);
+        }
+        if (generation !== invitationGeneration || !invitationPanel.open || !canUseInvitation() || !invitationLink.value || !liveInvitation()) return;
+        if (action === "self") {
+          navigateTo(window.ThreeFcPlayerProof.destination(invitationMetadata.proofId));
+        } else if (action === "qr") {
+          if (!invitationQr.hidden) { hideInvitationQr(); return; }
+          const saved = window.ThreeFcPlayerProof.forPlayer(invitationTarget.playerId);
+          const svg = saved?.proofId === invitationMetadata.proofId
+            ? createJoinQrSvg(window.ThreeFcPlayerProof.shareLink(saved, true), "QR code for the private player profile link") : "";
+          if (!svg) { invitationMessage("QR code unavailable. Copy the private link instead.", true); return; }
+          invitationQr.innerHTML = svg;
+          invitationQr.hidden = false;
+          invitationShowQr.setAttribute("aria-expanded", "true");
+          invitationShowQr.textContent = "Hide QR code";
+          invitationQr.scrollIntoView({ block: "nearest" });
+        } else if (action === "copy") {
+          const url = invitationLink.value;
+          const stillCurrent = () => generation === invitationGeneration && invitationPanel.open && canUseInvitation() && invitationLink.value === url;
+          try {
+            await navigator.clipboard.writeText(url);
+            if (stillCurrent()) invitationMessage("Private link copied.");
+          } catch {
+            if (stillCurrent()) {
+              if (finishFocus()) { invitationLink.focus(); invitationLink.select(); }
+              invitationMessage("Copy failed. Select and copy the private link.", true);
+            }
+          }
+        }
+      } finally {
+        if (finishFocus() && generation === invitationGeneration && invitationPanel.open && document.activeElement === document.body) {
+          const actionButton = shareActions[action];
+          if (actionButton && !actionButton.disabled) actionButton.focus();
+          else if (!invitationCreate.hidden && !invitationCreate.disabled) invitationCreate.focus();
+          else invitationClose.focus();
+        }
+      }
+    }
+    invitationCreate?.addEventListener("click", () => { void useInvitation("replace"); });
+    for (const [action, button] of Object.entries(shareActions)) {
+      button?.addEventListener("click", () => { if (!button.disabled) void useInvitation(action); });
+    }
+    function dismissPlayerInvitation() {
+      hideInvitationQr();
+      invitationPanel.close();
+    }
     function closePlayerInvitation() {
       if (invitationPending) return;
-      invitationPanel.hidden = true;
-      const card = [...root.querySelectorAll('[data-player-id]')].find((node) => node.getAttribute("data-player-id") === invitationPlayerId);
-      (card?.querySelector('[data-action="toggle-action-menu"]') ?? card?.querySelector('[data-action="invite-player-profile"]'))?.focus();
+      dismissPlayerInvitation();
+      const card = [...root.querySelectorAll('[data-player-id]')].find((node) => node.getAttribute("data-player-id") === invitationOpenerId);
+      (card?.querySelector('[data-action="toggle-action-menu"]') ?? card?.querySelector('[data-action="invite-player-profile"]'))?.focus({ preventScroll: true });
     }
     invitationClose?.addEventListener("click", closePlayerInvitation);
-    invitationPanel?.addEventListener("keydown", (event) => { if (event.key === "Escape") { event.preventDefault(); closePlayerInvitation(); } });
+    invitationPanel.addEventListener("cancel", (event) => { event.preventDefault(); closePlayerInvitation(); });
     root.addEventListener("click", (event) => {
       const target = event.target instanceof Element ? event.target.closest('[data-action="invite-player-profile"]') : null;
       if (target) void openPlayerInvitation(target.getAttribute("data-player-id"));
     });
     return {
+      dismiss: dismissPlayerInvitation,
       discard: discardPlayerInvitation,
       hasPending: () => Boolean(invitationPending || invitationAttempt || invitationRevokeUnconfirmed),
       ownsRequest: requestPath => invitationPending && [invitationPath(), invitationPath("/revoke")].includes(requestPath),
@@ -2377,7 +2459,7 @@
           actions.setAttribute("data-ui", "player-actions");
           actions.innerHTML = renderClientActionMenu(`directory-player-${encodeURIComponent(player.playerId)}`, player.nickname,
             renderClientIconButton({ icon: "user-round-plus", label: `Invite ${player.nickname} to link their profile`, text: "Invite to link profile",
-              attributes: { "data-action": "invite-player-profile", "data-player-id": player.playerId } }));
+              attributes: { "data-action": "invite-player-profile", "data-player-id": player.playerId, "aria-haspopup": "dialog" } }));
           heading.append(actions);
         }
         row.append(heading);
@@ -2482,6 +2564,7 @@
     });
     function showDestination(focus = false) {
       const players = window.location.hash === "#players";
+      if (!players) invitations.dismiss();
       panel.hidden = !players; if (seasonPanel) seasonPanel.hidden = players;
       for (const anchor of root.querySelectorAll("[data-league-destination]")) {
         const active = (anchor.dataset.leagueDestination === "players") === players;
@@ -3639,6 +3722,7 @@
         modePositions.set(previousMode, Math.max(0, window.scrollY - gameNavTop()));
       }
       if (previousMode !== mode) {
+        if (previousMode === "players") playerInvitation.dismiss();
         if (endThirdDialog.open) endThirdDialog.close();
         clearGameSuccess();
         root.removeAttribute("data-compact-score");
@@ -5653,7 +5737,7 @@
         const invitePath = invitationPath("", player.playerId);
         return `<div data-ui="player-access" data-testid="player-access" data-state="unclaimed">
           ${invitePath ? renderClientActionMenu(`player-actions-${encodeURIComponent(player.playerId)}`, player.nickname,
-            `<button data-ui="row-action" type="button" data-action="invite-player-profile" ${playerIdentityAttribute(player.playerId)}>Invite to link profile</button>`,
+            `<button data-ui="row-action" type="button" data-action="invite-player-profile" aria-haspopup="dialog" ${playerIdentityAttribute(player.playerId)}>Invite to link profile</button>`,
             { "data-player-management": "" }) : '<small>Profile linking is unavailable for this player. Ask for help.</small>'}
         </div>`;
       }
