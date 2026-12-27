@@ -4,11 +4,16 @@ import { GetItemCommand, QueryCommand, ScanCommand, PutItemCommand, DeleteItemCo
   TransactGetItemsCommand, TransactWriteItemsCommand, type AttributeValue, type TransactWriteItem } from '@aws-sdk/client-dynamodb';
 import { ThreeFcRepository } from '../data/repository.js';
 import { identityDirectorySk, identityItem } from '../data/player-identity.js';
+import { historyGameScopeKey, historyGameScopeSchema } from '../data/player-history-work.js';
 
 type Item = Record<string, AttributeValue>;
 const at = '2026-10-03T11:05:00.000Z';
 const key = (item: Item) => JSON.stringify([item.pk!.S, item.sk!.S]);
 const body = (item: Item) => JSON.parse(item.data!.S!) as Record<string, any>;
+const priorRevision = '137854a2-5b50-4932-aa00-81409fb2203d';
+function seedHistorySource(client: WriterClient) {
+  client.seed('LEAGUE#league', 'HISTORY_SOURCE', 'playerHistorySource', { leagueId: 'league', version: 1, revision: priorRevision });
+}
 
 /** Small transactional fake: checks every condition before applying any write, and can reject
  * the exact transaction containing history work. No separate-write history implementation passes. */
@@ -117,7 +122,7 @@ function harness(status: 'live' | 'finished' | 'scheduled' = 'finished', include
 }
 const goalInput = { gameId: 'game', eventId: 'goal', actorUserId: 'admin', scorerPlayerId: 'red', assistPlayerIds: [],
   scoringTeamId: 'red' as const, concedingTeamId: 'blue' as const, ownGoal: false, allowFinished: true };
-function assertAtomic(client: WriterClient, reason: string, domainType: string) {
+function assertAtomic(client: WriterClient, reason: string, domainType: string, previousRevision?: string | null) {
   const txn = [...client.transactions].reverse().find(actions => actions.some(action => {
     const item = action.Put?.Item;
     return item?.entityType?.S === 'playerHistoryWork' && body(item).reason === reason;
@@ -128,6 +133,14 @@ function assertAtomic(client: WriterClient, reason: string, domainType: string) 
   const work = txn.find(action => action.Put?.Item?.entityType?.S === 'playerHistoryWork')!.Put!.Item!;
   assert.equal(body(source).revision, body(work).revision);
   assert.equal(txn.filter(action => action.Put?.Item?.entityType?.S === 'playerHistoryWork').length, 1);
+  if (previousRevision === undefined) return;
+  const scope = txn.find(action => action.Put?.Item?.entityType?.S === 'playerHistoryGameScope')?.Put?.Item;
+  if (previousRevision === null) { assert.equal(scope, undefined); return; }
+  assert(scope, 'missing scope link alongside authoritative writes');
+  const { leagueId, gameId, revision } = body(work);
+  const scopeKey = historyGameScopeKey(leagueId, revision);
+  assert.equal(scope.pk.S, scopeKey.pk); assert.equal(scope.sk.S, scopeKey.sk);
+  assert.deepEqual(historyGameScopeSchema.parse(body(scope)), { version: 1, leagueId, gameId, revision, previousRevision });
 }
 
 function assertPublic(value: unknown) {
@@ -138,10 +151,11 @@ function assertPublic(value: unknown) {
 test('normal and legacy completion publish atomic obligations; completed replay publishes nothing', async () => {
   for (const legacy of [false, true]) {
     const { repository, client } = harness(legacy ? 'finished' : 'live');
+    seedHistorySource(client);
     const game = client.read('GAME#game', 'METADATA')!, value = body(game);
     value.thirds[2].finishedAt = '2026-10-03T11:00:00.000Z'; if (legacy) value.result = null;
     game.data = { S: JSON.stringify(value) };
-    await repository.finishGame({ gameId: 'game' }); assertAtomic(client, 'game-finished', 'game');
+    await repository.finishGame({ gameId: 'game' }); assertAtomic(client, 'game-finished', 'game', legacy ? null : priorRevision);
     assert.equal(client.work().length, 1);
     await repository.finishGame({ gameId: 'game' }); assert.equal(client.work().length, 1);
   }
@@ -149,7 +163,9 @@ test('normal and legacy completion publish atomic obligations; completed replay 
 
 test('finished goal additions, corrections and deletion commit provenance and work with source data', async () => {
   const { repository, client } = harness();
-  assertPublic(await repository.createGoal(goalInput)); assertAtomic(client, 'goal-changed', 'goal');
+  seedHistorySource(client);
+  assertPublic(await repository.createGoal(goalInput)); assertAtomic(client, 'goal-changed', 'goal', priorRevision);
+  const creationRevision = client.work()[0].revision;
   await assert.rejects(repository.createGoal(goalInput), /already been created/);
   assert.equal(client.work().length, 1, 'duplicate creation must not publish an obligation');
   assertPublic(await repository.listGoalEvents('game'));
@@ -159,6 +175,8 @@ test('finished goal additions, corrections and deletion commit provenance and wo
   const correction = { gameId: 'game', eventId: 'goal', actorUserId: 'admin', assistPlayerIds: ['yellow'], allowFinished: true,
     operationId: 'edit-once', operationRequestHash: 'hash' };
   const updated = await repository.updateGoal(correction); assertPublic(updated); assert.equal(client.work().length, 2);
+  assertAtomic(client, 'goal-changed', 'goal', creationRevision);
+  const correctionRevision = client.work()[1].revision;
   goal = [...client.items.values()].find(item => item.entityType.S === 'goal')!;
   assert.deepEqual(body(goal).timingProvenance, { version: 1, kind: 'post_completion' });
   const replayed = await repository.updateGoal(correction); assertPublic(replayed); assert.deepEqual(replayed, updated);
@@ -172,7 +190,7 @@ test('finished goal additions, corrections and deletion commit provenance and wo
   const deleted = await repository.deleteGoal(deletion); assertPublic(deleted);
   const deletedReplay = await repository.deleteGoal(deletion); assertPublic(deletedReplay); assert.deepEqual(deletedReplay, deleted);
   assertPublic(await repository.listGoalAuditEntries('game'));
-  assertAtomic(client, 'goal-changed', 'goalAudit'); assert.equal(client.work().length, 3);
+  assertAtomic(client, 'goal-changed', 'goalAudit', correctionRevision); assert.equal(client.work().length, 3);
   for (const audit of [...client.items.values()].filter(item => item.entityType.S === 'goalAudit')) {
     const value = body(audit); assert.deepEqual((value.after ?? value.before).timingProvenance, { version: 1, kind: 'post_completion' });
   }
@@ -207,6 +225,7 @@ test('finished undo and its saved replay preserve audit evidence while returning
 test('both finished roster assignment entry points enqueue once; exact assignment replay stays quiet', async () => {
   for (const direct of [false, true]) {
     const { repository, client } = harness();
+    seedHistorySource(client);
     if (direct) {
       await repository.assignRosterPlayer({ gameId: 'game', playerId: 'late', teamId: 'red', allowFinished: true });
       await repository.assignRosterPlayer({ gameId: 'game', playerId: 'late', teamId: 'red', allowFinished: true });
@@ -214,7 +233,8 @@ test('both finished roster assignment entry points enqueue once; exact assignmen
       await repository.addExistingLeaguePlayer({ gameId: 'game', playerId: 'late', teamId: 'red', userIds: ['admin'], allowFinished: true });
       await repository.addExistingLeaguePlayer({ gameId: 'game', playerId: 'late', teamId: 'red', userIds: ['admin'], allowFinished: true });
     }
-    assertAtomic(client, 'roster-changed', 'roster'); assert.equal(client.work().length, 1);
+    assertAtomic(client, 'roster-changed', 'roster', priorRevision); assert.equal(client.work().length, 1);
+    assert.equal(client.work()[0].playerId, 'late');
   }
 });
 

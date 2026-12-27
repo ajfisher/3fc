@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { GetItemCommand, QueryCommand, TransactWriteItemsCommand, type TransactWriteItem } from '@aws-sdk/client-dynamodb';
+import { BatchGetItemCommand, GetItemCommand, QueryCommand, TransactWriteItemsCommand, type TransactWriteItem } from '@aws-sdk/client-dynamodb';
 import { ACHIEVEMENT_RULE_VERSION } from '@3fc/contracts';
 import { HistoryCoordinator, historyJobKey, publicationCurrent } from '../data/player-history-coordinator.js';
 import { activateHistory, disableHistoryReadiness, readHistoryReadiness, type HistoryActivationManifest } from '../data/player-history-readiness.js';
 import { historyKey, historyRow, type HistoryItem } from '../data/player-history-model.js';
 import { PlayerHistoryStore } from '../data/player-history-store.js';
-import { historyMutationItems } from '../data/player-history-work.js';
+import { historyGameMutationItems, historyMutationItems } from '../data/player-history-work.js';
+import { historyPublicationCurrent, readHistoryCoverage } from '../data/player-history-coverage.js';
 import { identityDirectorySk, identityGameSk, identityTombstoneSk } from '../data/player-identity.js';
 import type { HistoryQueueReference } from '../history-transport.js';
 import { goalSk } from '../data/keys.js';
@@ -34,6 +35,17 @@ class MemoryClient {
     if (command instanceof GetItemCommand) {
       assert.equal(command.input.ConsistentRead, true); assert(command.input.Key);
       return { Item: structuredClone(this.items.get(key(command.input.Key))) };
+    }
+    if (command instanceof BatchGetItemCommand) {
+      const responses: Record<string, HistoryItem[]> = {};
+      for (const [table, request] of Object.entries(command.input.RequestItems ?? {})) {
+        assert.equal(request.ConsistentRead, true);
+        responses[table] = (request.Keys ?? []).flatMap(target => {
+          const item = this.items.get(key(target));
+          return item ? [structuredClone(item)] : [];
+        });
+      }
+      return { Responses: responses };
     }
     if (command instanceof QueryCommand) {
       const input = command.input; this.queries.push(structuredClone(input));
@@ -112,11 +124,16 @@ test('directory activation after completed backfill publishes a new zero-appeara
   await drain(coordinator, directoryRef); await drain(coordinator, ref);
   assert.equal((await coordinator.status('league'))?.phase, 'complete');
   const before = sourceRevision(client);
+  const previousPublication = await store.getPublication('league', 'player');
+  const previousJob = client.read('LEAGUE#league', historyJobKey('player'));
+  assert(previousPublication);
   addPlayer(client, 'new-player');
   client.seed('LEAGUE#league', 'PLAYER_DIRECTORY', 'playerDirectoryRevision', { revision: 'directory-2' });
   assert.equal(await store.getPublication('league', 'new-player'), null);
   await drain(coordinator, directoryRef);
-  assert.notEqual(sourceRevision(client), before);
+  assert.equal(sourceRevision(client), before);
+  assert.deepEqual(await store.getPublication('league', 'player'), previousPublication);
+  assert.deepEqual(client.read('LEAGUE#league', historyJobKey('player')), previousJob);
   const publication = await store.getPublication('league', 'new-player');
   assert(publicationCurrent(publication, sourceRevision(client), body(client.read('PLAYER_HISTORY', 'CONTROL')!).revision));
   assert.equal((await store.getSummary('league', 'new-player', { scope: 'career', seasonId: null }))?.state.totals.played, 0);
@@ -203,7 +220,8 @@ test('directory bridge obeys readiness and league tombstones without creating un
 });
 
 test('concurrent initial directory bridges commit only one receipt and work marker', async () => {
-  const { client, coordinator } = await fixture();
+  const { client, coordinator, ref } = await fixture();
+  client.remove('LEAGUE#league', 'HISTORY_SOURCE'); client.remove('LEAGUE#league', ref.key);
   const before = [...client.items.values()].filter(item => item.entityType.S === 'playerHistoryWork').length;
   const results = await Promise.all([coordinator.process(directoryRef), coordinator.process(directoryRef)]);
   assert(results.every(result => !result.done));
@@ -211,6 +229,88 @@ test('concurrent initial directory bridges commit only one receipt and work mark
   const receipt = body(client.read('LEAGUE#league', 'HISTORY_DIRECTORY')!);
   assert.equal(body(client.read('LEAGUE#league', receipt.workKey)!).revision, sourceRevision(client));
   await drain(coordinator, directoryRef);
+});
+
+test('directory bootstrap cannot replace a history source created by a racing match write', async () => {
+  const { client, coordinator, ref, store } = await fixture();
+  client.remove('LEAGUE#league', 'HISTORY_SOURCE'); client.remove('LEAGUE#league', ref.key);
+  client.beforeCommit = actions => {
+    if (!writes(actions, 'playerHistoryDirectoryReceipt')) return;
+    client.beforeCommit = null;
+    client.seed('LEAGUE#league', 'HISTORY_SOURCE', 'playerHistorySource', { leagueId: 'league', version: 1, revision: 'match' });
+  };
+  assert.deepEqual(await coordinator.process(directoryRef), { done: false });
+  assert.equal(client.read('LEAGUE#league', 'HISTORY_DIRECTORY'), undefined);
+  await drain(coordinator, directoryRef);
+  assert.equal(sourceRevision(client), 'match');
+  assert.equal((await store.getPublication('league', 'player'))?.sourceRevision, 'match');
+});
+
+function seedScopedGame(client: MemoryClient, players: string[]) {
+  const teams = ['red', 'blue', 'yellow'];
+  client.seed('GAME#scope-game', 'METADATA', 'game', { leagueId: 'league', gameId: 'scope-game',
+    seasonId: 'winter', gameStartTs: at, finishedAt: at, status: 'finished', thirdLengthMinutes: 20 });
+  for (const teamId of teams) client.seed('GAME#scope-game', `TEAM#${teamId}`, 'gameTeam',
+    { gameId: 'scope-game', teamId, scored: 0, conceded: 0 });
+  for (const [index, playerId] of players.entries()) {
+    const teamId = teams[index % teams.length];
+    client.seed('GAME#scope-game', `ROSTER#${teamId}#${playerId}`, 'roster', { gameId: 'scope-game', playerId, teamId });
+    client.seed(`PLAYER#${playerId}`, identityGameSk('scope-game'), 'playerGameMembership',
+      { leagueId: 'league', gameId: 'scope-game', seasonId: 'winter', gameStartTs: at, playerId });
+  }
+}
+async function scopedGameWork(client: MemoryClient, reason: 'game-finished' | 'roster-changed' = 'game-finished'): Promise<HistoryQueueReference> {
+  await client.send(new TransactWriteItemsCommand({ TransactItems:
+    await historyGameMutationItems(client, 'table', { leagueId: 'league', reason, gameId: 'scope-game' }, at) }));
+  return { version: 1, kind: 'work', leagueId: 'league', key: `HISTORY_WORK#${sourceRevision(client)}` };
+}
+
+test('proved finished-game changes rebuild the complete affected roster and retain unrelated histories across revisions', async () => {
+  const { client, coordinator, store, ref } = await fixture(['player', 'other', 'outsider']);
+  await drain(coordinator, directoryRef); await drain(coordinator, ref);
+  const baseline = sourceRevision(client), unaffected = await store.getPublication('league', 'outsider');
+  assert(unaffected);
+  seedScopedGame(client, ['player']);
+  const finish = await scopedGameWork(client);
+  await drain(coordinator, finish);
+  assert.equal((await coordinator.status('league'))?.checked, 1);
+  assert.equal((await store.getSummary('league', 'player', { scope: 'career', seasonId: null }))?.state.totals.played, 1);
+  assert.deepEqual(await store.getPublication('league', 'outsider'), unaffected);
+
+  seedScopedGame(client, ['player', 'other']);
+  addPlayer(client, 'roster-newcomer');
+  client.seed('LEAGUE#league', 'PLAYER_DIRECTORY', 'playerDirectoryRevision', { revision: 'directory-roster' });
+  const correction = await scopedGameWork(client, 'roster-changed');
+  await drain(coordinator, correction);
+  assert.equal((await coordinator.status('league'))?.checked, 4);
+  assert(await store.getPublication('league', 'roster-newcomer'));
+  assert.equal((await store.getSummary('league', 'other', { scope: 'career', seasonId: null }))?.state.totals.played, 1);
+  const scope = readHistoryCoverage(client.read('LEAGUE#league', 'HISTORY_COVERAGE'), 'league');
+  assert.equal(scope?.revisions[0], baseline);
+  assert.equal(scope?.revisions.length, 3);
+  assert(historyPublicationCurrent(unaffected, { leagueId: 'league', playerId: 'outsider',
+    sourceRevision: sourceRevision(client), readinessRevision: body(client.read('PLAYER_HISTORY', 'CONTROL')!).revision, coverage: scope }));
+  assert.deepEqual(await store.getPublication('league', 'outsider'), unaffected);
+  assert.equal((await getProfileSeasonDefault(client, 'table', 'league')).value?.sourceRevision, sourceRevision(client));
+
+  addPlayer(client, 'new-player');
+  client.seed('LEAGUE#league', 'PLAYER_DIRECTORY', 'playerDirectoryRevision', { revision: 'directory-later' });
+  await drain(coordinator, directoryRef);
+  assert.deepEqual(readHistoryCoverage(client.read('LEAGUE#league', 'HISTORY_COVERAGE'), 'league'), scope);
+  assert.deepEqual(await store.getPublication('league', 'outsider'), unaffected);
+});
+
+test('a skipped predecessor forces a fresh full sweep before later game-scoped reuse', async () => {
+  const { client, coordinator, store, ref } = await fixture(['player', 'outsider']);
+  await drain(coordinator, directoryRef); await drain(coordinator, ref);
+  const previous = await store.getPublication('league', 'outsider');
+  seedScopedGame(client, ['player']);
+  const earlier = await scopedGameWork(client);
+  const latest = await scopedGameWork(client, 'roster-changed');
+  await drain(coordinator, latest); await drain(coordinator, earlier);
+  assert.notEqual((await store.getPublication('league', 'outsider'))?.generation, previous?.generation);
+  assert.deepEqual(readHistoryCoverage(client.read('LEAGUE#league', 'HISTORY_COVERAGE'), 'league')?.revisions, [sourceRevision(client)]);
+  assert.equal((await coordinator.status('league'))?.checked, 2);
 });
 
 test('malformed directory receipts cannot suppress keyed recovery of their durable obligation', async () => {

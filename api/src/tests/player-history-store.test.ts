@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { GetItemCommand, QueryCommand, TransactWriteItemsCommand, type TransactWriteItem } from '@aws-sdk/client-dynamodb';
 import { PlayerHistoryStore, type HistoryCollector } from '../data/player-history-store.js';
-import { historyKey, historyPartition, historyRow, type HistoryGeneration, type HistoryItem } from '../data/player-history-model.js';
+import { historyHash, historyKey, historyPartition, historyRow, type HistoryGeneration, type HistoryItem } from '../data/player-history-model.js';
+import { historyStagingSealSk, sealHistoryStaging } from '../data/player-history-staging.js';
 import type { MatchFacts } from '../achievements/evaluate.js';
 
 const player = 'canonical/player';
@@ -47,9 +48,11 @@ function fixture() {
       assert(key);
       const prior = items.get(lookup(key));
       const expression = op.ConditionExpression;
-      if (expression === 'attribute_not_exists(pk)') return !prior;
+      if (expression === 'attribute_not_exists(pk)' || expression === 'attribute_not_exists(pk) AND attribute_not_exists(sk)') return !prior;
       if (expression === 'attribute_not_exists(pk) OR #data = :same') return !prior || prior.data.S === op.ExpressionAttributeValues![':same'].S;
       if (expression === '#data = :expected') return prior?.data.S === op.ExpressionAttributeValues![':expected'].S;
+      if (expression === '#data = :data AND #type = :type')
+        return prior?.data.S === op.ExpressionAttributeValues![':data'].S && prior?.entityType.S === op.ExpressionAttributeValues![':type'].S;
       assert.fail(`unrecognised condition ${expression}`);
     });
     if (conditions.some(value => !value)) throw Object.assign(new Error('conditional failure'), {
@@ -66,7 +69,7 @@ function fixture() {
       identityWriteVersion: 'identity-1', identityEpoch: 'epoch-1', checks: [{ ConditionCheck: { TableName: 'fixture',
         Key: historyKey('LEAGUE#league', 'HISTORY_SOURCE'), ConditionExpression: '#data = :expected',
         ExpressionAttributeNames: { '#data': 'data' }, ExpressionAttributeValues: { ':expected': source.data } } }] } });
-  return { store: new PlayerHistoryStore(client, 'fixture'), items, transactions, queries, spec,
+  return { client, store: new PlayerHistoryStore(client, 'fixture'), items, transactions, queries, spec,
     failWhen: (predicate: ((actions: TransactWriteItem[]) => boolean) | null) => { fail = predicate; },
     loseAckWhen: (predicate: ((actions: TransactWriteItem[]) => boolean) | null) => { loseAck = predicate; },
     changeSource() { items.set(lookup(source), historyRow('LEAGUE#league', 'HISTORY_SOURCE', 'historySource', { revision: 'source-2' })); } };
@@ -179,6 +182,64 @@ test('publication retains prior evidence and stable award IDs through revocation
   assert.equal([...f.items.values()].filter(item => item.entityType.S === 'playerHistoryPublicationAudit').length, 3);
   assert.equal([...f.items.values()].filter(item => item.entityType.S === 'playerHistoryAward' && JSON.parse(item.data.S!).id === award.id).length, 2);
   assert.equal([...f.items.values()].some(item => 'ttlEpoch' in item), false);
+});
+
+test('only superseded published staging can be sealed and sealed generations cannot be recreated', async () => {
+  const f = fixture(), before = f.spec('before'), after = f.spec('after');
+  const target = { leagueId: 'league', playerId: player, generation: before.generation };
+  const at = '2026-04-01T00:00:00.000Z', pk = historyPartition('league', player);
+  const sealKey = lookup(historyKey(pk, historyStagingSealSk(before.generation)));
+  const seals = (actions: TransactWriteItem[]) => actions.some(action => action.Put?.Item?.entityType.S === 'playerHistoryStagingSeal');
+  await complete(f.store, before, [facts(1)]);
+  await assert.rejects(sealHistoryStaging(f.client, 'fixture', target, at), /eligibility evidence/);
+  await f.store.publish(before);
+  await assert.rejects(sealHistoryStaging(f.client, 'fixture', target, at), /superseded/);
+  await complete(f.store, after, [facts(2)]); await f.store.publish(after);
+
+  const activeAuditKey = lookup(historyKey(pk, `PUBLICATION#${historyHash(after.generation)}`));
+  const activeAudit = f.items.get(activeAuditKey)!;
+  f.items.delete(activeAuditKey);
+  await assert.rejects(sealHistoryStaging(f.client, 'fixture', target, at), /eligibility evidence/);
+  f.items.set(activeAuditKey, activeAudit);
+
+  const job = historyRow('LEAGUE#league', `HISTORY_JOB#${historyHash(player)}`, 'playerHistoryJob',
+    { leagueId: 'league', playerId: player, status: 'failed', requestedRevision: before.context.sourceRevision, spec: before });
+  f.items.set(lookup(job), job);
+  await assert.rejects(sealHistoryStaging(f.client, 'fixture', target, at), /recovery reference/);
+  f.items.delete(lookup(job));
+  const comparison = historyRow('LEAGUE#league', 'HISTORY_COMPARE#before', 'playerHistoryComparison', { result: null });
+  f.items.set(lookup(comparison), comparison);
+  await assert.rejects(sealHistoryStaging(f.client, 'fixture', target, at), /comparison reference/);
+  f.items.delete(lookup(comparison));
+  assert.equal(f.items.has(sealKey), false);
+
+  f.loseAckWhen(seals);
+  const saved = await sealHistoryStaging(f.client, 'fixture', target, at);
+  assert.deepEqual(saved, { ...target, version: 1, sealedAt: at });
+  assert.deepEqual(await sealHistoryStaging(f.client, 'fixture', target, '2026-04-02T00:00:00.000Z'), saved);
+  assert.equal(f.transactions.filter(seals).length, 1);
+  assert.equal((await f.store.getPublication('league', player))?.generation, after.generation);
+  assert(f.items.has(lookup(historyKey(pk, `PUBLICATION#${historyHash(before.generation)}`))));
+  assert(f.items.delete(lookup(historyKey(pk, `GEN#${historyHash(before.generation)}#META`))));
+  await assert.rejects(f.store.beginGeneration(before), /History changed/);
+});
+
+test('the seal transaction rechecks recovery references that change after its reads', async () => {
+  const f = fixture(), before = f.spec('before'), after = f.spec('after');
+  await complete(f.store, before, []); await f.store.publish(before);
+  await complete(f.store, after, []); await f.store.publish(after);
+  const pk = historyPartition('league', player);
+  f.failWhen(actions => {
+    if (actions.some(action => action.Put?.Item?.entityType.S === 'playerHistoryStagingSeal')) {
+      const job = historyRow('LEAGUE#league', `HISTORY_JOB#${historyHash(player)}`, 'playerHistoryJob',
+        { leagueId: 'league', playerId: player, status: 'pending', requestedRevision: before.context.sourceRevision, spec: before });
+      f.items.set(lookup(job), job);
+    }
+    return false;
+  });
+  await assert.rejects(sealHistoryStaging(f.client, 'fixture',
+    { leagueId: 'league', playerId: player, generation: before.generation }, '2026-04-01T00:00:00.000Z'), /conditional failure/);
+  assert.equal(f.items.has(lookup(historyKey(pk, historyStagingSealSk(before.generation)))), false);
 });
 
 test('public history is bounded newest-first, season-indexed and rejects cross-scope or stale continuations', async () => {

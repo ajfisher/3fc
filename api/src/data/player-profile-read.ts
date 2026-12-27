@@ -8,6 +8,7 @@ import { identityCondition, PlayerIdentityError } from './player-identity.js';
 import { PlayerProfileAccess, type ProfileAccessSnapshot } from './player-profile-access.js';
 import { getProfileSeasonDefault } from './player-profile-season.js';
 import { historyReadinessSchema } from './player-history-readiness.js';
+import { HISTORY_COVERAGE_SK, historyPublicationCurrent, readHistoryCoverage } from './player-history-coverage.js';
 import { PlayerHistoryStore } from './player-history-store.js';
 import { IdentityReadCache } from './identity-read-cache.js';
 import { historyJobKey } from './player-history-coordinator.js';
@@ -86,7 +87,14 @@ export class PlayerProfileReadService {
         const ready = historyReadinessSchema.parse(historyBody(readiness, 'PLAYER_HISTORY', 'CONTROL', 'playerHistoryReadiness'));
         if (ready.manifest.tableName !== this.tableName) throw unavailable();
         freshness.revision = revision;
-        if (publication?.sourceRevision === revision && publication.readinessRevision === ready.revision && publication.ruleVersion === ACHIEVEMENT_RULE_VERSION) {
+        const scope = { leagueId, playerId, sourceRevision: revision, readinessRevision: ready.revision };
+        let current = historyPublicationCurrent(publication, scope);
+        if (!current && publication?.readinessRevision === ready.revision && publication.ruleVersion === ACHIEVEMENT_RULE_VERSION) {
+          const coverage = await this.get(pk, HISTORY_COVERAGE_SK);
+          checks.push(this.check(coverage, pk, HISTORY_COVERAGE_SK));
+          current = historyPublicationCurrent(publication, { ...scope, coverage: readHistoryCoverage(coverage, leagueId) });
+        }
+        if (current && publication) {
           freshness.status = 'ready'; freshness.coverage = 'complete'; freshness.computedAt = publication.calculatedAt;
         } else {
           freshness.status = 'updating';
@@ -146,7 +154,7 @@ export class PlayerProfileReadService {
     if (view.freshness.status === 'ready' && publication) {
       const fallback = await getProfileSeasonDefault(this.client, this.tableName, grant.league.leagueId);
       view.checks.push(identityCondition(this.tableName, fallback));
-      const currentFallback = fallback.value?.sourceRevision === publication.sourceRevision && fallback.value.readinessRevision === publication.readinessRevision ? fallback.value : null;
+      const currentFallback = fallback.value?.sourceRevision === view.freshness.revision && fallback.value.readinessRevision === publication.readinessRevision ? fallback.value : null;
       if (!selectedSeasonId) {
         if (!currentFallback) { view.freshness = { ...view.freshness, status: 'updating', coverage: 'unknown', computedAt: null }; }
         else selectedSeasonId = currentFallback.season?.seasonId ?? null;
