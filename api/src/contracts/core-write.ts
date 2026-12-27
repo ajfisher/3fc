@@ -95,6 +95,8 @@ export const playerProofCredentialSchema = z.object({
   secret: z.string().regex(PROOF_SECRET_PATTERN),
 }).strict();
 
+export const playerProofReferenceSchema = playerProofCredentialSchema.pick({ proofId: true });
+
 export const createPlayerInvitationRequestSchema = playerProofCreationSchema.extend({
   replacesProofId: z.string().regex(PROOF_ID_PATTERN).nullable().optional(),
 }).strict();
@@ -112,7 +114,10 @@ export const joinGameRequestSchema = z
   .strict();
 
 export const claimPlayerRequestSchema = z.object({
-  proof: playerProofCredentialSchema.extend({ confirmation: z.string().max(100) }).strict().optional(),
+  proof: z.union([
+    playerProofCredentialSchema.extend({ confirmation: z.string().max(100) }),
+    playerProofReferenceSchema.extend({ confirmation: z.string().max(100) }),
+  ]).optional(),
 }).strict();
 
 export const grantLeagueAccessRequestSchema = z

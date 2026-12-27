@@ -464,6 +464,10 @@
     let completionTimer = null;
     let completionStarted = false;
     const params = new URLSearchParams(window.location.search);
+    const fragment = new URLSearchParams(window.location.hash.slice(1));
+    const incomingClaim = fragment.has("claim");
+    let claimCancelled = false;
+    let claimRequest = null;
     let callbackState = null;
     try {
       const storedCallback = sessionStorage.getItem(CALLBACK_STORAGE_KEY);
@@ -485,12 +489,13 @@
     const incomingCode = params.get("code");
     const incomingOauthError = params.has("error");
     const hasIncomingEnvelope = window.location.search.length > 0 || window.location.hash.length > 0;
-    const token = incomingToken ??
+    const playerClaim = incomingClaim || (!hasIncomingEnvelope && callbackState?.playerClaim === true);
+    const token = incomingClaim ? fragment.get("claim") : incomingToken ??
       (!hasIncomingEnvelope && typeof callbackState?.token === "string" ? callbackState.token : null);
-    const oauthError = incomingOauthError || (!hasIncomingEnvelope && callbackState?.oauthError === true);
-    const code = incomingCode ??
+    const oauthError = !playerClaim && (incomingOauthError || (!hasIncomingEnvelope && callbackState?.oauthError === true));
+    const code = playerClaim ? null : incomingCode ??
       (!hasIncomingEnvelope && typeof callbackState?.code === "string" ? callbackState.code : null);
-    const callbackReturnTo = normalizeReturnTo(
+    const callbackReturnTo = playerClaim ? null : normalizeReturnTo(
       params.get("returnTo") ?? (!hasIncomingEnvelope ? callbackState?.returnTo : null),
     );
     const callbackCapturedAt = hasIncomingEnvelope ? Date.now() : callbackState?.capturedAt;
@@ -501,6 +506,7 @@
         JSON.stringify({
           capturedAt: callbackCapturedAt,
           ...(token ? { token } : {}),
+          ...(playerClaim ? { playerClaim: true } : {}),
           ...(code ? { code } : {}),
           ...(oauthError ? { oauthError: true } : {}),
           ...(callbackReturnTo ? { returnTo: callbackReturnTo } : {}),
@@ -529,15 +535,19 @@
       }
 
       setStatus(statusElement, "", "default");
-      if (recoveryLink instanceof HTMLAnchorElement) {
+      if (recoveryLink instanceof HTMLAnchorElement && (!playerClaim || fatal)) {
         recoveryLink.hidden = false;
       }
       if (completeButton instanceof HTMLButtonElement) {
         completeButton.hidden = fatal;
         completeButton.disabled = fatal;
       }
-      if (fatal && moveFocus && recoveryLink instanceof HTMLAnchorElement) {
-        recoveryLink.focus();
+      if (moveFocus) {
+        const target = fatal ? (playerClaim ? errorElement : recoveryLink) : completeButton;
+        if (target instanceof HTMLElement && !target.hidden) {
+          if (target === errorElement) target.tabIndex = -1;
+          target.focus();
+        }
       }
     }
 
@@ -553,10 +563,9 @@
       }
     }
 
-    const storedReturnTo = readStoredReturnTo("/setup");
-    const returnTo = callbackReturnTo ?? storedReturnTo;
+    const returnTo = playerClaim ? null : callbackReturnTo ?? readStoredReturnTo("/setup");
     if (recoveryLink instanceof HTMLAnchorElement) {
-      recoveryLink.href = `/sign-in?returnTo=${encodeURIComponent(returnTo)}`;
+      recoveryLink.href = returnTo ? `/sign-in?returnTo=${encodeURIComponent(returnTo)}` : "/sign-in";
       recoveryLink.addEventListener("click", clearCallbackState);
     }
 
@@ -574,8 +583,22 @@
 
       completeButton.hidden = false;
       completeButton.disabled = false;
+      let action = "complete";
+      if (playerClaim) {
+        if (copyElement instanceof HTMLElement) copyElement.hidden = true;
+        completeButton.textContent = "Continue";
+        const cancelClaim = () => {
+          claimCancelled = true;
+          claimRequest?.abort();
+          clearCallbackState();
+          showCallbackError("Reopen the invitation email to continue linking your profile.", true);
+        };
+        window.addEventListener("threefc:player-proof-cleared", cancelClaim);
+        window.addEventListener("threefc:player-proof-invalidated", cancelClaim);
+        window.addEventListener("pagehide", () => claimRequest?.abort());
+      }
       const completeMagicLink = async () => {
-        if (completionStarted || window.ThreeFcPlayerProof?.isBlocked?.()) {
+        if (completionStarted || claimCancelled || window.ThreeFcPlayerProof?.isBlocked?.()) {
           return;
         }
 
@@ -589,37 +612,67 @@
           copyElement.hidden = true;
         }
         completeButton.disabled = true;
-        setStatus(statusElement, "Completing sign-in…", "default");
+        const resending = action === "resend";
+        setStatus(statusElement, resending ? "Sending sign-in link…" : "Completing sign-in…", "default");
         const abortController = new AbortController();
+        if (playerClaim) claimRequest = abortController;
         const requestTimeout = window.setTimeout(() => {
           abortController.abort();
         }, COMPLETION_REQUEST_TIMEOUT_MS);
         let result;
         try {
-          result = await requestJson("/v1/auth/magic/complete", {
+          result = await requestJson(resending ? "/v1/auth/magic/resend-player-claim" : "/v1/auth/magic/complete", {
             method: "POST",
             credentials: "include",
             headers: {
               "Content-Type": "application/json",
             },
             signal: abortController.signal,
-            body: JSON.stringify({ token }),
+            body: JSON.stringify({ token, ...(action === "replace" ? { replaceAccount: true } : {}) }),
           });
         } catch {
+          if (claimCancelled) return;
           completionStarted = false;
-          showCallbackError("Sign in could not be completed. Please try again.");
+          showCallbackError(resending ? "Email delivery could not be confirmed. Check your inbox before trying again." : "Sign in could not be completed. Please try again.");
           return;
         } finally {
           window.clearTimeout(requestTimeout);
+          if (claimRequest === abortController) claimRequest = null;
+        }
+
+        if (claimCancelled) return;
+        if (resending && result.ok) {
+          completeButton.hidden = true;
+          statusElement?.classList.remove("sr-only");
+          setStatus(statusElement, "Check your inbox for a fresh link to continue.", "success");
+          return;
         }
 
         if (!result.ok) {
-          if (result.status === 400 || result.status === 401) {
+          const code = result.body?.code ?? result.body?.error;
+          if (playerClaim && !resending && result.status === 409 && code === "player_claim_account_conflict") {
+            action = "replace";
+            completionStarted = false;
+            completeButton.textContent = "Use the invited account";
+            showCallbackError("You’re signed in to a different account. Use the invited account to continue.", false, true);
+            return;
+          }
+          if (playerClaim && !resending && result.status === 401 && code === "player_claim_sign_in_expired") {
+            action = "resend";
+            completionStarted = false;
+            completeButton.textContent = "Email me a fresh link";
+            showCallbackError("This sign-in link has expired. Request a fresh one to keep linking your profile.", false, true);
+            return;
+          }
+          if (result.status === 400 || result.status === 401 ||
+              (playerClaim && result.status === 409 && code === "player_claim_unavailable")) {
             clearCallbackState();
-            showCallbackError("Sign in failed. Invalid or expired magic link.", true, true);
+            showCallbackError(playerClaim ? "This link is no longer available. Ask the organiser for a new invitation." : "Sign in failed. Invalid or expired magic link.", true, true);
           } else {
             completionStarted = false;
-            showCallbackError("Sign in could not be completed. Please try again.");
+            showCallbackError(result.status === 429 ? "Too many requests. Wait before trying again."
+              : resending ? "Email delivery could not be confirmed. Check your inbox before trying again."
+              : "Sign in could not be completed. Please try again.");
           }
           return;
         }
@@ -627,15 +680,24 @@
         clearCallbackState();
         clearStoredReturnTo();
         setStatus(statusElement, "Sign-in complete. Redirecting…", "success");
-        navigateTo(returnTo, "replace");
+        const proofId = result.body?.claimProofId;
+        if (typeof proofId === "string" && /^[A-Za-z0-9_-]{20,64}$/.test(proofId)) {
+          navigateTo(`/link-player?${new URLSearchParams({ proofId, from: "claim-email" })}`, "replace");
+        } else if (playerClaim) {
+          showCallbackError("The player invitation could not be resumed. Reopen your invitation to try again.", true, true);
+        } else {
+          navigateTo(returnTo, "replace");
+        }
       };
       completeButton.addEventListener("click", () => {
         void completeMagicLink();
       });
-      completionTimer = window.setTimeout(() => {
-        completionTimer = null;
-        void completeMagicLink();
-      }, 3000);
+      if (!playerClaim) {
+        completionTimer = window.setTimeout(() => {
+          completionTimer = null;
+          void completeMagicLink();
+        }, 3000);
+      }
       return;
     }
 
@@ -650,7 +712,7 @@
     }
 
     clearCallbackState();
-    showCallbackError("Sign in failed. The callback link is incomplete.", true);
+    showCallbackError(playerClaim ? "This invitation email link is incomplete. Ask the organiser for a new invitation." : "Sign in failed. The callback link is incomplete.", true);
   }
 
   void initSignInPage();

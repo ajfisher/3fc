@@ -235,6 +235,7 @@
   // Run before the auth/controller scripts. Fragments never reach the server,
   // and no secret enters a return target, log or history entry after capture.
   let captureFailed = false;
+  let fromClaimEmail = false;
   if (/^\/link-player\/?$/.test(location.pathname)) {
     const raw = location.hash.slice(1);
     const compact = /^([A-Za-z0-9_-]{20,64})\.([A-Za-z0-9_-]{43})$/.exec(raw);
@@ -242,7 +243,8 @@
     const query = new URLSearchParams(location.search);
     const id = compact?.[1] || fragment.get("proofId") || query.get("proofId") || "";
     const secret = compact?.[2] || fragment.get("secret");
-    try { history.replaceState(null, "", ID.test(id) ? destination(id) : "/link-player"); }
+    fromClaimEmail = !raw && query.getAll("from").length === 1 && query.get("from") === "claim-email";
+    try { history.replaceState(null, "", ID.test(id) ? destination(id) + (fromClaimEmail ? "&from=claim-email" : "") : "/link-player"); }
     catch { captureFailed = true; }
     if (secret) {
       const stamp = Date.now();
@@ -268,6 +270,11 @@
   const confirm = document.getElementById("player-link-confirm");
   const retry = document.getElementById("player-link-retry");
   const signIn = document.getElementById("player-link-signin");
+  const emailForm = document.getElementById("player-link-email-form");
+  const emailInput = document.getElementById("player-link-email");
+  const emailSubmit = emailForm?.querySelector('button[type="submit"]');
+  const switchAccount = document.getElementById("player-link-switch-account");
+  const keepAccount = document.getElementById("player-link-keep-account");
   const signOut = document.getElementById("sign-out");
   const accountActions = document.getElementById("account-actions");
   const proofId = new URLSearchParams(location.search).get("proofId") || "";
@@ -278,6 +285,10 @@
   function invalidateRecipient() {
     record = null; preview = null;
     details.hidden = true; confirm.hidden = true; retry.hidden = true;
+    if (emailForm) emailForm.hidden = true;
+    if (emailInput) emailInput.value = "";
+    if (switchAccount) switchAccount.hidden = true;
+    if (keepAccount) keepAccount.hidden = true;
     message("Reopen the private link after signing in.", true);
   }
   window.addEventListener("threefc:player-proof-cleared", invalidateRecipient);
@@ -311,7 +322,12 @@
       if (owned && target && !target.hidden) { if (target === status) target.tabIndex = -1; target.focus(); }
     };
   }
-  function nextFocus() { return !confirm.hidden ? confirm : !retry.hidden ? retry : !signIn.hidden ? signIn : status; }
+  function nextFocus() {
+    if (!confirm.hidden) return confirm;
+    if (!retry.hidden) return retry;
+    if (emailForm && !emailForm.hidden) return emailInput;
+    return !signIn.hidden ? signIn : status;
+  }
   function signedOutRecovery(finishFocus) {
     if (!clear()) return;
     accountActions.hidden = true;
@@ -342,18 +358,21 @@
     pending = true;
     const current = generation;
     confirm.hidden = true; retry.hidden = true; signIn.hidden = true;
+    if (emailForm) emailForm.hidden = true;
+    if (switchAccount) switchAccount.hidden = true;
+    if (keepAccount) keepAccount.hidden = true;
     details.hidden = true; preview = null;
     message("Loading player…");
     try {
-      record = captureFailed ? null : await read(proofId);
+      record = captureFailed || fromClaimEmail ? null : await read(proofId);
       if (current !== generation || stopped) return;
-      if (!record) {
+      if (captureFailed || !ID.test(proofId) || (!record && !fromClaimEmail)) {
         message("Reopen the private link after signing in. If it’s no longer available, ask the organiser for a new link.", true);
         signIn.href = `/sign-in?returnTo=${encodeURIComponent(destination(proofId))}`;
         signIn.hidden = false;
         return;
       }
-      const result = await request("/v1/player-proofs/preview", { proofId, secret: record.secret });
+      const result = await request("/v1/player-proofs/preview", { proofId, ...(record ? { secret: record.secret } : {}) });
       if (current !== generation || stopped) return;
       if (result.preview?.proofId !== proofId || typeof result.preview?.player?.nickname !== "string" ||
           !validPlayerId(result.preview?.player?.playerId) || typeof result.preview?.confirmation !== "string" ||
@@ -361,17 +380,18 @@
           typeof result.preview?.league?.name !== "string" || !validId(result.preview?.league?.leagueId, "LEAGUE") ||
           typeof result.account?.email !== "string" ||
           !validAccount(result.account?.id)) throw new Error("preview_unconfirmed");
-      // Persist before enabling confirmation. save compares the latest retained
-      // binding too, including one received while this preview was in flight.
-      try { record = save({ ...record, accountId: result.account.id }); }
-      catch (error) {
-        if (error.message === "proof_account_changed") {
-          message("Your signed-in account changed. Reopen the private link to continue.", true);
-          finishFocus(status); return;
+      if (record) {
+        // Save compares the latest retained binding before enabling confirmation.
+        try { record = save({ ...record, accountId: result.account.id }); }
+        catch (error) {
+          if (error.message === "proof_account_changed") {
+            message("Your signed-in account changed. Reopen the private link to continue.", true);
+            finishFocus(status); return;
+          }
+          throw error;
         }
-        throw error;
+        channel?.postMessage({ version: 1, type: "bound", proofId, accountId: record.accountId });
       }
-      channel?.postMessage({ version: 1, type: "bound", proofId, accountId: record.accountId });
       preview = result.preview;
       if (preview.alreadyLinked) { openProfile(); return; }
       accountEmail = result.account.email;
@@ -383,16 +403,24 @@
       signOut.disabled = false;
       confirm.hidden = false;
       confirm.disabled = false;
+      if (switchAccount) switchAccount.hidden = !record || !emailForm;
       message("");
     } catch (error) {
       if (current !== generation || stopped) return;
-      if (error.status === 401) {
+      if (fromClaimEmail && (error.status === 401 || (error.status === 403 && error.code === "claim_proof_required"))) {
+        message("Reopen the invitation email to sign in and continue linking your profile.", true);
+      } else if (error.status === 401) {
         if (record?.accountId || lookup(proofId)?.accountId) { signedOutRecovery(finishFocus); return; }
-        message(""); signIn.href = `/sign-in?returnTo=${encodeURIComponent(destination(proofId))}`; signIn.hidden = false;
+        if (record && emailForm) {
+          message(""); emailForm.hidden = false;
+        } else {
+          message(""); signIn.href = `/sign-in?returnTo=${encodeURIComponent(destination(proofId))}`; signIn.hidden = false;
+        }
       } else if ((error.status === 400 && error.code === "invalid_claim_proof") ||
           ([404, 409].includes(error.status) && ["invalid_claim_proof", "claim_proof_unavailable", "claim_profile_changed"].includes(error.code))) {
         try {
-          discardRejected(record); record = null;
+          if (record) discardRejected(record);
+          record = null;
           message("This player link is no longer available. Ask the organiser for a new link.", true);
         } catch {
           message("This player link is no longer available. Your browser couldn’t clear its saved copy. Allow site storage and try again.", true);
@@ -407,7 +435,7 @@
     } finally { pending = false; finishFocus(current === generation ? nextFocus() : null); }
   }
   confirm.addEventListener("click", async () => {
-    if (pending || !preview || !record || stopped || purgeBlocked) return;
+    if (pending || !preview || (!record && !fromClaimEmail) || stopped || purgeBlocked) return;
     const finishFocus = ownFocus(confirm);
     pending = true; confirm.disabled = true; signOut.disabled = true;
     const current = generation;
@@ -418,7 +446,7 @@
       let component;
       try { component = encodeURIComponent(playerId); } catch { throw Object.assign(new Error("unaddressable_player"), { status: 409 }); }
       const result = await request(`/v1/player-proofs/claim?playerId=${component}`,
-        { proof: { proofId, secret: record.secret, confirmation: preview.confirmation } });
+        { proof: { proofId, ...(record ? { secret: record.secret } : {}), confirmation: preview.confirmation } });
       if (current !== generation || stopped) return;
       if (result.player?.playerId !== preview.player.playerId || result.claim?.claimedByCurrentUser !== true) throw new Error("claim_unconfirmed");
       confirm.hidden = true;
@@ -437,6 +465,54 @@
     } finally { pending = false; signOut.disabled = false; finishFocus(current === generation ? nextFocus() : null); }
   });
   retry.addEventListener("click", () => { void load(); });
+  keepAccount?.addEventListener("click", () => { void load(); });
+  switchAccount?.addEventListener("click", () => {
+    if (pending || stopped || purgeBlocked || !record || switchAccount.hidden) return;
+    preview = null;
+    confirm.hidden = true;
+    details.hidden = true;
+    switchAccount.hidden = true;
+    emailForm.hidden = false;
+    if (keepAccount) keepAccount.hidden = false;
+    emailInput?.focus();
+    message("");
+  });
+  emailForm?.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (pending || stopped || purgeBlocked || !record || emailForm.hidden || !emailInput || !emailSubmit) return;
+    const email = emailInput.value.trim();
+    if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      message("Enter a valid email address.", true); emailInput.focus(); return;
+    }
+    const current = generation;
+    pending = true;
+    emailInput.readOnly = true;
+    emailSubmit.disabled = true;
+    message("Sending sign-in link…");
+    try {
+      const result = await request("/v1/auth/magic/start", { email, playerProof: { proofId, secret: record.secret } });
+      if (current !== generation || stopped) return;
+      if (result?.status !== "sent") throw new Error("delivery_unconfirmed");
+      if (result.playerClaim !== true) {
+        message("After signing in, reopen this private link to continue.", true);
+        return;
+      }
+      message(`Check ${email} for the link to continue.`);
+    } catch (error) {
+      if (current !== generation || stopped) return;
+      if ([400, 403, 404, 409].includes(error.status)) {
+        message("This player link is no longer available. Ask the organiser for a new link.", true);
+      } else if (error.status === 429) {
+        message("Too many requests. Wait before trying again.", true);
+      } else {
+        message("Email delivery could not be confirmed. Check your inbox before trying again.", true);
+      }
+    } finally {
+      pending = false;
+      emailInput.readOnly = false;
+      emailSubmit.disabled = false;
+    }
+  });
   signOut.addEventListener("click", async () => {
     if (pending || signOut.disabled) return;
     pending = true; signOut.disabled = true; confirm.disabled = true;

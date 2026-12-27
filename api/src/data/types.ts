@@ -327,7 +327,7 @@ export interface ClaimPlayerInput {
   playerId: string;
   userId: string;
   sessionId?: string;
-  proof?: PlayerProofCredential & { confirmation: string };
+  proof?: PlayerProofAuthority & { confirmation: string };
 }
 
 export interface PlayerProofCreation {
@@ -339,6 +339,9 @@ export interface PlayerProofCredential {
   proofId: string;
   secret: string;
 }
+
+/** A verifier is accepted only from an already validated server session. */
+export type PlayerProofAuthority = PlayerProofCredential | PlayerProofCreation;
 
 export interface PlayerProofMetadata {
   proofId: string;

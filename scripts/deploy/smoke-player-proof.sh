@@ -28,6 +28,10 @@ if [ "$SURFACE" = api ]; then
     -H "origin: ${APP_ORIGIN}" -H 'content-type: application/json' \
     -d '{}' "${API_ORIGIN}/v1/owner-player-profile?playerId=smoke-player")"
   test "$CODE" = 401
+  CODE="$(curl --max-time 20 -sS -o /dev/null -w '%{http_code}' -X POST \
+    -H "origin: ${APP_ORIGIN}" -H 'content-type: application/json' \
+    -d '{}' "${API_ORIGIN}/v1/auth/magic/resend-player-claim")"
+  test "$CODE" = 400
 elif [ "$SURFACE" = site ]; then
   for ROUTE in /link-player /link-player/; do
     PAGE="$(curl --max-time 20 -fsS "${APP_ORIGIN}${ROUTE}")"

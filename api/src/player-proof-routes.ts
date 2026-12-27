@@ -2,8 +2,9 @@ import type { AuthSessionRecord } from "./auth/magic-link.js";
 import { PlayerProofError } from "./auth/player-proof.js";
 import { PlayerIdentityError } from "./data/player-identity.js";
 import { claimPlayerRequestSchema, createPlayerInvitationRequestSchema, playerProofCredentialSchema,
-  revokePlayerInvitationRequestSchema } from "./contracts/core-write.js";
+  playerProofReferenceSchema, revokePlayerInvitationRequestSchema } from "./contracts/core-write.js";
 import type { ThreeFcRepository } from "./data/repository.js";
+import type { PlayerProofAuthority } from "./data/types.js";
 
 export type PlayerProofRepository = Pick<ThreeFcRepository,
   "getPlayer" | "claimPlayer" | "previewPlayerProof" | "createPlayerInvitation" | "getPlayerInvitation" | "revokePlayerInvitation">;
@@ -25,6 +26,13 @@ export async function handlePlayerProofRoute(input: {
   if (!session) return { statusCode: 401, payload: { error: "unauthorized", message: "Sign in to continue." } };
   const userId = session.subject ?? session.email;
   const userIds = [...new Set([userId, session.email])];
+  function authority(proof: { proofId: string; secret?: string }): PlayerProofAuthority {
+    if (proof.secret !== undefined) return { proofId: proof.proofId, secret: proof.secret };
+    if (session?.playerClaim?.proofId !== proof.proofId) {
+      throw new PlayerProofError("claim_proof_required", 403, "Open your private profile link or sign-in email to continue.");
+    }
+    return session.playerClaim;
+  }
   const invalid = () => ({ statusCode: 400, payload: { error: "bad_request", message: "Invalid profile-link request. Check the link and try again." } });
   try {
     const fixedClaim = route === "/v1/player-proofs/claim";
@@ -50,10 +58,10 @@ export async function handlePlayerProofRoute(input: {
       }
     }
     if (method === "POST" && route === "/v1/player-proofs/preview") {
-      const parsed = playerProofCredentialSchema.safeParse(body);
+      const parsed = playerProofCredentialSchema.or(playerProofReferenceSchema).safeParse(body);
       if (!parsed.success) return invalid();
       return { statusCode: 200, payload: {
-        preview: await repository.previewPlayerProof({ ...parsed.data, userId, sessionId: session.sessionId }),
+        preview: await repository.previewPlayerProof({ ...authority(parsed.data), userId, sessionId: session.sessionId }),
         // Display and binding must originate from the same resolved session.
         // A separate session probe can race an account switch in another tab.
         account: { id: userId, email: session.email },
@@ -72,7 +80,9 @@ export async function handlePlayerProofRoute(input: {
       }
       // No generic idempotency cache wraps acceptance. Its receipt is checked
       // only after the repository verifies the current session binding.
-      const player = await repository.claimPlayer({ playerId, userId, sessionId: session.sessionId, proof: parsed.data.proof });
+      const proof = parsed.data.proof;
+      const player = await repository.claimPlayer({ playerId, userId, sessionId: session.sessionId,
+        proof: proof && { ...authority(proof), confirmation: proof.confirmation } });
       if (!player) return { statusCode: 404, payload: { error: "not_found", message: "This player is no longer available." } };
       return { statusCode: 200, payload: {
         player: { playerId: player.playerId, nickname: player.nickname, createdAt: player.createdAt, updatedAt: player.updatedAt },
