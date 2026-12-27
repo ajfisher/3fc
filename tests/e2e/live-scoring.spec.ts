@@ -388,7 +388,12 @@ for (const colorScheme of ["light", "dark"] as const) {
       await expect(latestGoals(page).locator('[data-action="delete-goal"]:visible, [data-action="edit-goal"]:visible')).toHaveCount(0);
       await expectGeometry(page);
       expect(await page.locator('#live-scoreboard [data-ui="score-team"]').evaluateAll(elements => elements.map(element => element.getAttribute("data-team-id")))).toEqual(teamIds);
-      await expect(page.locator("#timer-phase-label")).toHaveText("Stoppage");
+      const phase = page.locator("#timer-phase-label");
+      await expect(phase).toHaveText("Stoppage");
+      const statusBox = (await phase.boundingBox())!;
+      const red = (await page.locator("#live-scoreboard article header").first().boundingBox())!;
+      expect(statusBox.y).toBeCloseTo(red.y, 0);
+      expect(statusBox.x + statusBox.width).toBeLessThan(red.x);
       await expectClockAlignment(page);
       await expect(latestGoals(page)).toHaveCount(3);
       await expectScoreAndGoalAlignment(page);

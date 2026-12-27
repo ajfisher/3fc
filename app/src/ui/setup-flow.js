@@ -3886,6 +3886,7 @@
             ? "Stoppage"
             : humanTimerStatus(timer.status);
         timerPhaseLabel.classList.toggle("sr-only", phase === "Running" || phase === "Full time");
+        timerPhaseLabel.toggleAttribute("data-compact", phase === "Paused" || phase === "Stoppage");
         if (timerPhaseLabel.textContent !== phase) timerPhaseLabel.textContent = phase;
       }
 

@@ -1178,12 +1178,23 @@ body {
   border-top: 1px solid var(--line);
 }
 
-/* When the shared labels are visible the first score cell is free. */
+#timer-phase-label {
+  font-size: .8125rem;
+  font-weight: 700;
+  color: var(--ink-soft);
+  overflow-wrap: anywhere;
+}
+
+/* Short clock states share the vacant corner above Conceded. At high
+   zoom or without team totals the status keeps its own row. */
 @container (width > 16rem) {
-  [data-full-time]:has([data-ui="score-axis"]) {
-    [data-ui="run-score-strip"], [data-ui="run-timer-panel"] { grid-area: 1 / 1; }
-    [data-ui="run-timer-panel"] {
+  [data-ui="run-match-summary"]:has([data-ui="score-axis"]) {
+    [data-ui="run-score-strip"] { grid-area: 1 / 1; }
+    #timer-phase-label[data-compact], &[data-full-time] [data-ui="run-timer-panel"] {
+      grid-area: 1 / 1;
       place-self: start;
+    }
+    &[data-full-time] [data-ui="run-timer-panel"] {
       border: 0;
       padding: 0;
       [data-ui="run-timer-bar"] { padding: 0; }
@@ -1769,22 +1780,16 @@ body {
   flex: 1 0 auto;
   display: grid;
   grid-template-columns: auto 1fr;
-  grid-template-rows: 1fr auto 1fr;
   min-width: 0;
   max-width: 100%;
   align-items: center;
   column-gap: .4rem;
   line-height: 1.15;
   span { color: var(--ink-soft); font-weight: 700; font-size: .875rem; }
-  #timer-third-label { grid-area: 2 / 1; }
-  /* Phase text can be wider than the third. Keep it out of the clock's track. */
-  #timer-phase-label { grid-area: 3 / 1 / auto / -1; font-size: .8125rem; line-height: 1; font-weight: 500; }
-  &:has(#timer-third-label[hidden]) { display: flex; flex-wrap: wrap; }
   strong {
     font-size: 1.65rem;
     line-height: 1;
     font-variant-numeric: tabular-nums;
-    grid-area: 2 / 2;
     justify-self: center;
   }
 }

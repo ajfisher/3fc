@@ -1152,7 +1152,6 @@ export function renderGamePage(apiBaseUrl: string, input: GameContextPageInput):
         <div data-ui="timer-display" id="timer-display" data-testid="timer-display" tabindex="-1">
           <span id="timer-third-label">Third 1</span>
           <strong id="timer-display-value">00:00</strong>
-          <span id="timer-phase-label" role="status">Not started</span>
         </div>
         <div data-ui="button-row" data-density="compact">
           ${renderButton("Start Third 1", "primary", {
@@ -1404,6 +1403,7 @@ export function renderGamePage(apiBaseUrl: string, input: GameContextPageInput):
               <section data-ui="run-match-summary" data-testid="run-match-summary" aria-label="Score and clock">
                 ${scorePanel}
                 ${timerPanel}
+                <span id="timer-phase-label" role="status">Not started</span>
                 ${renderButton("Finish game", "primary", {
                   type: "button", "data-action": "finish-game", "data-testid": "finish-game", hidden: "", disabled: "",
                 })}

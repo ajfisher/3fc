@@ -352,6 +352,44 @@ test("a scorer keeps the same goal menu through remote additions and deletions",
   } finally { await pair.close(); }
 });
 
+for (const width of [320, 390, 430]) {
+  test(`paused status uses the score corner without moving the clock or controls at ${width}`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    const backend = sharedBackend();
+    await backend.install(page, "author");
+    await open(page);
+    const toggle = page.getByTestId("hold-clock");
+    const phase = page.locator("#timer-phase-label");
+    const positions = () => page.getByTestId("run-match-summary").evaluate(summary =>
+      ["#timer-third-label", "#timer-display-value", '[data-action="hold-clock"]', '[data-action="finish-active-third"]'].map(selector => {
+        const box = summary.querySelector(selector)!.getBoundingClientRect();
+        return [box.left, box.top - summary.getBoundingClientRect().top, box.width, box.height];
+      }));
+    const running = await positions();
+    await toggle.click();
+    await expect(phase).toHaveText("Paused");
+    await expect(phase).toHaveRole("status");
+    expect(await positions()).toEqual(running);
+    const label = (await phase.boundingBox())!;
+    const red = (await page.locator("#live-scoreboard article header").first().boundingBox())!;
+    const conceded = (await page.locator('[data-ui="score-axis"] span').first().boundingBox())!;
+    expect(label.x).toBeCloseTo(conceded.x, 0);
+    expect(label.y).toBeCloseTo(red.y, 0);
+    expect(label.x + label.width).toBeLessThan(red.x);
+    expect(label.y + label.height).toBeLessThan(conceded.y);
+    await page.locator("html").evaluate(root => { root.style.zoom = "2"; });
+    await expect(page.locator('#live-scoreboard [data-ui="score-axis"]')).toBeHidden();
+    const bar = (await page.getByTestId("run-timer-bar").boundingBox())!;
+    expect((await phase.boundingBox())!.y).toBeGreaterThanOrEqual(bar.y + bar.height);
+    await page.locator("html").evaluate(root => { root.style.zoom = ""; });
+    await toggle.click();
+    await expect(phase).toHaveText("Running");
+    await expect(phase).toHaveClass(/sr-only/);
+    expect(await positions()).toEqual(running);
+    clean(backend);
+  });
+}
+
 test("two refs share a paused clock without losing the scorer, keyboard focus or assists", async ({ browser }) => {
   const backend = sharedBackend();
   backend.game.thirds[0].startedAt = new Date(Date.parse(now) - 1_190_000).toISOString();
