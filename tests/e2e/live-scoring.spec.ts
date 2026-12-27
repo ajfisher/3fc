@@ -271,6 +271,18 @@ async function expectGeometry(page: Page) {
   expect(geometry.clippedNames, "Goal and selected-assist names must not be ellipsised or clipped").toEqual([]);
 }
 
+async function expectClockAlignment(page: Page) {
+  const [third, clock, pause, end] = await page.getByTestId("run-timer-bar").evaluate(bar =>
+    ["#timer-third-label", "#timer-display-value", '[data-action="hold-clock"]', '[data-action="finish-active-third"]'].map(selector => {
+      const { left, right, top, height } = bar.querySelector(selector)!.getBoundingClientRect();
+      return { left, right, centre: top + height / 2 };
+    }));
+  for (const item of [third, pause, end]) expect(Math.abs(item.centre - clock.centre)).toBeLessThan(1);
+  expect(clock.left).toBeGreaterThan(third.right);
+  expect(clock.right).toBeLessThan(pause.left);
+  expect(Math.abs((clock.left - third.right) - (pause.left - clock.right))).toBeLessThan(1);
+}
+
 async function expectScoreAndGoalAlignment(page: Page) {
   await expectTeamTotalAlignment(page, '#live-scoreboard [data-ui="score-team"]');
   const rows = await page.locator('#goal-timeline [data-ui="goal-event"]').evaluateAll(elements => elements.map(row => {
@@ -377,6 +389,7 @@ for (const colorScheme of ["light", "dark"] as const) {
       await expectGeometry(page);
       expect(await page.locator('#live-scoreboard [data-ui="score-team"]').evaluateAll(elements => elements.map(element => element.getAttribute("data-team-id")))).toEqual(teamIds);
       await expect(page.locator("#timer-phase-label")).toHaveText("Stoppage");
+      await expectClockAlignment(page);
       await expect(latestGoals(page)).toHaveCount(3);
       await expectScoreAndGoalAlignment(page);
       await expect(page.getByTestId("goal-timeline")).not.toContainText(/Assists: None|conceding tally only/);
@@ -484,7 +497,19 @@ test("own goal records a null scoring team and only the conceding tally", async 
 for (const width of [320, 390, 430]) test(`the ref can read the clock throughout entry, save and return at ${width}`, async ({ page }, testInfo) => {
   await page.setViewportSize({ width, height: width === 320 ? 568 : 800 });
   const fixture = await installScoringFixture(page);
+  fixture.appendGoal({ scorerPlayerId: fixture.players[1].playerId });
   await openScoring(page, fixture);
+  await expectClockAlignment(page);
+  const row = latestGoals(page).first();
+  const boxesInOrder = await row.evaluate(element =>
+    ["third-indicator", "goal-time", "goal-scorer", "goal-team-relationship", "action-menu"].map(name => {
+      const { left, right, top, height } = element.querySelector(`[data-ui="${name}"]`)!.getBoundingClientRect();
+      return { left, right, centre: top + height / 2 };
+    }));
+  for (const [i, box] of boxesInOrder.slice(1).entries()) {
+    expect(box.left).toBeGreaterThanOrEqual(boxesInOrder[i].right);
+    expect(Math.abs(box.centre - boxesInOrder[0].centre)).toBeLessThan(1);
+  }
   await normalDraft(page, fixture);
   await expect(page.getByTestId("finish-third")).toBeHidden();
   await capture(page, testInfo, `entry-${width}`);
@@ -790,6 +815,38 @@ for (const count of [0, 30]) test(`Finish game stays with the final clock after 
   await expect(finish).toBeInViewport({ ratio: 1 });
   await expect(finish).toBeFocused();
   expect(fixture.mutations().map(request => request.path)).toEqual([`${apiPath}/thirds/3/finish`]);
+  page.once("dialog", dialog => dialog.accept());
+  await finish.click();
+  await expect(page.getByTestId("game-mode-final")).toBeVisible();
+  await expect(page.locator("#setup-status")).toBeHidden();
+  await expect(page.locator("#setup-status")).toHaveText("");
+});
+
+test("lost finish shows FT and recovery separately until the same request settles", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  const fixture = await installScoringFixture(page);
+  await openScoring(page, fixture);
+  page.on("dialog", dialog => dialog.accept());
+  await page.getByTestId("finish-third").click();
+  fixture.plans.push({ kind: "clock", commit: true, status: 503, failGameRead: true });
+  const finish = page.getByTestId("finish-game");
+  await finish.click();
+  await expect(finish).toHaveText("Retry finish game");
+  const phase = page.locator("#timer-phase-label"), time = page.locator("#timer-display-value");
+  await expect(time).toHaveText("FT");
+  await expect(phase).toHaveText("Unconfirmed");
+  await expect(phase).not.toHaveClass(/sr-only/);
+  const a = (await time.boundingBox())!, b = (await phase.boundingBox())!;
+  expect(a.x + a.width <= b.x || a.y + a.height <= b.y).toBe(true);
+  await expect(page.locator("#setup-error")).toBeVisible();
+  await finish.click();
+  await expect(page.getByTestId("game-mode-final")).toBeVisible();
+  await expect(page.locator("#setup-error")).toBeHidden();
+  await expect(page.locator("#setup-status")).toBeHidden();
+  const writes = fixture.mutations().filter(request => request.path === `${apiPath}/finish`);
+  expect(writes).toHaveLength(2);
+  expect(writes[0].key).toBeTruthy();
+  expect(writes[1].key).toBe(writes[0].key);
 });
 
 test("third controls preserve explicit game finalisation and browser history", async ({ page }) => {
@@ -809,6 +866,7 @@ test("third controls preserve explicit game finalisation and browser history", a
   page.once("dialog", dialog => dialog.accept());
   await page.getByTestId("finish-game").click();
   await expect(page.getByTestId("game-mode-final")).toBeVisible();
+  await expect(page.locator("#setup-status")).toBeHidden();
   await expect(page.getByTestId("game-mode-final-tab")).toBeVisible();
   expect(fixture.mutations().map(request => request.path)).toEqual([1, 2, 3].flatMap(third => [`${apiPath}/thirds/${third}/start`, `${apiPath}/thirds/${third}/finish`]).concat(`${apiPath}/finish`));
   await page.getByTestId("game-mode-players-tab").click();

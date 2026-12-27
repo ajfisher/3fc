@@ -3428,6 +3428,8 @@
     let scoreboardState = "loading";
     let goalTimeline = [];
     let goalTimelineLoaded = false;
+    let contributionSort = "goals";
+    let contributionAscending = false;
     let finishedResultState = "authoritative";
     let editingGoalId = null;
     let draftThird = null;
@@ -3620,7 +3622,7 @@
       if (previousMode && previousMode !== mode && options.focusPanel) {
         modePositions.set(previousMode, Math.max(0, window.scrollY - gameNavTop()));
       }
-      if (previousMode !== mode && !(mode === "final" && options.finishedHere)) clearGameSuccess();
+      if (previousMode !== mode) clearGameSuccess();
       const hashes = { structure: "overview", players: "teams", run: "score", final: "results" };
       if (options.history !== false) {
         const hash = `#${hashes[mode]}`;
@@ -4964,6 +4966,24 @@
         .join("");
     }
 
+    gameResultSummaryElement.addEventListener("click", event => {
+      const stat = event.target.closest?.("button[data-sort]")?.dataset.sort;
+      if (stat !== "goals" && stat !== "assists") return;
+      contributionAscending = stat === contributionSort && !contributionAscending;
+      contributionSort = stat;
+      renderGameResult();
+    });
+
+    function contributionHeading(stat, label) {
+      const active = contributionSort === stat;
+      const direction = contributionAscending ? "ascending" : "descending";
+      const next = active && !contributionAscending ? "ascending" : "descending";
+      const icon = !active ? "arrow-up-down" : contributionAscending ? "arrow-up" : "arrow-down";
+      return `<th scope="col"${active ? ` aria-sort="${direction}"` : ""}>
+        <button type="button" data-sort="${stat}" aria-label="${label}, sort ${next}">${label[0]}<span>${label.slice(1)}</span>${renderClientIcon(icon)}</button>
+      </th>`;
+    }
+
     function renderFinalAggregateStats() {
       const players = new Map();
       function credit(id, stat) {
@@ -4976,13 +4996,15 @@
         for (const id of goal.assistPlayerIds ?? []) credit(id, "assists");
       }
       if (!players.size) return '<p data-ui="empty-note">No goals recorded.</p>';
+      const secondary = contributionSort === "goals" ? "assists" : "goals";
       const rows = [...players.values()].sort((a, b) =>
-        b.goals - a.goals || b.assists - a.assists || a.name.localeCompare(b.name));
+        (a[contributionSort] - b[contributionSort]) * (contributionAscending ? 1 : -1) ||
+        b[secondary] - a[secondary] || a.name.localeCompare(b.name));
       const own = rows.some(row => row.own);
       return `<table data-ui="final-aggregate-stats" data-testid="final-aggregate-stats" aria-label="Player contributions">
         <thead><tr><th scope="col">Player</th>
-          <th scope="col" aria-label="Goals">G<span>oals</span></th>
-          <th scope="col" aria-label="Assists">A<span>ssists</span></th>
+          ${contributionHeading("goals", "Goals")}
+          ${contributionHeading("assists", "Assists")}
           ${own ? '<th scope="col" aria-label="Own goals">O<span>wn </span>G<span>oals</span></th>' : ""}
         </tr></thead>
         <tbody>${rows.map(row => `<tr ${playerIdentityAttribute(row.id)}>
@@ -5070,13 +5092,13 @@
           }>
             <div data-ui="goal-event-main">
               <div data-ui="goal-primary-row">
+                ${renderThirdIndicator(goal.third)}
                 <strong data-ui="goal-time">${escapeHtml(displayTime)}</strong>
                 <span data-ui="goal-scorer" title="${escapeHtml(scorer)}">${playerProfileName(goal.scorerPlayerId, scorer)}</span>
                 <span data-ui="goal-team-relationship">${scoringContext}
                   <span data-ui="goal-team-arrow" aria-hidden="true">→</span>
                   ${renderGoalTeamChip(goal.concedingTeamId, "Conceding team")}
                 </span>
-                ${renderThirdIndicator(goal.third)}
               </div>
               ${assists ? `<small>Assists: ${assists}</small>` : ""}
               ${addressable ? "" : `<small id="${unavailableId}">Editing isn’t available for this goal.</small>`}
@@ -6581,14 +6603,13 @@
       if (!metadataDirty) statusInput.value = currentGame.status;
       let success;
       if (operation.kind === "finish-game") {
-        success = root.dataset.awards === "true" ? "Game finished. Achievements update automatically." : "Game finished.";
+        success = "";
       } else if (isGameFinished()) {
         success = draftThird ? "Game finished. Your goal wasn’t saved. Check Results." : "Game finished. See Results.";
       } else if (operation.hold) {
         const active = activeClock();
         if (active?.third !== operation.third) success = "Third " + operation.third + " ended. Check the match log.";
-        else if (clockVersion(active) % 2) success = "Clock paused.";
-        else success = draftThird ? "Check the goal before saving." : "";
+        else success = draftThird && clockVersion(active) % 2 === 0 ? "Check the goal before saving." : "";
       } else {
         success = buildTimerState(currentGame).status === "complete" ? ""
           : "Third " + operation.third + (operation.kind === "start" ? " started." : " finished.");
@@ -6662,7 +6683,7 @@
           if (ownsFocus && refreshRetry instanceof HTMLButtonElement && !refreshRetry.disabled && refreshRetry.isConnected && actionElementVisible(refreshRetry)) refreshRetry.focus();
         } else if (confirmed && navigationRevision === gameNavigationRevision) {
           if (isGameFinished()) {
-            if (operation.kind === "finish-game") setGameMode("final", { focusPanel: ownsFocus, finishedHere: true });
+            if (operation.kind === "finish-game") setGameMode("final", { focusPanel: ownsFocus });
           } else if (operation.kind === "start") {
             setGameMode("run");
             if (ownsFocus) focusNextGoal();

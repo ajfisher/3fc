@@ -526,6 +526,13 @@ for (const colorScheme of ["light", "dark"] as const) {
       await openFullLog(page);
       await page.evaluate(() => { document.documentElement.style.zoom = "2"; });
       await expectGeometry(page);
+      if (width === 390) {
+        const table = page.getByTestId("final-aggregate-stats");
+        const name = (await table.locator("tbody th").first().boundingBox())!;
+        expect(name.width).toBeGreaterThanOrEqual((await table.boundingBox())!.width - 1);
+        await table.getByRole("button", { name: /Assists/ }).click();
+        await expect(table.locator("th[aria-sort]")).toContainText("Assists");
+      }
       await expectMatchHeadingWordsFit(page);
       await expectResultLabelsFit(page);
       await capture(page, testInfo, `results-simulated-css-zoom-200-${colorScheme}-${width}`);
@@ -567,6 +574,55 @@ for (const colorScheme of ["light", "dark"] as const) {
     expectClean(fixture);
   });
 }
+
+test("player contributions sort by goals and assists without changing the result or log", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 700 });
+  const fixture = await installFixture(page, { role: "viewer" });
+  await openResults(page);
+  const log = await openFullLog(page);
+  const original = await log.innerText();
+  const table = page.getByRole("table", { name: "Player contributions" });
+  const goals = table.getByRole("button", { name: /^Goals, sort/ });
+  const assists = table.getByRole("button", { name: /^Assists, sort/ });
+  const active = table.locator("th[aria-sort]");
+  const rows = table.locator("tbody tr");
+  await expect(active).toHaveCount(1);
+  await expect(active).toHaveAttribute("aria-sort", "descending");
+  await expect(goals).toHaveAccessibleName("Goals, sort ascending");
+  await expect(assists.locator('[data-icon="arrow-up-down"]')).toBeVisible();
+  await assists.locator('[data-ui="icon"]').click();
+  await expect(active).toHaveAttribute("aria-sort", "descending");
+  await expect(assists.locator('[data-icon="arrow-down"]')).toBeVisible();
+  await expect(rows.locator("td:nth-child(3)")).toHaveText(["2", "2", "1", "1", "0", "0", "0"]);
+  await assists.press("Enter");
+  await expect(assists).toBeFocused();
+  await expect(active).toHaveAttribute("aria-sort", "ascending");
+  await expect(rows.locator("td:nth-child(3)")).toHaveText(["0", "0", "0", "1", "1", "2", "2"]);
+  await goals.press("Space");
+  await expect(rows.locator("td:nth-child(2)")).toHaveText(["1", "1", "1", "1", "1", "1", "0"]);
+  await goals.press("Enter");
+  await expect(goals.locator('[data-icon="arrow-up"]')).toBeVisible();
+  await expect(rows.first().locator("td")).toHaveText(["0", "0", "1"]);
+  await expect(table.getByText("Sam", { exact: true })).toHaveCount(2);
+  await expect(log).toHaveAttribute("open", "");
+  expect(await log.innerText()).toBe(original);
+  await expect(page.getByTestId("game-result-outcome")).toHaveText("Red win");
+  await page.emulateMedia({ forcedColors: "active" });
+  await expect(goals.locator('[data-ui="icon"]')).toHaveCSS("forced-color-adjust", "none");
+  await expectGeometry(page);
+  await page.evaluate(() => { document.documentElement.style.zoom = "2"; });
+  const offsets = await table.evaluate(element => {
+    const centre = (cell: Element) => {
+      const { left, width } = cell.getBoundingClientRect();
+      return left + width / 2;
+    };
+    const cells = element.querySelectorAll("tbody tr:first-child td");
+    return [...element.querySelectorAll("thead th:not(:first-child)")].map((th, i) => Math.abs(centre(th) - centre(cells[i])));
+  });
+  expect(Math.max(...offsets)).toBeLessThan(1);
+  expect(fixture.writes()).toHaveLength(0);
+  expectClean(fixture);
+});
 
 for (const result of ["tiebreak", "two-draw", "draw", "zero"] as const) {
   test(`stored result ${result} is reported without inventing a new calculation`, async ({ page }) => {

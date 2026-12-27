@@ -363,17 +363,18 @@ test("two refs share a paused clock without losing the scorer, keyboard focus or
     const assist = observer.locator(`#goal-assists input[value="${backend.players[6].playerId}"]`);
     await assist.check(); await assist.focus();
     const toggle = author.getByTestId("hold-clock");
-    const clock = author.locator("#timer-display");
     const inlineControls = async () => {
-      const positions = await Promise.all([clock, toggle, author.getByTestId("finish-third")].map(async el => {
-        const box = (await el.boundingBox())!;
-        return box.y + box.height / 2;
-      }));
-      expect(Math.max(...positions) - Math.min(...positions)).toBeLessThan(3);
+      const boxes = await Promise.all([author.locator("#timer-third-label"), author.locator("#timer-display-value"),
+        toggle, author.getByTestId("finish-third")].map(async el => (await el.boundingBox())!));
+      const positions = boxes.map(box => box.y + box.height / 2);
+      expect(Math.max(...positions) - Math.min(...positions)).toBeLessThan(1);
+      return boxes[1].x + boxes[1].width / 2;
     };
-    await inlineControls();
+    const centre = await inlineControls();
     await toggle.press("Space");
-    await expect(toggle).toHaveText("Resume"); await inlineControls();
+    await expect(toggle).toHaveText("Resume");
+    await expect(author.locator("#setup-status")).toBeHidden();
+    expect(await inlineControls()).toBeCloseTo(centre, 0);
     await observer.clock.setSystemTime(new Date(Date.parse(now) - 30_000));
     await refresh(observer);
     await expect(observer.locator("#timer-phase-label")).toHaveText("Paused");
@@ -385,6 +386,7 @@ test("two refs share a paused clock without losing the scorer, keyboard focus or
     expect(backend.writes("observer")).toHaveLength(0);
     await toggle.press("Enter");
     await expect(toggle).toHaveText("Pause");
+    expect(await inlineControls()).toBeCloseTo(centre, 0);
     await expect(author.locator("#setup-status")).toBeHidden();
     // Ninety seconds of wall time were paused. Ten seconds of play take both
     // phones to regulation, then one further second starts stoppage.
@@ -698,6 +700,11 @@ test("a contribution follows the same player when a correction reorders the tabl
     const rows = observer.getByTestId("final-aggregate-stats").locator("tbody tr");
     const sam = await rows.nth(1).elementHandle();
     await expect(rows.nth(1).locator("th")).toHaveText("Sam");
+    const assists = observer.getByRole("button", { name: /^Assists, sort/ });
+    await assists.press("Enter");
+    await expect(rows.first().locator("th")).toHaveText("Sam");
+    await assists.press("Space");
+    await expect(rows.nth(1).locator("th")).toHaveText("Sam");
     await author.locator('[data-action="correct-finished-result"]').click();
     for (let i = 0; i < 2; i++) {
       await draft(author, backend, 1);
@@ -705,6 +712,10 @@ test("a contribution follows the same player when a correction reorders the tabl
       await expect(events(author)).toHaveCount(i + 2);
     }
     await refresh(observer, 15_100);
+    await expect(rows.nth(1).locator("td")).toHaveText(["2", "1"]);
+    await expect(assists).toBeFocused();
+    await expect(observer.locator('th[aria-sort="ascending"]')).toContainText("Assists");
+    await observer.getByRole("button", { name: /^Goals, sort/ }).click();
     await expect(rows.first().locator("th")).toHaveText("Sam");
     expect(await sam!.evaluate(row => row === row.parentElement?.firstElementChild)).toBe(true);
     await expect(rows.first().locator("td")).toHaveText(["2", "1"]);

@@ -8,7 +8,8 @@ allow the header to scroll to leave controls accessible. The match log initially
 shows three events. Each goal has an actions menu for edits and confirmed
 deletion. Third history lives in Overview. FT means the playing time has ended.
 The ref still confirms Finish game. Results uses the same team totals and a
-contribution table keyed by player ID. Own goals have a separate column only
+contribution table keyed by player ID. The selected Goals or Assists sort stays
+local to this game view across refreshes. Own goals have a separate column only
 when present. The full match log stays available below it.
 
 Add goal opens a native form. Select the scoring team, who they scored against,
@@ -16,9 +17,9 @@ then the scorer. The named buttons use the existing roster and exact player IDs.
 Own goals require only the conceding team. A–Z assists span every team and
 preserve the original order on unchanged edits. Switching destinations keeps the
 draft. End third is blocked during entry and a remote third change requires
-cancelling that draft. An explicit final confirmation opens Results. The site
-uses the same profile, achievement and history flags as the API to describe
-asynchronous processing only where enabled.
+cancelling that draft. An explicit final confirmation opens Results. The finish
+action names achievements only when enabled. Results shows the outcome directly
+and retains recovery messages if the finish or subsequent read is uncertain.
 
 Existing league-scoped scorers and organisers may score unfinished games.
 Finished corrections still require an organiser and explicit correction entry.
