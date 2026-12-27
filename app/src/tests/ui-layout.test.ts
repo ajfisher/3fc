@@ -672,7 +672,7 @@ test("game page retains game, roster and scoring hooks within the readable match
   assert.match(html, /data-testid="run-console"/);
   assert.match(html, /data-testid="run-score-strip"/);
   assert.match(html, /data-testid="run-primary-scoring"/);
-  assert.match(html, /<div data-ui="run-scoring-panel" data-testid="panel-game-live">/);
+  assert.match(html, /<div data-ui="run-scoring-panel" data-testid="panel-game-live" hidden>/);
   assert.match(html, /data-testid="run-primary-scoring" aria-labelledby="run-goal-form-heading"/);
   assert.doesNotMatch(html, /aria-labelledby="run-scoring-heading"/);
   assert.match(html, /data-testid="run-timer-bar"/);
@@ -726,14 +726,30 @@ test("game page retains game, roster and scoring hooks within the readable match
   assert.match(html, /data-testid="goal-assists"/);
   assert.match(html, /id="goal-assists-dropdown"[^>]*data-testid="goal-assists-dropdown"/);
   assert.doesNotMatch(html, /id="goal-assists-dropdown"[^>]*\sopen(?:\s|>)/);
-  assert.match(html, /id="goal-assists-summary"[^>]*>Choose assists<\/span>/);
-  assert.match(html, /data-icon="chevron-down"/);
+  assert.match(html, /id="goal-assists-summary"/);
+  assert.match(html, /id="choose-assists" aria-expanded="false"/);
   assert.match(html, /data-testid="add-goal"/);
   assert.match(html, /data-testid="undo-last-goal"/);
   assert.match(html, /data-testid="goal-timeline"/);
   assert.match(html, /data-testid="panel-game-roster"/);
   assert.match(html, /data-testid="quick-create-player"/);
   assert.match(html, /data-testid="roster-teams"/);
+});
+
+test("award copy requires all processing and visibility flags", () => {
+  const flags = ["PLAYER_PROFILES_ENABLED", "PLAYER_ACHIEVEMENTS_ENABLED", "HISTORY_PROCESSING_ENABLED"];
+  const previous = flags.map(flag => process.env[flag]);
+  try {
+    for (const disabled of [...flags, "none"]) {
+      for (const flag of flags) process.env[flag] = String(disabled !== flag);
+      assert.equal(renderGamePage("/api", { gameId: "fixture" }).includes('data-awards="true"'), disabled === "none");
+    }
+  } finally {
+    flags.forEach((flag, index) => {
+      if (previous[index] === undefined) delete process.env[flag];
+      else process.env[flag] = previous[index];
+    });
+  }
 });
 
 test("scoring uses one score/clock surface and a labelled native goal form", () => {
@@ -751,7 +767,7 @@ test("scoring uses one score/clock surface and a labelled native goal form", () 
     const form = document.querySelector("#goal-form");
     assert.equal(form?.tagName, "FORM");
     assert.equal(form?.getAttribute("aria-labelledby"), "run-goal-form-heading");
-    for (const [id, label] of [["goal-scoring-team", "Scoring team"], ["goal-conceding-team", "Conceding team"]]) {
+    for (const [id, label] of [["goal-scoring-team", "Scoring team"], ["goal-conceding-team", "Against"]]) {
       const field: Element | null | undefined = form?.querySelector(`#${id}`);
       assert.equal(field?.tagName, "FIELDSET");
       assert.equal(field?.querySelector("legend")?.textContent, label);
@@ -763,7 +779,7 @@ test("scoring uses one score/clock surface and a labelled native goal form", () 
     assert.ok(formChildren.findIndex(el => el.querySelector("#goal-own-goal")) < formChildren.findIndex(el => el.id === "goal-scoring-team"));
     const save = form?.querySelector('[data-testid="add-goal"]');
     assert.equal(save?.getAttribute("type"), "submit");
-    assert.equal(save?.textContent, "Record goal");
+    assert.equal(save?.textContent, "Save goal");
     assert.equal(form?.querySelector('[data-testid="cancel-goal-edit"]')?.getAttribute("type"), "button");
     assert.equal(document.querySelector('[data-testid="undo-last-goal"]')?.closest("form"), null);
     assert.equal(document.querySelector('[data-testid="undo-last-goal"]')?.closest('[data-testid="run-latest-goals"]')?.tagName, "SECTION");
@@ -804,7 +820,7 @@ test("match destinations include one permitted scoring link and explicit correct
     const destinations = [...document.querySelectorAll('[data-ui="game-mode-nav"] a')];
     assert.deepEqual(destinations.map((anchor) => anchor.getAttribute("href")), ["#overview", "#teams", null, "#results"]);
     assert.equal(destinations[2]?.getAttribute("data-mode-href"), "#score", "scoring link activates only after authority loads");
-    assert.deepEqual(destinations.map((anchor) => anchor.textContent?.trim()), ["Overview", "Teams", "Score game", "Results"]);
+    assert.deepEqual(destinations.map((anchor) => anchor.textContent?.trim()), ["Overview", "Teams", "Score", "Results"]);
     assert.equal(destinations[0]?.getAttribute("aria-current"), "page");
     assert.equal(destinations[1]?.hasAttribute("aria-current"), false);
     assert.equal(destinations[3]?.hasAttribute("hidden"), true, "results require a loaded finished game");
@@ -814,7 +830,7 @@ test("match destinations include one permitted scoring link and explicit correct
     assert(score instanceof dom.window.HTMLAnchorElement);
     assert.equal(score.closest("nav")?.getAttribute("aria-label"), "Game");
     assert.equal(score.closest("#setup-flow-root") !== null, true);
-    assert.equal(score.textContent?.trim(), "Score game");
+    assert.equal(score.textContent?.trim(), "Score");
     assert.equal(score.hidden, true);
     assert.equal(score.getAttribute("data-game-capability"), "score");
 

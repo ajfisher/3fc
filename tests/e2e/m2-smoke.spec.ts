@@ -647,11 +647,12 @@ async function startThird(page: Page, third: 1 | 2 | 3): Promise<void> {
   await expect(page.getByTestId("start-third")).toHaveText(`Start Third ${third}`);
   await page.getByTestId("start-third").click();
   await expect(page.locator("#timer-active-third")).toHaveText(`Third ${third}`);
-  await expect(page.getByTestId("finish-third")).toHaveText(`Finish Third ${third}`);
+  await expect(page.getByTestId("finish-third")).toHaveText("End third");
 }
 
 async function finishThird(page: Page, third: 1 | 2 | 3): Promise<void> {
-  await expect(page.getByTestId("finish-third")).toHaveText(`Finish Third ${third}`);
+  await expect(page.getByTestId("finish-third")).toHaveText("End third");
+  page.once("dialog", dialog => dialog.accept());
   await page.getByTestId("finish-third").click();
   await expect(page.locator("#third-status-list")).toContainText(`Third ${third}`);
 }
@@ -1054,13 +1055,14 @@ test.describe("M2 local-stack smoke", () => {
       });
 
       await selectGameMode(page, "run");
-      await expect(page.getByTestId("add-goal")).toBeVisible();
+      await expect(page.locator("#open-goal")).toBeHidden();
       await expect(page.getByTestId("undo-last-goal")).toBeVisible();
       await startThird(page, 1);
+      await page.locator("#open-goal").click();
       await page.locator('#goal-scoring-team input[type="radio"][value="red"]').locator("..").click();
       await page.locator('#goal-conceding-team input[type="radio"][value="blue"]').locator("..").click();
-      await page.locator("#goal-scorer").selectOption(ariPlayerId);
-      await page.getByTestId("goal-assists-dropdown").locator("summary").click();
+      await page.locator(`#scorer-choices [data-player-id="${ariPlayerId}"]`).click();
+      await page.locator("#choose-assists").click();
       await page.locator(`#goal-assists input[value="${beaPlayerId}"]`).check();
       await page.getByTestId("add-goal").click();
 
@@ -1089,6 +1091,7 @@ test.describe("M2 local-stack smoke", () => {
       await expect(page.getByTestId("game-mode-run")).toBeVisible();
       await expect(page.getByTestId("game-mode-final-tab")).toBeHidden();
       await expect(page.getByTestId("finish-game")).toBeEnabled();
+      page.once("dialog", dialog => dialog.accept());
       await page.getByTestId("finish-game").click();
 
       await expect(page.getByTestId("game-mode-final")).toBeVisible();
@@ -1131,9 +1134,10 @@ test.describe("M2 local-stack smoke", () => {
       await expect(page.locator('#goal-conceding-team input[type="radio"]:enabled')).toHaveCount(0);
       await expect(page.locator("#goal-scorer")).toBeDisabled();
       await expect(page.getByTestId("add-goal")).toBeDisabled();
+      await page.locator("#open-goal").click();
       await page.locator('#goal-scoring-team input[type="radio"][value="red"]').locator("..").click();
       await page.locator('#goal-conceding-team input[type="radio"][value="blue"]').locator("..").click();
-      await page.locator("#goal-scorer").selectOption(ariPlayerId);
+      await page.locator(`#scorer-choices [data-player-id="${ariPlayerId}"]`).click();
       await expect(page.getByTestId("add-goal")).toBeEnabled();
       await expect(page.locator("#goal-form-note")).not.toContainText("final whistle");
       await expect(page.locator('[data-action="edit-goal"]').first()).toBeEnabled();

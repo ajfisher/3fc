@@ -1933,6 +1933,7 @@ async function bootPage(input: {
   });
 
   const { window } = dom;
+  Object.defineProperty(window, "confirm", { value: () => true, configurable: true });
   const navigations: Array<{ url: string; mode: string }> = [];
 
   Object.defineProperty(window, "crypto", {
@@ -7310,7 +7311,7 @@ test("game page quick-creates and assigns roster players", async () => {
   assert.equal(statusInput.value, "live");
   assert.equal(scheduledStatusOption.disabled, true);
   assert.equal(thirdLengthInput.disabled, true);
-  assert.equal(finishThirdButton.textContent, "Finish Third 1");
+  assert.equal(finishThirdButton.textContent, "End third");
 
   dispatchClick(finishThirdButton);
   await flushAsync();
@@ -9208,6 +9209,7 @@ test("live scoring submits native radios once and preserves focus ownership thro
   assert.equal(c.scorer.disabled, true);
   assert.deepEqual([...c.scoring.querySelectorAll("input")].map((radio) => radio.value), ["red", "blue", "yellow"]);
   assert.deepEqual([...page.document.querySelectorAll('[data-ui="score-team"]')].map((team) => team.getAttribute("data-team-id")), ["red", "blue", "yellow"]);
+  page.document.getElementById("open-goal")?.click();
   const red = c.scoring.querySelector('input[value="red"]');
   assert(red instanceof page.window.HTMLInputElement);
   red.focus();
@@ -9364,7 +9366,8 @@ for (const resultRead of ["fresh", "unavailable"] as const) {
       assert.match(result.textContent ?? "", /The latest match result could not be loaded/);
       assert.doesNotMatch(result.textContent ?? "", /goal change was saved/);
       assert.equal(result.querySelector('[data-testid="game-result-outcome"]'), null);
-      assert.equal(page.document.querySelector('[data-ui="score-team"]'), null);
+      assert.equal(page.document.querySelectorAll('[data-ui="score-team"]').length, 3);
+      assert.match(page.document.getElementById("live-scoreboard")?.textContent ?? "", /Last confirmed score/);
       assert.match(page.document.getElementById("setup-error")?.textContent ?? "", /Game finished\. The latest result could not be loaded/);
       assert.doesNotMatch(page.document.getElementById("setup-error")?.textContent ?? "", /finish failed/i);
     }
@@ -9447,7 +9450,7 @@ test("live scoring allows any-team assists on a fresh finished own-goal correcti
   c.choose(c.conceding, "red");
   c.scorer.value = "player-ari";
   c.scorer.dispatchEvent(new page.window.Event("change", { bubbles: true }));
-  assert.equal(c.scoring.hidden, false);
+  assert.equal(c.scoring.hidden, true);
   assert.equal(c.scoring.disabled, true);
   assert.equal(goalTeamValue(c.scoring), "");
   assert.equal(page.document.querySelector('#goal-assists input[value="player-ari"]'), null);
@@ -10255,7 +10258,8 @@ test("game page hides finished scores until a lost correction response is replay
   assert.equal(apiState.goalEvents.get("goal-1")?.scoringTeamId, "blue");
   assert.equal(apiState.games.get("game-finished-lost-correction")?.result?.winnerTeamId, "blue");
   assert.match(scoreboard.textContent ?? "", /Scores may have changed/);
-  assert.equal(scoreboard.querySelector('[data-ui="score-team"]'), null);
+  assert.equal(scoreboard.querySelectorAll('[data-ui="score-team"]').length, 3);
+  assert.match(scoreboard.textContent ?? "", /Last confirmed score/);
   assert.match(resultSummary.textContent ?? "", /Result may have changed/);
   assert.doesNotMatch(resultSummary.textContent ?? "", /Red win|Blue win|Draw/);
   assert.equal(status.hidden, true);
@@ -10388,7 +10392,7 @@ test("game page clears an open edit draft after a committed delete or undo", asy
   assert.equal(goalTeamValue(concedingTeamInput), "");
   assert.equal(scorerInput.value, "");
   assert.equal(page.document.querySelectorAll('#goal-assists input[type="checkbox"]:checked').length, 0);
-  assert.match(saveGoalButton.textContent ?? "", /Record goal/);
+  assert.match(saveGoalButton.textContent ?? "", /Save goal/);
 
   const editGoalTwo = page.document.querySelector('[data-action="edit-goal"][data-event-id="goal-2"]');
   assert(editGoalTwo instanceof page.window.HTMLButtonElement);
@@ -10402,7 +10406,7 @@ test("game page clears an open edit draft after a committed delete or undo", asy
   assert.equal(goalTeamValue(scoringTeamInput), "");
   assert.equal(goalTeamValue(concedingTeamInput), "");
   assert.equal(scorerInput.value, "");
-  assert.match(saveGoalButton.textContent ?? "", /Record goal/);
+  assert.match(saveGoalButton.textContent ?? "", /Save goal/);
 });
 
 test("game page treats later created same-second goals as latest", async () => {
@@ -11014,7 +11018,8 @@ test("game page invalidates current goals when correction replay refresh fails",
   assert.match(timeline.textContent ?? "", /Goal timeline unavailable/);
   assert.doesNotMatch(timeline.textContent ?? "", /Cy\s*→/);
   assert.match(scoreboard.textContent ?? "", /Scores unavailable/);
-  assert.equal(scoreboard.querySelector('[data-ui="score-team"]'), null);
+  assert.equal(scoreboard.querySelectorAll('[data-ui="score-team"]').length, 3);
+  assert.match(scoreboard.textContent ?? "", /Last confirmed score/);
   assert.equal(goalTeamValue(scoringTeamInput), "");
   assert.equal(goalTeamValue(concedingTeamInput), "");
   assert.equal(scorerInput.value, "");
@@ -11167,7 +11172,8 @@ test("game page refreshes the finished result when a committed edit timeline rel
   assert(resolveGameRefresh);
   assert.equal(saveGoalButton.disabled, true);
   assert.match(page.document.getElementById("live-scoreboard")?.textContent ?? "", /Refreshing scores/);
-  assert.equal(page.document.querySelector('[data-ui="score-team"]'), null);
+  assert.equal(page.document.querySelectorAll('[data-ui="score-team"]').length, 3);
+      assert.match(page.document.getElementById("live-scoreboard")?.textContent ?? "", /Last confirmed score/);
 
   const refreshedGame = apiState.games.get("game-finished-timeline-refresh-fail");
   assert(refreshedGame);
@@ -11485,10 +11491,11 @@ test("game page runs live goal scoring, corrections, undo, and delete", async ()
   assert(undoLastGoalButton instanceof gamePage.window.HTMLButtonElement);
   assert(timeline instanceof gamePage.window.HTMLElement);
 
+  gamePage.document.getElementById("open-goal")?.click();
   assert.match(scoreboard.textContent ?? "", /Red/);
   assert.match(timeline.textContent ?? "", /No goals yet/);
   assert.equal(scoringTeamInput.querySelector("legend")?.textContent, "Scoring team");
-  assert.equal(concedingTeamInput.querySelector("legend")?.textContent, "Conceding team");
+  assert.equal(concedingTeamInput.querySelector("legend")?.textContent, "Against");
   assert.equal(assistsDropdown.open, false);
   assert.equal(assistsSummary.textContent, "Choose assists");
   assert.equal(undoLastGoalButton.disabled, true);
@@ -11534,11 +11541,11 @@ test("game page runs live goal scoring, corrections, undo, and delete", async ()
   assert(eveAssist instanceof gamePage.window.HTMLInputElement);
   assert.equal(eveAssist.disabled, true);
   assert.equal(assistsElement.querySelectorAll('input[type="checkbox"]:checked').length, 3);
-  const assistsSummaryControl = assistsDropdown.querySelector("summary");
+  const assistsSummaryControl = gamePage.document.getElementById("choose-assists");
   assert(assistsSummaryControl instanceof gamePage.window.HTMLElement);
   assistsDropdown.dispatchEvent(new gamePage.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   assert.equal(assistsDropdown.open, false);
-  assert.equal(gamePage.document.activeElement, assistsSummaryControl);
+  assert.equal(gamePage.document.activeElement?.id, assistsSummaryControl.id);
   dispatchClick(saveGoalButton);
   await flushAsync();
 
@@ -12397,7 +12404,8 @@ test("game page clears a committed finished-goal draft when timeline and result 
   assert.match(error.textContent ?? "", /Goal recorded, but neither.*could be refreshed\. Reload to try again/);
   assert.doesNotMatch(error.textContent ?? "", /Goal added; timeline and result refresh failed/);
   assert.match(scoreboard.textContent ?? "", /Scores unavailable/);
-  assert.equal(scoreboard.querySelector('[data-ui="score-team"]'), null);
+  assert.equal(scoreboard.querySelectorAll('[data-ui="score-team"]').length, 3);
+  assert.match(scoreboard.textContent ?? "", /Last confirmed score/);
   assert.match(timeline.textContent ?? "", /Goal timeline unavailable/);
   assert.equal(resultSummary.hidden, false);
   assert.match(resultSummary.textContent ?? "", /Result refresh required/);
@@ -15726,7 +15734,7 @@ test("ux10 background positive clock read does not settle an unresolved explicit
     assert.equal(posts, 1); assert.equal(check.hidden, false, "only the explicit Check clock interaction may settle this operation");
     assert.equal(liveGoalControls(page).save.disabled, true);
     dispatchClick(check); await flushAsync(); assert.equal(posts, 1); assert.equal(check.hidden, true);
-    assert.equal(page.document.querySelector('[data-action="finish-active-third"]')?.textContent, "Finish Third 1");
+    assert.equal(page.document.querySelector('[data-action="finish-active-third"]')?.textContent, "End third");
     seedLiveGoalEvent(apiState, "ux10-match", "after-clock-recovery"); await advanceUx10(page, 15000);
     assert.equal(page.document.querySelector('[data-ui="goal-event"]')?.getAttribute("data-event-id"), "after-clock-recovery",
       "explicit clock GET recovery must also release any refresh barrier owned by that clock operation");

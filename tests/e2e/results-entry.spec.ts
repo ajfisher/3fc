@@ -559,6 +559,7 @@ for (const colorScheme of ["light", "dark"] as const) {
     await correct.focus();
     await page.keyboard.press("Enter");
     await expect(page.getByTestId("game-mode-run")).toBeVisible();
+    await page.locator("#open-goal").press("Enter");
     await expect(page.locator("#goal-form")).toBeVisible();
     await expect(page).toHaveURL(/#score$/);
     expect(fixture.writes()).toEqual([]);
