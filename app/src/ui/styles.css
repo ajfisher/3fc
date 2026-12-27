@@ -3268,7 +3268,7 @@ code {
   }
 }
 
-:where(#player-profile, #player-settings, #achievement-gallery, [data-page="game"]) {
+:where(#player-profile, #player-settings, #achievement-gallery, [data-page="game"], [data-page="league"]) {
   > dialog {
     background: var(--surface);
     color: var(--ink-strong);
@@ -3303,6 +3303,11 @@ code {
       }
     }
   }
+}
+
+#player-invitation-panel {
+  [data-ui="field"] { margin-block-end: 0.75rem; }
+  [data-ui="join-qr"] { max-inline-size: 15rem; margin: 1rem auto 0; }
 }
 
 #end-third-dialog {
