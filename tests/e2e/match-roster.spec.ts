@@ -664,6 +664,38 @@ test("native player entry preserves a failed draft and supports consecutive addi
   expect(fixture.unexpected).toEqual([]);
 });
 
+test("twelve team picks keep the same row under the thumb, including a late arrival", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  const fixture = await installMatchFixture(page, { extraUnassigned: 10 });
+  await page.goto(`${origin}${gamePath}#teams`);
+  await expectReady(page);
+  await page.locator("#assign-players").click();
+  const rows = page.locator('#player-pool [data-ui="roster-player"]');
+  await expect(rows).toHaveCount(12);
+  const ids = await rows.evaluateAll(nodes => nodes.map(node => node.getAttribute("data-player-id")));
+  for (const [index, id] of ids.entries()) {
+    const team = teamIds[index % 3];
+    const choice = rows.nth(index).locator(`[data-team-id="${team}"]`);
+    await expect(choice).toHaveAttribute("data-player-id", id!);
+    await choice.evaluate(node => node.scrollIntoView({ block: "center" }));
+    const before = await choice.boundingBox();
+    if (index === 4) fixture.players.push({ ...fixture.players[0], playerId: "late", nickname: "Aaron" });
+    await choice.click();
+    await expect(choice).toHaveAttribute("aria-pressed", "true");
+    await expect(choice).toBeEnabled();
+    if (index === 4) await expect(rows.last()).toHaveAttribute("data-player-id", "late");
+    await expect(choice).toBeFocused();
+    expect((await choice.boundingBox())!.y).toBeCloseTo(before!.y, 0);
+    expect(fixture.assignments.get(id!)).toBe(team);
+  }
+  await expect(page.locator("#team-counts b")).toHaveText(["9", "9", "9"]);
+  await page.locator("#assignment-done").click();
+  await expect(rows).toHaveCount(1);
+  await expect(rows).toHaveAttribute("data-player-id", "late");
+  expect(fixture.requests.filter(request => request.method === "PUT")).toHaveLength(12);
+  expect(fixture.unexpected).toEqual([]);
+});
+
 test("Back during allocation returns to the grouped roster after one write", async ({ page }) => {
   const gate = deferred();
   const fixture = await installMatchFixture(page, { assignmentGate: gate });

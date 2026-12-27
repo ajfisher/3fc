@@ -43,6 +43,48 @@ Reloading reads the server and does not automatically replay a saved operation.
 This does not introduce multi-scorekeeper editing or guarantee attribution of
 another actor's concurrent actions.
 
+## Shared match clock
+
+An organiser or scorer can pause or resume the active third. The server
+records the UTC boundaries on the existing game. A paused third is still
+active. The clock freezes at the server's pause time even on a slow handset.
+The browser projects running time locally and reconciles on the normal
+visible-page cadence and after wake. A remote change can take one refresh
+to appear. Device skew can affect the running display. Goal timing always
+comes from the server.
+
+Each completed pause contributes two to the version, an open pause one.
+The pair of third and version identifies a single transition. At most 100
+intervals per third bound the metadata. Pause at the limit returns a conflict
+and leaves End third available. Ending during a hold closes that interval.
+The repository reads the game and latest goal revision consistently and
+conditions both in one transaction. A racing goal also checks the game.
+Only an explicit transaction contention response can trigger up to three
+bounded server retries of that same conditional write. Transport errors and
+failed conditions go directly to the existing recovery path.
+A first losing save with a definite game conflict leaves the draft editable.
+An earlier uncertain write retains its original request and recovery controls.
+
+Live goal creation includes the observed third and version. An open goal
+survives a pause, including its assists. New saves wait for Resume. The ref
+checks and submits the goal at the current playing time. There is no automatic
+save or backdating. Edits retain their original time. Finished corrections
+omit the live clock. Legacy clients can still save in an uninterrupted third.
+Their unversioned saves and end requests are refused once a third has paused.
+
+Playing time at an instant is wall time from the start minus each interval
+up to that instant. Round to seconds once after subtraction. Apply the same
+calculation to the history evidence for goal creation and third ends.
+An event inside a pause cannot establish live timing. Existing matches need
+no backfill. Finishing and score comparison rules are unchanged.
+
+After a lost pause response, first read the game. Advancement of the original
+third's version or completion of that third settles the observed state. A
+negative or unavailable read keeps recovery visible. An explicit retry uses
+the same command and version. A conflict after uncertainty still needs an
+authoritative read. Automatic navigation to Results requires a local Finish
+game operation.
+
 ## Clock recovery and reads
 
 Start-third and finish-third are monotonic conditional transitions without an
@@ -67,13 +109,16 @@ including leaving and returning to the same view while a request is pending.
 
 ## Review, failure and rollback
 
-Review INV-002 (authority), INV-003 (idempotency), INV-005 (own goals and tallies),
-INV-006 (outcome), INV-008 (assists) and INV-009 (existing browser security).
-Architecture/security preparation verified the existing backend contracts before
-implementation; independent final reviews and executed evidence are recorded in
-the PR packet and design acceptance map.
+Review INV-002 (existing operator authority), INV-003 (exact goal retry),
+INV-004 (game metadata), INV-005 and INV-006 (totals and outcomes), INV-008
+(assist identities) and INV-009 (session and response protections).
+The clock adds no account fields, new table, index, IAM grant or migration.
 
-Rollback is redeployment of the validated parent frontend. No schema, API,
-permission, dependency or deployment migration needs reversal. A UI rollback
-does not undo a goal, correction or clock transition already committed. No
-rollback deployment or physical-device approval is implied by this document.
+Deploy the history reader, then the core API, then the site. Check the
+unauthenticated route smoke, two-client clock changes and the final result
+on disposable data. Before the first pause, the parent is a compatible
+rollback. After any pause, keep hold-aware API writers, history readers and
+a site able to resume and end that third. To suspend new pauses, block only
+new pause commands and hide Pause in a follow-up deployment. Preserve Resume,
+End third, stored intervals and versioned goal requests. Never replace game
+metadata with an old snapshot or erase a hold to repair a display issue.

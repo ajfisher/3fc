@@ -162,6 +162,10 @@ membership. Re-enabling linking cannot retroactively mint proof on replay.
   - `pk=GAME#{gameId}`
   - `sk=METADATA`
   - stores generated or custom `joinCode`, game status, timer segments, `finishedAt`, and final `result`
+  - each segment may carry up to 100 ordered `holds` with UTC `pausedAt` and
+    `resumedAt`. Only the last hold of an active third can have a null resume.
+    Legacy segments have zero holds. Clock changes condition the game snapshot
+    and goal state in one transaction. No auxiliary key or index is needed.
 - Join code lookup:
   - `pk=JOIN_CODE#{joinCode}`
   - `sk=METADATA`

@@ -272,6 +272,18 @@ functions:
           path: /v1/games/{gameId}/thirds/{third}/start
       - httpApi:
           method: POST
+          path: /v1/games/{gameId}/thirds/{third}/pause
+      - httpApi:
+          method: OPTIONS
+          path: /v1/games/{gameId}/thirds/{third}/pause
+      - httpApi:
+          method: POST
+          path: /v1/games/{gameId}/thirds/{third}/resume
+      - httpApi:
+          method: OPTIONS
+          path: /v1/games/{gameId}/thirds/{third}/resume
+      - httpApi:
+          method: POST
           path: /v1/games/{gameId}/thirds/{third}/finish
       - httpApi:
           method: OPTIONS

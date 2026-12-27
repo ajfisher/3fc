@@ -143,7 +143,7 @@ export function isAuthenticatedApiRoute(method: string, route: string): boolean 
     return true;
   }
 
-  if (method === "POST" && /^\/v1\/games\/[^/]+\/thirds\/[^/]*\/finish$/.test(route)) {
+  if (method === "POST" && /^\/v1\/games\/[^/]+\/thirds\/[^/]*\/(finish|pause|resume)$/.test(route)) {
     return true;
   }
 

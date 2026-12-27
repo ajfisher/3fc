@@ -446,7 +446,7 @@ test("keyboard native submission records cross-team assists, enforces three and 
   await page.keyboard.press("Enter");
   await expect(latestGoals(page)).toHaveCount(1);
   expect(fixture.mutations()).toHaveLength(1);
-  expect(fixture.mutations()[0].body).toEqual({ scoringTeamId: "red", concedingTeamId: "blue", scorerPlayerId: fixture.players[0].playerId, ownGoal: false, assistPlayerIds: [...chosen].sort((a, b) => a.nickname.localeCompare(b.nickname)).map(player => player.playerId) });
+  expect(fixture.mutations()[0].body).toEqual({ clock: { third: 3, version: 0 }, scoringTeamId: "red", concedingTeamId: "blue", scorerPlayerId: fixture.players[0].playerId, ownGoal: false, assistPlayerIds: [...chosen].sort((a, b) => a.nickname.localeCompare(b.nickname)).map(player => player.playerId) });
   await expectReset(page);
   await expect(page.locator("#open-goal")).toBeFocused();
   await expect(page.locator("#setup-status")).toHaveText("Goal recorded.");
@@ -469,7 +469,7 @@ test("own goal records a null scoring team and only the conceding tally", async 
   await assist(page, fixture.players[12].playerId).check();
   await page.getByTestId("add-goal").click();
   await expect(latestGoals(page)).toHaveCount(1);
-  expect(fixture.mutations()[0].body).toEqual({ ownGoal: true, scoringTeamId: null, concedingTeamId: "blue", scorerPlayerId: fixture.players[6].playerId, assistPlayerIds: [fixture.players[12].playerId] });
+  expect(fixture.mutations()[0].body).toEqual({ clock: { third: 3, version: 0 }, ownGoal: true, scoringTeamId: null, concedingTeamId: "blue", scorerPlayerId: fixture.players[6].playerId, assistPlayerIds: [fixture.players[12].playerId] });
   await expect(page.locator('[data-ui="score-team"][data-team-id="blue"]')).toContainText(/Conceded\s*1/);
   for (const teamId of teamIds) await expect(page.locator(`[data-ui="score-team"][data-team-id="${teamId}"]`)).toContainText(/Scored\s*0/);
   await expect(latestGoals(page).locator('[data-ui="goal-team-chip"]')).toHaveCount(1);
@@ -724,6 +724,36 @@ test("fresh finished correction permits assists and clears a committed draft whe
   expect(fixture.mutations()[0].body?.assistPlayerIds).toEqual([fixture.players[12].playerId]);
   await expect(page.locator("#setup-error")).not.toContainText(/was not saved|save failed/i);
   expect(fixture.unexpected).toEqual([]);
+});
+
+for (const count of [0, 30]) test(`Finish game stays with the final clock after ${count} goals`, async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  const fixture = await installScoringFixture(page, { emptyGoals: true });
+  for (let i = 0; i < count; ++i) fixture.appendGoal({ third: 1 + Math.floor(i / 10), elapsedSeconds: 10 * i });
+  await openScoring(page, fixture);
+  if (count) {
+    await page.locator("#show-goals").click();
+    await expect(page.locator('#goal-timeline [data-ui="goal-event"]:visible')).toHaveCount(count);
+    await latestGoals(page).last().scrollIntoViewIfNeeded();
+    // A click would scroll a detached clock back into view and hide the regression.
+    await expect(page.locator("#timer-display")).toBeInViewport({ ratio: 1 });
+    await expect(page.getByTestId("finish-third")).toBeInViewport({ ratio: 1 });
+  }
+  const finish = page.getByTestId("run-match-summary").getByTestId("finish-game");
+  await expect(finish).toBeHidden();
+  // The awards label wraps on small phones and can extend below the viewport.
+  await page.locator("#setup-flow-root").evaluate(root => root.setAttribute("data-awards", "true"));
+  const endThird = page.getByTestId("finish-third");
+  // Some touch browsers activate the button without moving focus to it.
+  if (!count) await endThird.evaluate(button => button.addEventListener("mousedown", event => event.preventDefault(), { once: true }));
+  page.once("dialog", dialog => dialog.accept());
+  await endThird.click();
+  await expect(finish).toHaveText("Finish game and award achievements");
+  await expect(finish).toBeEnabled();
+  await expect(page.locator("#timer-display")).toBeInViewport({ ratio: 1 });
+  await expect(finish).toBeInViewport({ ratio: 1 });
+  await expect(finish).toBeFocused();
+  expect(fixture.mutations().map(request => request.path)).toEqual([`${apiPath}/thirds/3/finish`]);
 });
 
 test("third controls preserve explicit game finalisation and browser history", async ({ page }) => {
