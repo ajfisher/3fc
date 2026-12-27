@@ -1,15 +1,17 @@
 import { z } from "zod";
+import { createHash } from "node:crypto";
 import {
-  MagicLinkAuthError, magicLinkSubjectForEmail,
+  MagicLinkAuthError, magicLinkSubjectForEmail, normalizeMagicLinkEmail,
   type AuthSessionRecord, type MagicLinkService, type MagicLinkStartOptions, type PlayerClaimContinuation,
 } from "./auth/magic-link.js";
 import { PlayerProofError } from "./auth/player-proof.js";
 import type { AuthRateLimiter } from "./auth/rate-limit.js";
-import { playerProofCredentialSchema } from "./contracts/core-write.js";
-import type { ThreeFcRepository } from "./data/repository.js";
+import { emailPlayerInvitationRequestSchema, playerProofCredentialSchema } from "./contracts/core-write.js";
+import type { PlayerInvitationTarget, ThreeFcRepository } from "./data/repository.js";
 import type { PlayerProofAuthority } from "./data/types.js";
 
 export const RESEND_PLAYER_CLAIM = "/v1/auth/magic/resend-player-claim";
+export const DIRECTED_INVITATION_OPERATION = "/v1/player-proofs/email-invitation";
 export const CLAIM_AUTH_HEADERS = { "cache-control": "no-store", "referrer-policy": "no-referrer" };
 const resendBody = z.object({ token: z.string().min(1).max(256) }).strict();
 type ClaimMailRepository = Partial<Pick<ThreeFcRepository, "validatePlayerClaimMail">>;
@@ -78,4 +80,60 @@ export async function resendPlayerClaim(input: {
   const current = await validate(input.repository, playerClaim, email);
   await input.magic.start(email, mailOptions(current));
   return {};
+}
+
+export type EmailInvitationRequest = z.infer<typeof emailPlayerInvitationRequestSchema>;
+export type InvitationResponse = { statusCode: number; payload: unknown; headers?: Record<string, string> };
+export type EmailInvitationRepository = Partial<Pick<ThreeFcRepository, "createEmailPlayerInvitation" | "getEmailPlayerInvitation">>;
+
+export function directedInvitation(input: {
+  context: PlayerInvitationTarget; request: EmailInvitationRequest; issuer: string; clientIp: string;
+  repository: EmailInvitationRepository; magic: Pick<MagicLinkService, "start">;
+  limiter: Pick<AuthRateLimiter, "consumeMagicLinkStart">;
+}) {
+  const { context, repository, request } = input;
+  const email = normalizeMagicLinkEmail(request.email);
+  const recipientSubject = magicLinkSubjectForEmail(email);
+  const resend = "resendProofId" in request;
+  const proofId = resend ? request.resendProofId : createHash("sha256")
+    .update(JSON.stringify([input.issuer, "email player invite", request.requestId])).digest("base64url");
+  const target = { ...context, proofId, recipientSubject };
+  const requestPayload = {
+    leagueId: context.leagueId, gameId: context.gameId, playerId: context.playerId,
+    recipientSubject, proofId, resend, ...(resend ? {} : { replacesProofId: request.replacesProofId }),
+  };
+  function unavailable(error: unknown): InvitationResponse {
+    const statusCode = error instanceof PlayerProofError ? error.statusCode : 503;
+    return { statusCode, payload: { code: error instanceof PlayerProofError ? error.code : "claim_mail_unavailable",
+      message: error instanceof PlayerProofError ? error.message : "Profile invitations are temporarily unavailable." } };
+  }
+  return {
+    requestPayload,
+    async recover(): Promise<InvitationResponse | null> {
+      try {
+        if (!repository.getEmailPlayerInvitation) return null;
+        const { invitation } = await repository.getEmailPlayerInvitation(target);
+        return { statusCode: 202, payload: { invitation, delivery: "unknown" } };
+      } catch (error) {
+        return error instanceof PlayerProofError && error.statusCode < 500 ? unavailable(error) : null;
+      }
+    },
+    async send(markDeliveryStarted: () => Promise<void>): Promise<InvitationResponse> {
+      let prepared;
+      try {
+        if (!repository.createEmailPlayerInvitation || !repository.getEmailPlayerInvitation) return unavailable(null);
+        const limit = await input.limiter.consumeMagicLinkStart({ email, clientIp: input.clientIp });
+        if (!limit.allowed) return { statusCode: 429, payload: { code: "rate_limited" }, headers: { "retry-after": String(limit.retryAfterSeconds) } };
+        if (!resend) await repository.createEmailPlayerInvitation({ ...target, replacesProofId: request.replacesProofId });
+        prepared = await repository.getEmailPlayerInvitation(target);
+      } catch (error) { return unavailable(error); }
+      await markDeliveryStarted();
+      try {
+        await input.magic.start(email, mailOptions(prepared.continuation));
+        return { statusCode: resend ? 200 : 201, payload: { invitation: prepared.invitation, delivery: "sent" } };
+      } catch {
+        return { statusCode: 202, payload: { invitation: prepared.invitation, delivery: "unknown" } };
+      }
+    },
+  };
 }

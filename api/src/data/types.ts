@@ -350,6 +350,7 @@ export interface PlayerProofMetadata {
 
 export interface PlayerProofRecord extends PlayerProofMetadata {
   kind: "registration" | "invitation";
+  recipientSubject?: string;
   verifier: string;
   playerId: string;
   scope?: "game" | "league";

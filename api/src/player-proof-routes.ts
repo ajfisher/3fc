@@ -1,10 +1,11 @@
 import type { AuthSessionRecord } from "./auth/magic-link.js";
 import { PlayerProofError } from "./auth/player-proof.js";
 import { PlayerIdentityError } from "./data/player-identity.js";
-import { claimPlayerRequestSchema, createPlayerInvitationRequestSchema, playerProofCredentialSchema,
+import { claimPlayerRequestSchema, createPlayerInvitationRequestSchema, emailPlayerInvitationRequestSchema, playerProofCredentialSchema,
   playerProofReferenceSchema, revokePlayerInvitationRequestSchema } from "./contracts/core-write.js";
-import type { ThreeFcRepository } from "./data/repository.js";
+import type { PlayerInvitationTarget, ThreeFcRepository } from "./data/repository.js";
 import type { PlayerProofAuthority } from "./data/types.js";
+import type { EmailInvitationRequest, InvitationResponse } from "./player-claim-auth.js";
 
 export type PlayerProofRepository = Pick<ThreeFcRepository,
   "getPlayer" | "claimPlayer" | "previewPlayerProof" | "createPlayerInvitation" | "getPlayerInvitation" | "revokePlayerInvitation">;
@@ -21,7 +22,8 @@ export function isPlayerProofRoute(method: string, route: string): boolean {
 
 export async function handlePlayerProofRoute(input: {
   method: string; route: string; body: unknown; rawQueryString?: string; session: AuthSessionRecord | null; repository: PlayerProofRepository;
-}): Promise<{ statusCode: number; payload: Record<string, unknown> }> {
+  emailInvitation?: (context: PlayerInvitationTarget, request: EmailInvitationRequest) => Promise<InvitationResponse>;
+}): Promise<InvitationResponse> {
   const { method, route, body, session, repository } = input;
   if (!session) return { statusCode: 401, payload: { error: "unauthorized", message: "Sign in to continue." } };
   const userId = session.subject ?? session.email;
@@ -105,6 +107,13 @@ export async function handlePlayerProofRoute(input: {
         return { statusCode: 200, payload: { revoked: true } };
       }
       if (method === "POST") {
+        if (body && typeof body === "object" && Object.hasOwn(body, "email")) {
+          const parsed = emailPlayerInvitationRequestSchema.safeParse(body);
+          if (!parsed.success) return invalid();
+          if (!input.emailInvitation) throw new PlayerProofError("claims_unavailable", 503, "Profile invitations are temporarily unavailable.");
+          await repository.getPlayerInvitation(context);
+          return await input.emailInvitation(context, parsed.data);
+        }
         const parsed = createPlayerInvitationRequestSchema.safeParse(body);
         if (!parsed.success) return invalid();
         return { statusCode: 201, payload: { invitation: await repository.createPlayerInvitation({ ...context, ...parsed.data }) } };
