@@ -14,7 +14,10 @@ const phases = ['collecting', 'evaluating', 'complete', 'published', 'retired'] 
 const metadata = z.object({ phase: z.enum(phases), spec });
 const publication = scope.extend({ generation: z.uuid(), sourceRevision: identifier, calculatedAt: timestamp });
 const job = scope.extend({ status: z.enum(['pending', 'failed', 'done']), requestedRevision: identifier, spec: spec.nullable() });
-const comparison = scope.extend({ spec, result: z.object({}).passthrough().nullable() });
+const comparison = scope.extend({ spec, result: z.unknown() });
+const completedComparison = z.object({ comparisonScope: z.literal('career-summary'), comparisonGeneration: z.uuid(),
+  priorGeneration: z.uuid().nullable(), totalsChanged: z.boolean(), achievementsChanged: z.boolean(),
+  after: z.object({ totals: z.object({ played: z.number().int().nonnegative() }) }) });
 const source = z.object({ leagueId: identifier, revision: identifier });
 export const historyStagingSealType = 'playerHistoryStagingSeal';
 const seal = historyRetirementTargetSchema.extend({ version: z.literal(1), sealedAt: timestamp });
@@ -88,6 +91,9 @@ export function reviewHistoryRetirement(target: HistoryRetirementTarget, reason:
       if (!sameScope(saved, target) || !sameScope(saved.spec.context, target) || saved.spec.generation !== target.generation)
         return hold('comparison-scope-mismatch');
       if (reason !== 'comparison-finished' || saved.result === null) return hold('comparison-reference');
+      const result = completedComparison.safeParse(saved.result);
+      if (!result.success || result.data.comparisonGeneration !== target.generation)
+        return hold('comparison-result-invalid');
     } else if (reason === 'comparison-finished') return hold('comparison-result-missing');
 
     if (evidence.seal) {

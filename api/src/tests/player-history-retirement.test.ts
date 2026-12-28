@@ -118,7 +118,7 @@ const generation = (phase = 'collecting') => fromKey(keys.metadata, 'playerHisto
 const job = (status: 'pending' | 'failed') => fromKey(keys.job, 'playerHistoryJob', {
   ...target, status, requestedRevision: 'old', spec
 });
-const compare = (result: { totalsChanged: boolean } | null) => fromKey(keys.comparison, 'playerHistoryComparison', {
+const compare = (result: unknown) => fromKey(keys.comparison, 'playerHistoryComparison', {
   ...target, spec, result
 });
 function legacyEvidence(overrides: Partial<HistoryRetirementEvidence> = {}): HistoryRetirementEvidence {
@@ -261,7 +261,16 @@ test('comparison retirement preserves the saved result and holds unfinished comp
   assert.equal(pending.client.get(keys.seal), undefined);
   assert.equal(pending.remaining(), 1);
 
-  const completed = compare({ totalsChanged: false });
+  const invalid = fixture(legacyEvidence({ metadata: generation('complete'),
+    comparison: compare({ totalsChanged: false }) }));
+  invalid.client.put(staging(0));
+  await invalid.request('comparison-finished');
+  assert.equal((await invalid.run(3_600_000)).held, 1);
+  assert.equal(invalid.client.get(keys.seal), undefined);
+  assert.equal(invalid.remaining(), 1);
+
+  const completed = compare({ comparisonScope: 'career-summary', comparisonGeneration: target.generation,
+    priorGeneration: null, totalsChanged: false, achievementsChanged: false, after: { totals: { played: 0 } } });
   const f = fixture(legacyEvidence({ metadata: generation('complete'), comparison: completed }));
   f.client.put(staging(0));
   const malformed = { ...staging(1), entityType: { S: 'playerHistoryAward' } };
