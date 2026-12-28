@@ -78,6 +78,13 @@ jobs:
           HISTORY_PROCESSING_ENABLED: ${{ vars.HISTORY_PROCESSING_ENABLED || 'false' }}
         run: make deploy ENV=qa SERVICE=api-core
 
+      - name: Deploy scheduled player history cleanup to QA
+        if: vars.HISTORY_CLEANUP_DEPLOYED == 'true'
+        env:
+          SERVERLESS_ACCESS_KEY: ${{ secrets.SERVERLESS_ACCESS_KEY }}
+          HISTORY_CLEANUP_ENABLED: ${{ vars.HISTORY_CLEANUP_ENABLED || 'false' }}
+        run: make deploy ENV=qa SERVICE=player-history-cleanup
+
       - name: Smoke test deployed QA core endpoints
         run: |
           MANIFEST_PATH="out/deploy/qa/api-core-deploy-manifest.json"
@@ -334,6 +341,12 @@ jobs:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
         run: node scripts/deploy/verify-player-history.mjs qa "$EXPECTED_HEAD"
 
+      - name: Verify history cleanup deployment after acceptance
+        if: vars.HISTORY_CLEANUP_DEPLOYED == 'true'
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: node scripts/deploy/verify-player-history-cleanup.mjs qa "$EXPECTED_HEAD"
+
       - name: Preserve exact-head API deployment evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -341,6 +354,7 @@ jobs:
           path: |
             out/deploy/qa/api-core-deploy-manifest.json
             out/deploy/qa/player-history-deploy-manifest.json
+            out/deploy/qa/player-history-cleanup-deploy-manifest.json
           if-no-files-found: error
           retention-days: 14
 

@@ -82,6 +82,12 @@ scope references; workers re-read these records and apply the same source fences
 The dispatcher and worker have separate roles. Queue delivery does not remove
 work obligations; operator recovery uses bounded keyed queries, never table scans.
 
+`PLAYER_HISTORY#RETIREMENT / DUE#<ISO timestamp>#<request digest>` stores an
+exact generation's retirement request and resumption state. The scheduler reads
+the due key range. `HOLD#<digest>` retains a malformed request for inspection.
+The generation's `COLLECT_SEAL` remains outside the deleted collector range.
+See [ADR 0010](decisions/0010-player-history-staging-retirement.md).
+
 ## Home league lookup preparation
 
 `HOME_ACCOUNT#<SHA-256 of exact account identifier> / LEAGUE#<SHA-256 of league identifier>`
