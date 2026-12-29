@@ -45,6 +45,28 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Verify the production cleanup schedule without deploying it
+        if: vars.HISTORY_CLEANUP_DEPLOYED == 'true'
+        env:
+          SERVERLESS_ACCESS_KEY: ${{ secrets.SERVERLESS_ACCESS_KEY }}
+          DYNAMODB_TABLE: 3fc-prod-app
+          HISTORY_CLEANUP_ROLE_ARN: arn:aws:iam::000000000000:role/3fc-prod-player-history-cleanup
+        run: |
+          unset HISTORY_CLEANUP_ENABLED
+          npx --no-install serverless print --config serverless.player-history-cleanup.yml --stage prod --format json \
+            > "$RUNNER_TEMP/player-history-cleanup-prod.json"
+          jq -e '
+            .resources.Resources.HistoryCleanupRule.Properties as $rule
+            | .provider.environment as $runtime
+            | select($rule.Name == "3fc-prod-player-history-cleanup"
+                and $rule.ScheduleExpression == "rate(1 hour)"
+                and $rule.State["Fn::If"] == ["HistoryCleanupEnabled", "ENABLED", "DISABLED"]
+                and .resources.Conditions.HistoryCleanupEnabled["Fn::Equals"] == ["false", "true"]
+                and $runtime.DYNAMODB_TABLE == "3fc-prod-app"
+                and $runtime.HISTORY_CLEANUP_ENABLED == "false")
+            | {schedule: $rule.ScheduleExpression, ruleState: "DISABLED", handlerFlag: $runtime.HISTORY_CLEANUP_ENABLED}
+          ' "$RUNNER_TEMP/player-history-cleanup-prod.json"
+
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:

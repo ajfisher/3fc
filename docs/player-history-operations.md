@@ -331,14 +331,18 @@ and `module.app.aws_iam_role_policy.player_history_cleanup_deploy`, which also
 create the cleanup role on first use. Inspect the plan before applying.
 
 Deploying the cleanup service directly uses `make deploy ENV=qa
-SERVICE=player-history-cleanup`. The schedule and handler default to disabled.
+SERVICE=player-history-cleanup`. Once enabled, the worker runs hourly in
+production and every six hours in QA. The schedule and handler default to disabled.
 Set `HISTORY_CLEANUP_ENABLED=true` for an authorized QA proof. Workflow
 deployment is opt-in via the environment's `HISTORY_CLEANUP_DEPLOYED` variable.
 Keep production disabled until the approved activation. The deploy verifier
-records the package fingerprint, role, application table, and schedule state.
+records the package fingerprint, role, application table, schedule expression
+and enabled state.
 
 The [legacy dry run](../scripts/player-history-retirement-dry-run.md) uses the
 same retirement policy to check old unpublished rebuilds in the reviewed
 environment. It only reads data. Keep pending jobs, unfinished comparisons,
 published outputs, and audit evidence protected. Approve any legacy enrollment
-separately after reviewing the current candidate counts.
+separately after reviewing the current candidate counts. Plan the existing
+backlog as a supervised batch cleanup with fresh eligibility checks and
+before-and-after verification for each batch.

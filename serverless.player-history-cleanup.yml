@@ -26,6 +26,9 @@ provider:
     ManagedBy: serverless
 
 custom:
+  cleanupSchedule:
+    qa: rate(6 hours)
+    prod: rate(1 hour)
   esbuild:
     bundle: true
     minify: false
@@ -55,7 +58,7 @@ resources:
       Type: AWS::Events::Rule
       Properties:
         Name: 3fc-${sls:stage}-player-history-cleanup
-        ScheduleExpression: rate(5 minutes)
+        ScheduleExpression: ${self:custom.cleanupSchedule.${sls:stage}}
         State:
           Fn::If: [HistoryCleanupEnabled, ENABLED, DISABLED]
         Targets:

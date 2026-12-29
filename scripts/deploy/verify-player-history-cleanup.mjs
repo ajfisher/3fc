@@ -6,6 +6,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 const service = 'player-history-cleanup';
+const scheduleByEnvironment = { qa: 'rate(6 hours)', prod: 'rate(1 hour)' };
 const name = env => `3fc-${env}-${service}`;
 const roleArn = (env, account) => `arn:aws:iam::${account}:role/${name(env)}`;
 const functionArn = intent => `arn:aws:lambda:${intent.region}:${intent.accountId}:function:${name(intent.env)}`;
@@ -44,7 +45,7 @@ export function verifyCleanupSnapshot(intent, snapshot, env = intent.env, head =
   assert.equal(fn.tableName, intent.tableName);
   const rule = snapshot.rule;
   assert.equal(rule.Arn, ruleArn(intent));
-  assert.equal(rule.ScheduleExpression, 'rate(5 minutes)');
+  assert.equal(rule.ScheduleExpression, scheduleByEnvironment[env], 'Unexpected cleanup schedule for the environment');
   assert.equal(rule.State, intent.enabled === 'true' ? 'ENABLED' : 'DISABLED');
   assert.deepEqual(snapshot.targets, [{
     Id: 'PlayerHistoryCleanup', Arn: fn.arn, RetryPolicy: { MaximumEventAgeInSeconds: 300, MaximumRetryAttempts: 0 },
