@@ -1,6 +1,7 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { SQSClient, SendMessageCommand } from '@aws-sdk/client-sqs';
 import { HistoryCoordinator } from './data/player-history-coordinator.js';
+import { HistoryRetirementWorker } from './data/player-history-retirement.js';
 import { PlayerPortraitWorker } from './data/player-portrait-worker.js';
 import { createPortraitStore } from './media/portrait-store.js';
 import { ProfileNameWorker } from './data/player-profile-name-worker.js';
@@ -31,3 +32,15 @@ export const workHandler = (event: unknown, context?: { getRemainingTimeInMillis
       ...(context ? { remaining: () => context.getRemainingTimeInMillis() } : {})
     });
   } })(event);
+
+export async function cleanupHandler(_event: unknown, context?: { getRemainingTimeInMillis(): number }) {
+  if (process.env.HISTORY_CLEANUP_ENABLED !== 'true') return { enabled: false };
+  try {
+    const result = await new HistoryRetirementWorker(dynamodb, required('DYNAMODB_TABLE'),
+      context ? { remaining: () => context.getRemainingTimeInMillis() } : {}).run();
+    console.info('history_cleanup', result);
+    return { enabled: true, ...result };
+  } catch {
+    throw new Error('history_cleanup_failed');
+  }
+}

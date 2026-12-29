@@ -1,0 +1,79 @@
+service: threefc-player-history-cleanup
+frameworkVersion: "4"
+
+plugins:
+  - serverless-esbuild
+
+build:
+  esbuild: false
+
+provider:
+  name: aws
+  runtime: nodejs22.x
+  region: ${opt:region, env:AWS_REGION, 'ap-southeast-2'}
+  stage: ${opt:stage, 'qa'}
+  architecture: arm64
+  logRetentionInDays: 14
+  versionFunctions: false
+  iam:
+    role: ${env:HISTORY_CLEANUP_ROLE_ARN}
+  environment:
+    DYNAMODB_TABLE: ${env:DYNAMODB_TABLE}
+    HISTORY_CLEANUP_ENABLED: ${env:HISTORY_CLEANUP_ENABLED, 'false'}
+  tags:
+    Project: 3FC
+    Environment: ${sls:stage}
+    ManagedBy: serverless
+
+custom:
+  cleanupSchedule:
+    qa: rate(6 hours)
+    prod: rate(1 hour)
+  esbuild:
+    bundle: true
+    minify: false
+    sourcemap: false
+    keepNames: true
+    platform: node
+    target: node22
+    format: cjs
+    tsconfig: ./api/tsconfig.json
+
+package:
+  individually: true
+
+functions:
+  cleanup:
+    name: 3fc-${sls:stage}-player-history-cleanup
+    handler: api/src/lambda-player-history.cleanupHandler
+    memorySize: 256
+    timeout: 30
+
+resources:
+  Conditions:
+    HistoryCleanupEnabled:
+      Fn::Equals: ["${env:HISTORY_CLEANUP_ENABLED, 'false'}", "true"]
+  Resources:
+    HistoryCleanupRule:
+      Type: AWS::Events::Rule
+      Properties:
+        Name: 3fc-${sls:stage}-player-history-cleanup
+        ScheduleExpression: ${self:custom.cleanupSchedule.${sls:stage}}
+        State:
+          Fn::If: [HistoryCleanupEnabled, ENABLED, DISABLED]
+        Targets:
+          - Id: PlayerHistoryCleanup
+            Arn:
+              Fn::GetAtt: [CleanupLambdaFunction, Arn]
+            RetryPolicy:
+              MaximumEventAgeInSeconds: 300
+              MaximumRetryAttempts: 0
+    HistoryCleanupPermission:
+      Type: AWS::Lambda::Permission
+      Properties:
+        FunctionName:
+          Fn::GetAtt: [CleanupLambdaFunction, Arn]
+        Action: lambda:InvokeFunction
+        Principal: events.amazonaws.com
+        SourceArn:
+          Fn::GetAtt: [HistoryCleanupRule, Arn]

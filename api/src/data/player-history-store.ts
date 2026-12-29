@@ -97,7 +97,8 @@ export class PlayerHistoryStore {
     const pk = historyPartition(spec.context.leagueId, spec.context.playerId), sk = `${generationPrefix(spec.generation)}META`;
     const item = await this.read(pk, sk);
     if (!item) unavailable('History generation does not exist.');
-    const value = historyBody<GenerationRecord>(item!, pk, sk, 'playerHistoryGeneration');
+    const value = historyBody<GenerationRecord | { phase: 'retired' }>(item!, pk, sk, 'playerHistoryGeneration');
+    if (value?.phase === 'retired') return changed();
     if (!value || canonical(value.spec) !== canonical(spec) ||
       ![value.version, value.member, value.collected, value.evaluated].every(number => Number.isSafeInteger(number) && number >= 0 && number < Number.MAX_SAFE_INTEGER) ||
       !Array.isArray(value.seasons) || value.seasons.length > 256 || !value.summaryKeys || Object.keys(value.summaryKeys).length > 257 ||

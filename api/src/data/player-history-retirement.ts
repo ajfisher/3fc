@@ -1,0 +1,229 @@
+import {
+  GetItemCommand, QueryCommand, TransactGetItemsCommand, TransactWriteItemsCommand,
+  type GetItemCommandOutput, type QueryCommandOutput, type TransactGetItemsCommandOutput, type TransactWriteItem
+} from '@aws-sdk/client-dynamodb';
+import { z } from 'zod';
+import { boundedIdentityTransaction, identityCondition } from './player-identity.js';
+import { historyBody, historyHash, historyKey, historyRow, type HistoryClient, type HistoryItem } from './player-history-model.js';
+import {
+  historyRetirementKeys, historyRetirementPhase, historyRetirementPublication, historyRetirementReasons, historyRetirementSeal,
+  historyRetirementTargetSchema, historyStagingPrefix, historyStagingRow, historyStagingSealType, reviewHistoryRetirement,
+  type HistoryRetirementEvidence, type HistoryRetirementReason, type HistoryRetirementTarget
+} from './player-history-retirement-policy.js';
+
+export const historyRetirementPartition = 'PLAYER_HISTORY#RETIREMENT';
+const requestType = 'playerHistoryRetirement';
+const deadline = 'DUE#';
+const hour = 60 * 60 * 1000;
+const queuePage = 8;
+const deletePage = 25;
+class CleanupEvidenceError extends Error {}
+const timestamp = z.iso.datetime();
+const commonRequest = z.object({
+  version: z.literal(1), target: historyRetirementTargetSchema, reason: z.enum(historyRetirementReasons),
+  requestedAt: timestamp, dueAt: timestamp
+});
+const requested = commonRequest.extend({ status: z.literal('requested') }).strict();
+const ready = commonRequest.extend({
+  status: z.literal('ready'), fence: z.enum(['retired', 'published', 'absent']), sealedAt: z.iso.datetime({ offset: true })
+}).strict();
+const requestSchema = z.discriminatedUnion('status', [requested, ready]);
+type Request = z.infer<typeof requestSchema>;
+type Snapshot = { key: HistoryItem; item: HistoryItem | null };
+type Clock = { now?: () => Date; remaining?: () => number };
+export interface HistoryCleanupResult { inspected: number; sealed: number; deleted: number; completed: number; held: number; conflicted: number }
+
+const plus = (time: string, millis: number) => new Date(Date.parse(time) + millis).toISOString();
+const requestKey = (request: Request) => historyKey(historyRetirementPartition,
+  `${deadline}${request.dueAt}#${historyHash(request.target.leagueId, request.target.playerId, request.target.generation, request.reason)}`);
+const itemKey = (item: HistoryItem) => historyKey(item.pk!.S!, item.sk!.S!);
+const id = (key: HistoryItem) => JSON.stringify([key.pk?.S, key.sk?.S]);
+const body = (item: HistoryItem, key: HistoryItem, type: string) => historyBody(item, key.pk!.S!, key.sk!.S!, type);
+const requestItem = (request: Request) => historyRow(historyRetirementPartition, requestKey(request).sk!.S!, requestType, request);
+
+function check(tableName: string, snapshot: Snapshot) {
+  return identityCondition(tableName, { pk: snapshot.key.pk!.S!, sk: snapshot.key.sk!.S!, item: snapshot.item, value: null }).ConditionCheck!;
+}
+function replace(tableName: string, snapshot: Snapshot, Item: HistoryItem): TransactWriteItem {
+  const { Key: _key, ...condition } = check(tableName, snapshot);
+  return { Put: { ...condition, Item } };
+}
+const assertSnapshot = (tableName: string, snapshot: Snapshot): TransactWriteItem => ({ ConditionCheck: check(tableName, snapshot) });
+const remove = (tableName: string, snapshot: Snapshot): TransactWriteItem => ({ Delete: check(tableName, snapshot) });
+const absent = (item: HistoryItem): Snapshot => ({ key: itemKey(item), item: null });
+
+/** Add this request to the same transaction that releases the old job or records a comparison result. */
+export function requestHistoryRetirement(tableName: string, target: HistoryRetirementTarget, reason: HistoryRetirementReason,
+  requestedAt: string): TransactWriteItem {
+  const request = requested.parse({ version: 1, status: 'requested', target, reason, requestedAt,
+    dueAt: plus(requestedAt, hour) });
+  const item = requestItem(request);
+  return replace(tableName, absent(item), item);
+}
+
+function parseRequest(item: HistoryItem): Request {
+  const value = requestSchema.parse(body(item, itemKey(item), requestType));
+  if (item.pk!.S !== historyRetirementPartition || item.sk!.S !== requestKey(value).sk!.S)
+    throw new Error('Invalid history cleanup work key.');
+  return value;
+}
+const isConflict = (error: unknown) => {
+  const value = error as { name?: string; CancellationReasons?: Array<{ Code?: string }> };
+  return value?.name === 'ConditionalCheckFailedException' || value?.name === 'TransactionConflictException' ||
+    (value?.name === 'TransactionCanceledException' &&
+      Boolean(value.CancellationReasons?.some(reason => ['ConditionalCheckFailed', 'TransactionConflict'].includes(reason.Code ?? ''))));
+};
+
+export class HistoryRetirementWorker {
+  constructor(private readonly client: HistoryClient, private readonly tableName: string, private readonly clock: Clock = {}) {}
+
+  private async get(key: HistoryItem) {
+    const read = await this.client.send(new GetItemCommand({ TableName: this.tableName, Key: key, ConsistentRead: true })) as GetItemCommandOutput;
+    return read.Item ?? null;
+  }
+
+  private async transaction(actions: TransactWriteItem[]) {
+    await this.client.send(new TransactWriteItemsCommand({ TransactItems: boundedIdentityTransaction(actions) }));
+  }
+
+  private async snapshots(keys: HistoryItem[]): Promise<Map<string, Snapshot>> {
+    const distinct = Array.from(new Map(keys.map(key => [id(key), key])).values());
+    const result = await this.client.send(new TransactGetItemsCommand({ TransactItems: distinct.map(Key => ({
+      Get: { TableName: this.tableName, Key }
+    })) })) as TransactGetItemsCommandOutput;
+    if (result.Responses?.length !== distinct.length) throw new Error('Incomplete history cleanup evidence.');
+    return new Map(distinct.map((key, i) => [id(key), { key, item: result.Responses![i]!.Item ?? null }]));
+  }
+
+  private move(snapshot: Snapshot, request: Request, dueAt: string): TransactWriteItem[] {
+    const next = requestItem({ ...request, dueAt });
+    return [remove(this.tableName, snapshot), replace(this.tableName, absent(next), next)];
+  }
+
+  private async close(request: z.infer<typeof requested>, saved: Snapshot, now: string): Promise<'sealed' | 'held'> {
+    const target = request.target;
+    const lookup = historyRetirementKeys(target);
+    const pointer = await this.get(lookup.publication);
+    let active: string | undefined;
+    try {
+      active = pointer ? historyRetirementPublication(pointer, target).generation : undefined;
+    } catch {
+      await this.transaction(this.move(saved, request, plus(now, 24 * hour)));
+      return 'held';
+    }
+    const keys = historyRetirementKeys(target, active);
+    const snapshots = await this.snapshots(Object.values(keys));
+    const evidence = Object.fromEntries(Object.entries(keys).map(([name, key]) =>
+      [name, snapshots.get(id(key))!.item])) as HistoryRetirementEvidence;
+    if (evidence.publication?.data.S !== pointer?.data.S) return this.conflict();
+    const review = reviewHistoryRetirement(target, request.reason, evidence);
+    if (!review.eligible) {
+      await this.transaction(this.move(saved, request, plus(now, 24 * hour)));
+      return 'held';
+    }
+    const existing = evidence.seal ? historyRetirementSeal(evidence.seal, target) : null;
+    const sealedAt = existing?.sealedAt ?? now;
+    const seal = historyRow(keys.seal.pk!.S!, keys.seal.sk!.S!, historyStagingSealType, { ...target, version: 1, sealedAt });
+    const fence = review.phase === 'published' ? 'published' : review.phase === 'absent' ? 'absent' : 'retired';
+    const metadataId = id(keys.metadata), sealId = id(keys.seal);
+    const evidenceChecks = Array.from(snapshots.values()).flatMap(snapshot => {
+      if (id(snapshot.key) === sealId && !existing) return [replace(this.tableName, snapshot, seal)];
+      if (id(snapshot.key) === metadataId && snapshot.item && fence === 'retired' && review.phase !== 'retired') {
+        const value = body(snapshot.item, snapshot.key, 'playerHistoryGeneration') as object;
+        return [replace(this.tableName, snapshot, historyRow(keys.metadata.pk!.S!, keys.metadata.sk!.S!,
+          'playerHistoryGeneration', { ...value, phase: 'retired', retiredAt: now }))];
+      }
+      return [assertSnapshot(this.tableName, snapshot)];
+    });
+    await this.transaction([...evidenceChecks, ...this.move(saved, { ...request, status: 'ready', fence, sealedAt }, plus(now, 1000))]);
+    return 'sealed';
+  }
+
+  private conflict(): never {
+    throw Object.assign(new Error('History cleanup evidence changed.'), { name: 'ConditionalCheckFailedException' });
+  }
+
+  private async collect(request: z.infer<typeof ready>, saved: Snapshot, now: string): Promise<{ deleted: number; completed: boolean }> {
+    const target = request.target, keys = historyRetirementKeys(target);
+    const snapshots = await this.snapshots([keys.seal, keys.metadata]);
+    const marker = snapshots.get(id(keys.seal))!, metadata = snapshots.get(id(keys.metadata))!;
+    try {
+      if (!marker.item || historyRetirementSeal(marker.item, target).sealedAt !== request.sealedAt ||
+        (request.fence === 'absent' ? metadata.item !== null :
+          (!metadata.item || historyRetirementPhase(metadata.item, target) !== request.fence)))
+        throw new Error('History cleanup fence changed.');
+    } catch {
+      throw new CleanupEvidenceError('History cleanup fence changed.');
+    }
+    const prefix = historyStagingPrefix(target.generation), pk = keys.metadata.pk!.S!;
+    const page = await this.client.send(new QueryCommand({ TableName: this.tableName, ConsistentRead: true, Limit: deletePage,
+      KeyConditionExpression: 'pk = :pk AND begins_with(sk, :prefix)', ExpressionAttributeValues: { ':pk': { S: pk }, ':prefix': { S: prefix } }
+    })) as QueryCommandOutput;
+    const rows = page.Items ?? [];
+    if (rows.length > deletePage || page.Count !== rows.length || page.ScannedCount !== rows.length ||
+      (page.LastEvaluatedKey && (!rows.length || id(page.LastEvaluatedKey) !== id(itemKey(rows.at(-1)!)))) ||
+      (request.fence === 'absent' && rows.length) ||
+      !rows.every(row => historyStagingRow(row, target)))
+      throw new CleanupEvidenceError('Unexpected row in the history cleanup range.');
+    const controls = [assertSnapshot(this.tableName, marker), assertSnapshot(this.tableName, metadata)];
+    if (!rows.length) {
+      await this.transaction([...controls, remove(this.tableName, saved)]);
+      return { deleted: 0, completed: true };
+    }
+    await this.transaction([
+      ...controls, ...rows.map(item => remove(this.tableName, { key: itemKey(item), item })),
+      ...this.move(saved, request, plus(now, 1000))
+    ]);
+    return { deleted: rows.length, completed: false };
+  }
+
+  async run(): Promise<HistoryCleanupResult> {
+    const now = (this.clock.now?.() ?? new Date()).toISOString();
+    const result = { inspected: 0, sealed: 0, deleted: 0, completed: 0, held: 0, conflicted: 0 };
+    const page = await this.client.send(new QueryCommand({ TableName: this.tableName, ConsistentRead: true, Limit: queuePage,
+      KeyConditionExpression: 'pk = :pk AND sk BETWEEN :from AND :until', ExpressionAttributeValues: {
+        ':pk': { S: historyRetirementPartition }, ':from': { S: deadline }, ':until': { S: `${deadline}${now}#~` }
+      }
+    })) as QueryCommandOutput;
+    const rows = page.Items ?? [];
+    if (rows.length > queuePage || page.Count !== rows.length || page.ScannedCount !== rows.length)
+      throw new Error('Invalid history cleanup work page.');
+    for (const item of rows) {
+      if (this.clock.remaining && this.clock.remaining() < 8000) break;
+      if (item.pk?.S !== historyRetirementPartition || !item.sk?.S?.startsWith(deadline))
+        throw new Error('Invalid history cleanup work scope.');
+      const saved = { key: itemKey(item), item };
+      result.inspected++;
+      try {
+        let request: Request;
+        try {
+          request = parseRequest(item);
+          if (request.dueAt > now) throw new Error('History cleanup work is not due.');
+        } catch {
+          if (item.entityType?.S === requestType && item.data?.S) {
+            const held = { ...item, sk: { S: `HOLD#${historyHash(item.sk.S, item.data.S)}` } };
+            await this.transaction([remove(this.tableName, saved), replace(this.tableName, absent(held), held)]);
+          }
+          result.held++;
+          continue;
+        }
+        try {
+          if (request.status === 'requested') result[await this.close(request, saved, now)]++;
+          else {
+            const collected = await this.collect(request, saved, now);
+            result.deleted += collected.deleted;
+            if (collected.completed) result.completed++;
+          }
+        } catch (error) {
+          if (!(error instanceof CleanupEvidenceError)) throw error;
+          await this.transaction(this.move(saved, request, plus(now, 24 * hour)));
+          result.held++;
+        }
+      } catch (error) {
+        if (!isConflict(error)) throw error;
+        result.conflicted++;
+      }
+    }
+    return result;
+  }
+}

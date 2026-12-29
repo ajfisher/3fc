@@ -99,12 +99,35 @@ if [[ "$SERVICE" == "api-core" || "$SERVICE" == "player-history" ]]; then
   export PORTRAIT_BUCKET
 fi
 
+if [[ "$SERVICE" == "player-history-cleanup" ]]; then
+  HISTORY_CLEANUP_ENABLED="${HISTORY_CLEANUP_ENABLED:-false}"
+  case "$HISTORY_CLEANUP_ENABLED" in true|false) ;; *) echo "HISTORY_CLEANUP_ENABLED must be true or false" >&2; exit 1 ;; esac
+  DYNAMODB_TABLE="${DYNAMODB_TABLE:-3fc-${ENV}-app}"
+  [[ "$DYNAMODB_TABLE" == "3fc-${ENV}-app" ]] || { echo "Cleanup must target the selected environment's application table." >&2; exit 1; }
+  HISTORY_ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+  [[ "$HISTORY_ACCOUNT_ID" == "${EXPECTED_AWS_ACCOUNT_ID:-301691475109}" ]] || { echo "Unexpected history cleanup deployment account." >&2; exit 1; }
+  CLEANUP_ROLE_NAME="3fc-${ENV}-player-history-cleanup"
+  HISTORY_CLEANUP_ROLE_ARN="$(aws iam get-role --role-name "$CLEANUP_ROLE_NAME" --query Role.Arn --output text)"
+  [[ "$HISTORY_CLEANUP_ROLE_ARN" == "arn:aws:iam::${HISTORY_ACCOUNT_ID}:role/${CLEANUP_ROLE_NAME}" ]] || {
+    echo "Missing the environment's history cleanup role. Apply the reviewed cleanup IAM plan before deployment." >&2
+    exit 1
+  }
+  export AWS_REGION DYNAMODB_TABLE HISTORY_ACCOUNT_ID HISTORY_CLEANUP_ROLE_ARN HISTORY_CLEANUP_ENABLED
+fi
+
 echo "[deploy] Building workspaces"
 make build >/dev/null
 if [[ "$SERVICE" == "api-core" ]]; then
   # Derive the contract from freshly built writer code, overriding caller input.
   export HOME_LOOKUP_WRITER_VERSION="$(node --input-type=module -e 'import { HOME_LOOKUP_WRITER_VERSION } from "./api/dist/data/home-league-writer-version.js"; process.stdout.write(String(HOME_LOOKUP_WRITER_VERSION))')"
   node scripts/deploy/check-home-lookup-compatibility.mjs "$ENV"
+fi
+
+if [[ "$SERVICE" == "player-history-cleanup" ]]; then
+  echo "[deploy] Deploying history cleanup; enabled=${HISTORY_CLEANUP_ENABLED}"
+  npx serverless deploy --config "$CONFIG_FILE" --stage "$ENV" --region "$AWS_REGION"
+  node scripts/deploy/verify-player-history-cleanup.mjs "$ENV" "$(git rev-parse HEAD)" --capture
+  exit 0
 fi
 
 # Background history transport has dedicated roles and no HTTP API dependency.

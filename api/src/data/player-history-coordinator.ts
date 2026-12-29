@@ -9,6 +9,8 @@ import { PlayerIdentityPlanner, PlayerIdentityError, identityCondition, identity
 import { HistorySource } from './player-history-source.js';
 import { ResumableHistoryCollector } from './player-history-collector.js';
 import { PlayerHistoryStore } from './player-history-store.js';
+import { requestHistoryRetirement } from './player-history-retirement.js';
+import type { HistoryRetirementReason } from './player-history-retirement-policy.js';
 import { historyBody, historyHash, historyKey, historyRow, historyPartition, PlayerHistoryError,
   type HistoryClient, type HistoryContext, type HistoryGeneration, type HistoryItem, type HistoryPublication } from './player-history-model.js';
 import { readHistoryReadiness } from './player-history-readiness.js';
@@ -132,6 +134,11 @@ export class HistoryCoordinator {
     const pk = `LEAGUE#${leagueId}`, row = await this.get(pk, HISTORY_COVERAGE_SK);
     return { row, value: readHistoryCoverage(row, leagueId), check: this.check(row, pk, HISTORY_COVERAGE_SK) };
   }
+  private retire(spec: HistoryGeneration | null | undefined, reason: HistoryRetirementReason): TransactWriteItem[] {
+    if (!spec) return [];
+    const { leagueId, playerId } = spec.context;
+    return [requestHistoryRetirement(this.tableName, { leagueId, playerId, generation: spec.generation }, reason, this.now())];
+  }
   /** Internal route/worker primitive. Caller supplies only identifiers after authorisation;
    * source, identity and conditions are always reconstructed from authoritative records. */
   async ensurePlayer(leagueId: string, playerId: string, recoverFailed = false): Promise<HistoryQueueReference> {
@@ -151,7 +158,8 @@ export class HistoryCoordinator {
     const next: Job = { version: 1, leagueId, playerId: context.playerId, status: current ? 'done' : 'pending',
       requestedRevision: context.sourceRevision, spec: current ? null : { generation: randomUUID(), context, calculatedAt: this.now() }, updatedAt: this.now() };
     await this.transact([...context.checks, coverage.check, this.check(directory, pk, identityDirectorySk(context.playerId)),
-      this.put(existing, pk, key, 'playerHistoryJob', next)]);
+      this.put(existing, pk, key, 'playerHistoryJob', next),
+      ...this.retire(job?.spec, publication && job?.spec?.generation === publication.generation ? 'published' : 'job-replaced')]);
     return { version: 1, kind: 'player', leagueId, key };
   }
   private job(item: HistoryItem, leagueId: string, key: string): Job {
@@ -185,13 +193,15 @@ export class HistoryCoordinator {
     const deleted = await this.deletedLeague(ref.leagueId);
     if (deleted) {
       await this.transact([this.check(deleted, deleted.pk!.S!, deleted.sk!.S!),
-        this.put(item, pk, ref.key, 'playerHistoryJob', { ...job, status: 'done', spec: null, updatedAt: this.now() })]);
+        this.put(item, pk, ref.key, 'playerHistoryJob', { ...job, status: 'done', spec: null, updatedAt: this.now() }),
+        ...this.retire(job.spec, 'job-replaced')]);
       return { done: true };
     }
     const context = await this.source.captureContext(ref.leagueId, job.playerId);
     if (context.playerId !== job.playerId) {
       await this.ensurePlayer(ref.leagueId, context.playerId);
-      await this.transact([...context.checks, this.put(item, pk, ref.key, 'playerHistoryJob', { ...job, status: 'done', spec: null, updatedAt: this.now() })]);
+      await this.transact([...context.checks, this.put(item, pk, ref.key, 'playerHistoryJob', { ...job, status: 'done', spec: null, updatedAt: this.now() }),
+        ...this.retire(job.spec, 'job-replaced')]);
       return { done: true };
     }
     const [publication, coverage] = await Promise.all([
@@ -200,7 +210,8 @@ export class HistoryCoordinator {
     if (historyPublicationCurrent(publication, { leagueId: ref.leagueId, playerId: job.playerId,
       sourceRevision: context.sourceRevision, readinessRevision: context.readinessRevision!, coverage: coverage.value })) {
       if (job.status !== 'done') await this.transact([...context.checks, coverage.check,
-        this.put(item, pk, ref.key, 'playerHistoryJob', { ...job, status: 'done', spec: null, updatedAt: this.now() })]);
+        this.put(item, pk, ref.key, 'playerHistoryJob', { ...job, status: 'done', spec: null, updatedAt: this.now() }),
+        ...this.retire(job.spec, publication && job.spec?.generation === publication.generation ? 'published' : 'job-replaced')]);
       return { done: true };
     }
     if (!job.spec || !contextSame(job.spec.context, context)) { await this.ensurePlayer(ref.leagueId, job.playerId); return { done: false }; }
@@ -475,7 +486,7 @@ export class HistoryCoordinator {
         achievementsChanged: JSON.stringify(semanticAchievements(before?.state ?? null)) !== JSON.stringify(semanticAchievements(after.state)),
         before: before?.state ?? null, after: after.state };
       await this.transact([...context.checks, this.check(publicationRow, publicationPk, 'PUBLISHED'),
-        this.put(row, pk, key, 'playerHistoryComparison', { ...value, result })]);
+        this.put(row, pk, key, 'playerHistoryComparison', { ...value, result }), ...this.retire(spec, 'comparison-finished')]);
       return { done: true, result };
     } else failure('Comparison generation was unexpectedly published.');
     return { done: false, result: null };

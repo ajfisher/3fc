@@ -425,10 +425,16 @@ test('a changed source replaces stale in-flight generations before any stale pub
   const { client, coordinator, store } = await fixture();
   const ref = await coordinator.ensurePlayer('league', 'player'); await coordinator.process(ref);
   const prior = body(client.read('LEAGUE#league', historyJobKey('player'))!).spec.generation;
-  await coordinator.requestRebuild('league'); await coordinator.process(ref);
+  await coordinator.requestRebuild('league');
+  loseOnce(client, 'playerHistoryRetirement');
+  await assert.rejects(coordinator.process(ref), /lost acknowledgement/);
   const next = body(client.read('LEAGUE#league', historyJobKey('player'))!).spec.generation;
   assert.notEqual(next, prior); assert.equal(await store.getPublication('league', 'player'), null);
+  const retirement = () => [...client.items.values()].filter(item => item.entityType.S === 'playerHistoryRetirement')
+    .map(item => [body(item).reason, body(item).target.generation]);
+  assert.deepEqual(retirement(), [['job-replaced', prior]]);
   await drain(coordinator, ref);
+  assert.deepEqual(retirement(), [['job-replaced', prior], ['published', next]]);
   assert.equal((await store.getPublication('league', 'player'))?.sourceRevision, sourceRevision(client));
   assert.equal([...client.items.values()].filter(item => item.entityType.S === 'playerHistoryPublicationAudit').length, 1);
 });
@@ -547,6 +553,9 @@ test('dry-run comparison resumes after lost acknowledgement without moving publi
   assert.equal(result.priorGeneration, before.generation); assert.equal(result.comparisonGeneration, id);
   assert.equal(result.totalsChanged, false); assert.equal(result.achievementsChanged, false);
   assert.deepEqual(await coordinator.stepComparison('league', id), complete);
+  const retired = [...client.items.values()].filter(item => item.entityType.S === 'playerHistoryRetirement')
+    .map(item => [body(item).reason, body(item).target.generation]);
+  assert.deepEqual(retired, [['published', before.generation], ['comparison-finished', id]]);
   assert.deepEqual(await store.getPublication('league', 'player'), before);
   assert.equal([...client.items.values()].filter(item => item.entityType.S === 'playerHistoryPublicationAudit').length, auditCount);
   assert.equal(body(client.read('LEAGUE#league', historyJobKey('player'))!).status, 'done');
