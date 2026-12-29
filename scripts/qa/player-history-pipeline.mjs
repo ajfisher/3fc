@@ -2,9 +2,17 @@
 // Deployed-worker acceptance in an isolated, manifest-owned QA league.
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { DynamoDBClient, GetItemCommand, QueryCommand, TransactWriteItemsCommand } from '@aws-sdk/client-dynamodb';
+import { applyAppearance, emptyAccumulator } from '../../api/dist/achievements/evaluate.js';
+import { compareMatchOrder } from '../../api/dist/achievements/facts.js';
+import { joinCodePk } from '../../api/dist/data/keys.js';
+import { PlayerHistoryStore } from '../../api/dist/data/player-history-store.js';
+import { buildJoinCodeForGameId, ThreeFcRepository } from '../../api/dist/data/repository.js';
 import { readHistorySnapshot, verifyHistoryManifest } from '../deploy/verify-player-history.mjs';
 
 const QA = { profile: '3fc-agent', region: 'ap-southeast-2', accountId: '301691475109', tableName: '3fc-qa-app' };
@@ -46,7 +54,28 @@ function deployment({ head, runId, manifestPath }) {
     run.status === 'completed' && run.conclusion === 'success', 'wrong_or_incomplete_qa_run');
   const caller = execJson('aws', ['sts', 'get-caller-identity', '--profile', QA.profile, '--region', QA.region, '--output', 'json']);
   verify(caller.Account === QA.accountId, 'wrong_qa_account');
-  return () => verifyHistoryManifest(manifest, readHistorySnapshot(manifest), 'qa', head);
+  return {
+    recheck: () => {
+      verifyHistoryManifest(manifest, readHistorySnapshot(manifest), 'qa', head);
+      const enabled = execJson('aws', ['lambda', 'get-function-configuration', '--function-name', manifest.snapshot.functions.worker.functionArn,
+        '--query', 'Environment.Variables.HISTORY_INCREMENTAL_FINISH_ENABLED', '--profile', QA.profile, '--region', QA.region, '--output', 'json']);
+      verify(enabled === 'true', 'qa_incremental_finish_not_enabled');
+    },
+    replay: references => {
+      const directory = mkdtempSync(join(tmpdir(), '3fc-qa-history-retry-'));
+      try {
+        const output = join(directory, 'worker.json');
+        const event = { Records: references.map(reference => ({
+          eventSource: 'aws:sqs', messageId: randomUUID(), body: JSON.stringify(reference)
+        })) };
+        const response = execJson('aws', ['lambda', 'invoke', '--function-name', manifest.snapshot.functions.worker.functionArn,
+          '--cli-binary-format', 'raw-in-base64-out', '--payload', JSON.stringify(event), '--profile', QA.profile,
+          '--region', QA.region, '--output', 'json', output]);
+        verify(response.StatusCode === 200 && !response.FunctionError, 'duplicate_worker_invocation_failed');
+        verify(isDeepStrictEqual(JSON.parse(readFileSync(output, 'utf8')), { batchItemFailures: [] }), 'duplicate_worker_delivery_failed');
+      } finally { rmSync(directory, { recursive: true, force: true }); }
+    }
+  };
 }
 function parse(row, type) {
   verify(row?.entityType?.S === type && typeof row.data?.S === 'string', `missing_or_unexpected_${type}`);
@@ -61,20 +90,22 @@ const replace = (row, expected) => ({ Put: { TableName: QA.tableName, Item: row,
 const unchanged = row => ({ ConditionCheck: { TableName: QA.tableName, Key: { pk: row.pk, sk: row.sk }, ...sameData(row) } });
 function fixture({ head, runId }) {
   const id = randomUUID(), leagueId = `qa-history-${id}`, gameId = `game-${id}`, otherGameId = `other-game-${id}`, seasonId = `season-${id}`;
+  const nextGameId = `next-game-${id}`, nextGame = `GAME#${nextGameId}`;
   const participant = `played-${id}`, unassigned = `unassigned-${id}`, newcomer = `newcomer-${id}`;
   const independent = `independent-${id}`, league = `LEAGUE#${leagueId}`, game = `GAME#${gameId}`, now = Date.now(), at = iso(now);
   const kickoff = now - 2 * 60 * 60_000, gameStartTs = iso(kickoff), finishedAt = iso(kickoff + 60 * 60_000);
   const scope = { leagueId, gameId, seasonId, gameStartTs };
   const otherScope = { leagueId, gameId: otherGameId, seasonId, gameStartTs: iso(kickoff - 2 * 60 * 60_000) };
+  const nextKickoff = kickoff + 60 * 60_000, nextScope = { leagueId, gameId: nextGameId, seasonId, gameStartTs: iso(nextKickoff) };
   const rows = [item(league, 'METADATA', 'league', { leagueId, name: `QA History ${id}`, slug: leagueId,
     acceptance: { id, head, runId } }, at),
   item(league, `SEASON#${seasonId}`, 'season', { leagueId, seasonId, name: 'QA season', startsOn: gameStartTs.slice(0, 10) }, at)];
   const totals = teams.map(teamId => ({ teamId, scored: Number(teamId === 'red'), conceded: Number(teamId === 'blue'),
-    outcome: teamId === 'red' ? 'win' : 'loss' }));
+    outcome: teamId === 'red' ? 'win' : 'loss', rank: teamId === 'red' ? 1 : teamId === 'yellow' ? 2 : 3 }));
   rows.push(item(game, 'METADATA', 'game', { ...scope, status: 'finished', finishedAt, thirdLengthMinutes: 20,
     thirds: [1, 2, 3].map(third => ({ third, startedAt: iso(kickoff + (third - 1) * 20 * 60_000), finishedAt: iso(kickoff + third * 20 * 60_000),
       ...(third === 1 ? { holds: [{ pausedAt: iso(kickoff + 15_000), resumedAt: iso(kickoff + 45_000) }] } : {}) })),
-    result: { winnerTeamId: 'red', outcome: 'win', comparator: 'fewest_conceded_then_most_scored', teams: totals } }, at));
+    result: { winnerTeamId: 'red', outcome: 'win', comparator: 'fewest_conceded_then_most_scored', computedAt: finishedAt, teams: totals } }, at));
   for (const team of totals) rows.push(item(game, `TEAM#${team.teamId}`, 'gameTeam', { gameId, ...team }, at));
   const goal = { gameId, eventId: `goal-${id}`, scorerPlayerId: participant, assistPlayerIds: [], scoringTeamId: 'red',
     concedingTeamId: 'blue', ownGoal: false, third: 1, elapsedSeconds: 60, gameMinute: 2, thirdMinute: 2,
@@ -91,6 +122,12 @@ function fixture({ head, runId }) {
   item(otherGame, `ROSTER#blue#${participant}`, 'roster', { gameId: otherGameId, playerId: participant, teamId: 'blue' }, at),
   item(otherGame, `PLAYER#${participant}`, 'gamePlayer', { gameId: otherGameId, playerId: participant }, at),
   item(`PLAYER#${participant}`, `GAME#${hash(otherGameId)}`, 'playerGameMembership', { ...otherScope, playerId: participant }, at));
+  const joinCode = buildJoinCodeForGameId(nextGameId);
+  const nextRows = [item(nextGame, 'METADATA', 'game', { ...nextScope, joinCode, status: 'live', finishedAt: null, result: null,
+    thirdLengthMinutes: 20, thirds: [1, 2, 3].map(third => ({ third, startedAt: iso(nextKickoff + (third - 1) * 20 * 60_000),
+      finishedAt: iso(nextKickoff + third * 20 * 60_000) })) }, at),
+  item(joinCodePk(joinCode), 'METADATA', 'gameJoinCode', { gameId: nextGameId, joinCode }, at),
+  ...drawTotals.map(team => item(nextGame, `TEAM#${team.teamId}`, 'gameTeam', { gameId: nextGameId, ...team }, at))];
   function playerRows(playerId, registered, match = scope) {
     const pk = `PLAYER#${playerId}`, nickname = `QA ${playerId.split('-')[0]}`;
     const player = [item(pk, 'PROFILE', 'player', { playerId, nickname, claimedByUserId: null }, at),
@@ -114,7 +151,7 @@ function fixture({ head, runId }) {
       scope: previousRevision ? item(league, `HISTORY_GAME_SCOPE#${revision}`, 'playerHistoryGameScope',
         { version: 1, leagueId, gameId, revision, previousRevision }) : null };
   }
-  return { id, leagueId, gameId, otherGameId, seasonId, league, game, at, participant, unassigned, newcomer, independent,
+  return { id, leagueId, gameId, otherGameId, nextGameId, nextGame, nextRows, seasonId, league, game, at, participant, unassigned, newcomer, independent,
     rows: [...rows, ...playerRows(participant, true), ...playerRows(unassigned, true), ...playerRows(independent, true, otherScope)],
     playerRows, directory, historyMutation };
 }
@@ -130,9 +167,24 @@ async function poll(phase, check) {
   throw new Error(`timeout_${phase}`);
 }
 
-async function accept(client, options, recheck) {
+async function accept(client, options, { recheck, replay }) {
   const send = command => client.send(command, { abortSignal: AbortSignal.timeout(10_000) });
   const get = async (pk, sk) => (await send(new GetItemCommand({ TableName: QA.tableName, ConsistentRead: true, Key: key(pk, sk) }))).Item;
+  const repository = new ThreeFcRepository({ send }, QA.tableName);
+  const store = new PlayerHistoryStore({ send }, QA.tableName);
+  async function rowsUnder(pk, prefix) {
+    const rows = [];
+    let cursor;
+    for (let page = 0; page < 8; page++) {
+      const result = await send(new QueryCommand({ TableName: QA.tableName, ConsistentRead: true, Limit: 25, ExclusiveStartKey: cursor,
+        KeyConditionExpression: prefix ? 'pk = :pk AND begins_with(sk, :prefix)' : 'pk = :pk',
+        ExpressionAttributeValues: { ':pk': { S: pk }, ...(prefix ? { ':prefix': { S: prefix } } : {}) } }));
+      rows.push(...(result.Items ?? []));
+      cursor = result.LastEvaluatedKey;
+      if (!cursor) return rows;
+    }
+    throw new Error('qa_partition_exceeds_fixture_budget');
+  }
   async function controls() {
     const [history, identity] = await Promise.all([get('PLAYER_HISTORY', 'CONTROL'), get('PLAYER_IDENTITY', 'CONTROL')]);
     const readiness = parse(history, 'playerHistoryReadiness'), coverage = parse(identity, 'playerIdentityControl');
@@ -192,16 +244,12 @@ async function accept(client, options, recheck) {
     verify(!cursor && stages === 0 && receipts > 0, 'match_staging_expectation_failed');
     return { generation: value.generation, appearances, goals, matchStagingRows: stages, collectionReceipts: receipts };
   }
-  async function sharedEvidence(changedRevision, changedPlayers, unrelatedRevision) {
-    const result = await send(new QueryCommand({ TableName: QA.tableName, ConsistentRead: true, Limit: 4,
-      KeyConditionExpression: 'pk = :pk AND begins_with(sk, :prefix)',
-      ExpressionAttributeValues: { ':pk': { S: f.league }, ':prefix': { S: 'HISTORY_GAME_FACT#' } } }));
-    const rows = result.Items ?? [];
-    verify(!result.LastEvaluatedKey && rows.length === 2, 'unexpected_shared_game_fact_count');
-    const expected = [
-      { gameId: f.gameId, revision: changedRevision, players: changedPlayers, goals: 1 },
-      { gameId: f.otherGameId, revision: unrelatedRevision, players: [f.independent, f.participant], goals: 0 }
-    ];
+  async function sharedEvidence(changedRevision, changedPlayers, unrelatedRevision, nextRevision) {
+    const rows = await rowsUnder(f.league, 'HISTORY_GAME_FACT#');
+    const expected = [{ gameId: f.gameId, revision: changedRevision, players: changedPlayers, goals: 1 },
+      { gameId: f.otherGameId, revision: unrelatedRevision, players: [f.independent, f.participant], goals: 0 },
+      ...(nextRevision ? [{ gameId: f.nextGameId, revision: nextRevision, players: [f.participant, f.independent], goals: 0 }] : [])];
+    verify(rows.length === expected.length, 'unexpected_shared_game_fact_count');
     return expected.map(({ gameId, revision, players, goals }) => {
       const row = rows.find(value => value.sk.S === `HISTORY_GAME_FACT#${hash(gameId)}`);
       const cache = parse(row, 'playerHistoryGameFacts');
@@ -213,6 +261,45 @@ async function accept(client, options, recheck) {
         cache.facts.thirdEndsSeconds[0] === 1170, 'shared_game_clock_hold_timing_mismatch');
       return row;
     });
+  }
+  const careerScope = { scope: 'career', seasonId: null }, seasonScope = { scope: 'season', seasonId: f.seasonId };
+  const historyInput = (playerId, seasonId) => ({ leagueId: f.leagueId, playerId, seasonId, limit: 1 });
+  const evidenceOnly = ({ sourceRevision, calculatedAt, ...award }) => award;
+  const ordered = rows => [...rows].sort((a, b) => a.id.localeCompare(b.id));
+  async function readAllPages(read) {
+    let cursor;
+    const all = [];
+    for (let index = 0; index < 64; index++) {
+      const page = await read(cursor);
+      verify(page && page.items.length <= 1, 'invalid_qa_history_page');
+      all.push(...page.items);
+      cursor = page.cursor;
+      if (!cursor) return all;
+    }
+    throw new Error('qa_history_page_limit');
+  }
+  async function replayEvidence(playerId, factRows) {
+    const matches = factRows.map(row => parse(row, 'playerHistoryGameFacts').facts)
+      .filter(facts => facts.roster.some(entry => entry.playerId === playerId)).sort(compareMatchOrder);
+    for (const scope of [careerScope, seasonScope]) {
+      let expected = emptyAccumulator();
+      const awards = [], appearances = [];
+      for (const match of matches) {
+        const entry = applyAppearance(expected, match, playerId, scope.scope);
+        expected = entry.state;
+        awards.push(...entry.unlocks.map(evidenceOnly));
+        appearances.unshift(entry.appearance);
+      }
+      const summary = await store.getSummary(f.leagueId, playerId, scope);
+      const semantic = ({ cursor, first, highest, ...rest }) => ({ ...rest,
+        cursor: cursor && { gameId: cursor.gameId, kickoffAt: cursor.kickoffAt },
+        first: first && ordered(Object.values(first).map(evidenceOnly)), highest: ordered(Object.values(highest).map(evidenceOnly)) });
+      verify(summary && isDeepStrictEqual(semantic(summary.state), semantic(expected)), 'ordered_history_summary_parity_failed');
+      const actualMatches = await readAllPages(cursor => store.pageMatches({ ...historyInput(playerId, scope.seasonId ?? undefined), cursor }));
+      verify(isDeepStrictEqual(actualMatches, appearances), 'ordered_history_appearance_parity_failed');
+      const actualAwards = await readAllPages(cursor => store.pageAwards({ ...historyInput(playerId), scope, cursor }));
+      verify(isDeepStrictEqual(ordered(actualAwards.map(evidenceOnly)), ordered(awards)), 'ordered_history_award_parity_failed');
+    }
   }
 
   progress('seed-qa-fixture', { fixture: f.id, runId: options.runId, head: options.head });
@@ -244,30 +331,116 @@ async function accept(client, options, recheck) {
     baselineProof.revisions[0] === original.revision && Object.keys(baselineProof.targets).length === 0,
   'invalid_initial_scope_coverage');
 
-  const changed = f.historyMutation('roster-changed', original.revision);
-  const correctedDirectory = f.directory();
-  const assignment = item(f.game, `ROSTER#yellow#${f.unassigned}`, 'roster', { gameId: f.gameId, playerId: f.unassigned, teamId: 'yellow' }, f.at);
-  await transact([insert(assignment), replace(changed.source, original.source), insert(changed.marker), insert(changed.scope),
-    replace(correctedDirectory, newDirectory), unchanged(baseline)]);
+  progress('register-returning-players');
+  await transact([...f.nextRows.map(insert), unchanged(original.source)]);
+  await repository.assignRosterPlayer({ gameId: f.nextGameId, playerId: f.participant, teamId: 'red' });
+  await repository.assignRosterPlayer({ gameId: f.nextGameId, playerId: f.independent, teamId: 'blue' });
+  await repository.linkGamePlayer({ gameId: f.nextGameId, playerId: f.unassigned });
+  const registeredDirectory = await get(f.league, 'PLAYER_DIRECTORY');
+  const registered = await poll('returning-player-directory', async () => {
+    if (!await directoryAcknowledged(registeredDirectory)) return null;
+    return currentPlayers(original.revision, [f.participant, f.unassigned, f.independent, f.newcomer]);
+  });
+  verify(isDeepStrictEqual(registered, afterJoin), 'registration_republished_existing_players');
+
+  const rostered = [f.participant, f.independent], unaffected = [f.unassigned, f.newcomer];
+  const historyRows = playerId => rowsUnder(historyPk(f.leagueId, playerId));
+  const priorRows = await Promise.all(rostered.map(historyRows));
+  const unaffectedRows = await Promise.all(unaffected.map(historyRows));
+  const olderGameIds = [f.gameId, f.otherGameId];
+  const olderSource = await Promise.all(olderGameIds.map(gameId => rowsUnder(`GAME#${gameId}`)));
+  const oldPage = await store.pageMatches(historyInput(f.participant, f.seasonId));
+  verify(oldPage?.cursor, 'qa_prior_history_needs_a_cursor');
+  const beforeFinishWork = await rowsUnder(f.league, 'HISTORY_WORK#');
+  const finished = await repository.finishGame({ gameId: f.nextGameId });
+  verify(finished?.status === 'finished' && finished.result?.outcome === 'draw', 'qa_next_game_finish_failed');
+  const finishSource = await get(f.league, 'HISTORY_SOURCE');
+  const finishRevision = parse(finishSource, 'playerHistorySource').revision;
+  const finishWorkKey = `HISTORY_WORK#${finishRevision}`;
+  const finishWork = parse(await get(f.league, finishWorkKey), 'playerHistoryWork');
+  const finishScope = parse(await get(f.league, `HISTORY_GAME_SCOPE#${finishRevision}`), 'playerHistoryGameScope');
+  verify(finishRevision !== original.revision && finishWork.reason === 'game-finished' && finishWork.gameId === f.nextGameId &&
+    finishScope.gameId === f.nextGameId && finishScope.previousRevision === original.revision, 'qa_finish_missing_scoped_work');
+  const appended = await poll('incremental-finish', async () => {
+    if (!await workAcknowledged(finishRevision)) return null;
+    return currentPlayers(finishRevision, rostered);
+  });
+  const appendedRows = await Promise.all(rostered.map(historyRows));
+  const incremental = appended.map((row, index) => {
+    const base = parse(registered[index === 0 ? 0 : 2], 'playerHistoryPublication');
+    const current = parse(row, 'playerHistoryPublication');
+    verify(current.generation !== base.generation && current.previousGeneration === base.generation &&
+      current.projectionGeneration === base.generation && current.latest?.gameId === f.nextGameId, 'qa_finish_did_not_append_to_published_projection');
+    const original = new Map(priorRows[index].map(value => [value.sk.S, value]));
+    const currentRows = new Map(appendedRows[index].map(value => [value.sk.S, value]));
+    for (const [sk, previous] of original) {
+      if (sk !== 'PUBLISHED') verify(isDeepStrictEqual(currentRows.get(sk), previous), 'qa_incremental_finish_rewrote_prior_history');
+    }
+    const added = appendedRows[index].filter(value => !original.has(value.sk.S));
+    const types = Object.groupBy(added, value => value.entityType.S);
+    verify(types.playerHistoryAppearance?.length === 1 && types.playerHistorySeasonAppearance?.length === 1 &&
+      types.playerHistorySummary?.length === 2 && types.playerHistoryGeneration?.length === 1 &&
+      types.playerHistoryPublicationAudit?.length === 1 &&
+      added.length === 6 + (types.playerHistoryAward?.length ?? 0), 'qa_incremental_finish_unexpected_writes');
+    const appearance = parse(types.playerHistoryAppearance[0], 'playerHistoryAppearance');
+    verify(appearance.gameId === f.nextGameId && types.playerHistorySeasonAppearance[0].data.S.length <
+      types.playerHistoryAppearance[0].data.S.length, 'qa_incremental_appearance_or_season_index_wrong');
+    verify(types.playerHistoryPublicationAudit[0].data.S === row.data.S, 'qa_incremental_publication_audit_mismatch');
+    return { generation: current.generation, historicalRowsPreserved: priorRows[index].length - 1,
+      appearanceRows: 1, seasonIndexRows: 1, accumulatorRows: 2, awardRows: types.playerHistoryAward?.length ?? 0 };
+  });
+  verify(isDeepStrictEqual(unaffectedRows, await Promise.all(unaffected.map(historyRows))), 'qa_incremental_finish_rebuilt_unrostered_player');
+  verify(isDeepStrictEqual(olderSource, await Promise.all(olderGameIds.map(gameId => rowsUnder(`GAME#${gameId}`)))),
+    'qa_incremental_finish_rewrote_prior_game');
+  const incrementalFacts = await sharedEvidence(original.revision, [f.participant], original.revision, finishRevision);
+  verify(isDeepStrictEqual(incrementalFacts.slice(0, 2), initialFacts), 'qa_incremental_finish_replaced_prior_game_facts');
+  await Promise.all(rostered.map(playerId => replayEvidence(playerId, incrementalFacts)));
+  let invalidOldCursor = false;
+  try { await store.pageMatches({ ...historyInput(f.participant, f.seasonId), cursor: oldPage.cursor }); }
+  catch (error) { if (error.code !== 'invalid_cursor') throw error; invalidOldCursor = true; }
+  verify(invalidOldCursor, 'qa_old_history_cursor_survived_publication');
+
+  const afterFinishWork = await rowsUnder(f.league, 'HISTORY_WORK#');
+  const nextSourceRows = await rowsUnder(f.nextGame);
+  verify(afterFinishWork.length === beforeFinishWork.length + 1, 'qa_finish_created_more_than_one_work_record');
+  verify(isDeepStrictEqual(await repository.finishGame({ gameId: f.nextGameId }), finished), 'qa_duplicate_finish_returned_different_result');
+  replay([{ version: 1, kind: 'work', leagueId: f.leagueId, key: finishWorkKey },
+    ...rostered.map(playerId => ({ version: 1, kind: 'player', leagueId: f.leagueId, key: `HISTORY_JOB#${hash(playerId)}` }))]);
+  verify(isDeepStrictEqual(finishSource, await get(f.league, 'HISTORY_SOURCE')) &&
+    isDeepStrictEqual(afterFinishWork, await rowsUnder(f.league, 'HISTORY_WORK#')) &&
+    isDeepStrictEqual(nextSourceRows, await rowsUnder(f.nextGame)) &&
+    isDeepStrictEqual(appendedRows, await Promise.all(rostered.map(historyRows))), 'qa_duplicate_finish_changed_rows');
+
+  progress('correct-older-game');
+  await repository.assignRosterPlayer({ gameId: f.gameId, playerId: f.unassigned, teamId: 'yellow', allowFinished: true });
+  const changedRevision = parse(await get(f.league, 'HISTORY_SOURCE'), 'playerHistorySource').revision;
+  const correctionScope = parse(await get(f.league, `HISTORY_GAME_SCOPE#${changedRevision}`), 'playerHistoryGameScope');
+  const correctedDirectory = await get(f.league, 'PLAYER_DIRECTORY');
+  verify(correctionScope.previousRevision === finishRevision && correctionScope.gameId === f.gameId, 'qa_correction_scope_mismatch');
   const corrected = await poll('finished-roster-correction', async () => {
-    if (!await workAcknowledged(changed.revision) || !await directoryAcknowledged(correctedDirectory)) return null;
-    return currentPlayers(changed.revision, [f.participant, f.unassigned]);
+    if (!await workAcknowledged(changedRevision) || !await directoryAcknowledged(correctedDirectory)) return null;
+    return currentPlayers(changedRevision, [f.participant, f.unassigned]);
   });
   const afterCorrection = await Promise.all([
-    publishedEvidence(f.participant, corrected[0], 2, 1), publishedEvidence(f.unassigned, corrected[1], 1, 0)
+    publishedEvidence(f.participant, corrected[0], 3, 1, f.nextGameId), publishedEvidence(f.unassigned, corrected[1], 1, 0)
   ]);
-  verify(afterCorrection.every((result, index) => result.generation !== before[index].generation), 'correction_did_not_supersede_publication');
-  const [cache, untouchedCache] = await sharedEvidence(changed.revision, [f.participant, f.unassigned], original.revision);
-  verify(cache.data.S !== initialFacts[0].data.S && untouchedCache.data.S === initialFacts[1].data.S, 'scoped_cache_replacement_mismatch');
+  verify(corrected.every(row => !parse(row, 'playerHistoryPublication').projectionGeneration) &&
+    afterCorrection[0].generation !== incremental[0].generation && afterCorrection[1].generation !== before[1].generation,
+  'correction_did_not_build_fresh_projection');
+  const correctedFacts = await sharedEvidence(changedRevision, [f.participant, f.unassigned], original.revision, finishRevision);
+  verify(correctedFacts[0].data.S !== initialFacts[0].data.S && isDeepStrictEqual(correctedFacts.slice(1), incrementalFacts.slice(1)),
+    'scoped_cache_replacement_mismatch');
+  await Promise.all([f.participant, f.unassigned].map(playerId => replayEvidence(playerId, correctedFacts)));
+  verify(isDeepStrictEqual(nextSourceRows, await rowsUnder(f.nextGame)) && isDeepStrictEqual(olderSource[1], await rowsUnder(`GAME#${f.otherGameId}`)),
+    'qa_correction_rewrote_unrelated_game');
   const covered = parse(await get(f.league, 'HISTORY_COVERAGE'), 'playerHistoryCoverage');
-  const impacted = [f.participant, f.unassigned].map(id => hash(id)).sort();
-  verify(covered.leagueId === f.leagueId && covered.sourceRevision === changed.revision &&
-    covered.readinessRevision === fence.readinessRevision && JSON.stringify(covered.revisions) === JSON.stringify([original.revision, changed.revision]) &&
-    JSON.stringify(Object.keys(covered.targets).sort()) === JSON.stringify(impacted) && impacted.every(id => covered.targets[id] === 1) &&
-    Object.keys(covered.games).length === 1 && covered.games[hash(f.gameId)] === 1,
+  verify(covered.leagueId === f.leagueId && covered.sourceRevision === changedRevision &&
+    covered.readinessRevision === fence.readinessRevision && isDeepStrictEqual(covered.revisions, [original.revision, finishRevision, changedRevision]) &&
+    isDeepStrictEqual(covered.targets, { [hash(f.participant)]: 2, [hash(f.unassigned)]: 2, [hash(f.independent)]: 1 }) &&
+    isDeepStrictEqual(covered.games, { [hash(f.gameId)]: 2, [hash(f.nextGameId)]: 1 }),
   'scope_coverage_contains_unrelated_players');
   const [independentAfter, newcomerAfter] = await Promise.all([publication(f.independent), publication(f.newcomer)]);
-  verify(independentAfter?.data?.S === afterJoin[2].data.S && newcomerAfter?.data?.S === afterJoin[3].data.S,
+  verify(independentAfter?.data?.S === appended[1].data.S && newcomerAfter?.data?.S === afterJoin[3].data.S,
     'scoped_correction_republished_unrelated_players');
   recheck();
   const current = await controls();
@@ -275,20 +448,23 @@ async function accept(client, options, recheck) {
   return { environment: 'qa', tableName: QA.tableName, head: options.head, runId: options.runId, fixture: f.id,
     before: { participant: before[0], unassigned: before[1], unrelatedParticipant: before[2] },
     directory: { existingPublicationsPreserved: true, newcomer },
+    incremental: { players: incremental, earlierGamesPreserved: olderGameIds.length, unrosteredPreserved: unaffected.length,
+      earlierGameFactsPreserved: initialFacts.length, duplicateFinishAndWorkerDeliveryPreservedRows: true,
+      priorCursorInvalidated: true, orderedReplayParity: true },
     afterCorrection: { participant: afterCorrection[0], previouslyUnassigned: afterCorrection[1], unrelatedPublicationsPreserved: true },
     scopedCoverage: { revisions: covered.revisions.length, affectedPlayers: Object.keys(covered.targets).length },
-    sharedFacts: { gameRecords: 2, correctedGameCacheReplaced: true, unrelatedGameCachePreserved: true },
+    sharedFacts: { gameRecords: 3, correctedGameCacheReplaced: true, unrelatedGameCachesPreserved: 2 },
     cleanupTarget: { leagueId: f.leagueId, playerId: f.participant, generation: before[0].generation,
       partition: historyPk(f.leagueId, f.participant), generationHash: hash(before[0].generation) } };
 }
 
 try {
   const options = argumentsFor(process.argv.slice(2));
-  const recheck = deployment(options);
-  recheck();
+  const verified = deployment(options);
+  verified.recheck();
   progress('verified-qa-deployment', { runId: options.runId, head: options.head });
   const client = new DynamoDBClient({ region: QA.region, profile: QA.profile, maxAttempts: 2 });
-  try { console.log(JSON.stringify(await accept(client, options, recheck), null, 2)); }
+  try { console.log(JSON.stringify(await accept(client, options, verified), null, 2)); }
   finally { client.destroy(); }
 } catch (error) {
   const code = /^[a-z][a-z_0-9]+$/.test(error?.message ?? '') ? error.message : error?.name;

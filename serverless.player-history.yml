@@ -53,6 +53,8 @@ functions:
     name: 3fc-${sls:stage}-player-history-worker
     handler: api/src/lambda-player-history.workHandler
     role: ${env:HISTORY_WORKER_ROLE_ARN}
+    environment:
+      HISTORY_INCREMENTAL_FINISH_ENABLED: ${env:HISTORY_INCREMENTAL_FINISH_ENABLED, 'false'}
     memorySize: 512
     timeout: 60
 

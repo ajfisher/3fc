@@ -1,8 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import { GetItemCommand, QueryCommand, TransactWriteItemsCommand,
   type GetItemCommandOutput, type QueryCommandOutput, type TransactWriteItem } from '@aws-sdk/client-dynamodb';
 import type { AchievementScopeContext, PlayerAppearance } from '@3fc/contracts';
 import { applyAppearance, emptyAccumulator, type AchievementAccumulator, type MatchFacts } from '../achievements/evaluate.js';
-import { matchFactsSchema, matchOrderKey } from '../achievements/facts.js';
+import { compareMatchOrder, matchFactsSchema, matchOrderKey } from '../achievements/facts.js';
 import { PlayerHistoryError, historyBody, historyHash, historyKey, historyPartition, historyRow,
   type HistoryAward, type HistoryClient, type HistoryContext, type HistoryGeneration, type HistoryItem,
   type HistoryPage, type HistoryPublication, type HistorySummary } from './player-history-model.js';
@@ -42,6 +43,8 @@ const canonical = (value: unknown): string => JSON.stringify(value, (_key, item:
 });
 const scopeKey = (scope: AchievementScopeContext): string => scope.scope === 'career' ? 'CAREER' : `SEASON#${historyHash(scope.seasonId)}`;
 const generationPrefix = (generation: string): string => `GEN#${historyHash(generation)}#`;
+const summaryKey = /^GEN#[a-f0-9]{64}#STATE#[0-9]{16}#(?:CAREER|SEASON#[a-f0-9]{64})$/;
+const seasonAppearanceType = 'playerHistorySeasonAppearance';
 const step = (record: GenerationRecord): HistoryStep => ({ phase: record.phase, collected: record.collected,
   evaluated: record.evaluated, evaluationDone: record.evaluationDone, done: record.phase === 'complete' || record.phase === 'published' });
 
@@ -119,7 +122,7 @@ export class PlayerHistoryStore {
         ExpressionAttributeValues: { ':same': Item.data! } } }))]);
     }
   }
-  async beginGeneration(spec: HistoryGeneration): Promise<HistoryStep> {
+  async beginGeneration(spec: HistoryGeneration, actions: TransactWriteItem[] = []): Promise<HistoryStep> {
     this.validateSpec(spec);
     const pk = historyPartition(spec.context.leagueId, spec.context.playerId), sk = `${generationPrefix(spec.generation)}META`;
     const existing = await this.read(pk, sk);
@@ -128,7 +131,7 @@ export class PlayerHistoryStore {
     const value: GenerationRecord = { spec, previousPublication: prior?.data?.S ?? null, phase: 'collecting', version: 0,
       member: 0, sourceCursor: null, collected: 0, evaluated: 0, evaluationCursor: null, evaluationDone: false,
       summaryKeys: {}, latest: null, seasons: [] };
-    await this.transact([...spec.context.checks, historyStagingOpen(this.tableName, pk, spec.generation), { Put: { TableName: this.tableName,
+    await this.transact([...spec.context.checks, ...actions, historyStagingOpen(this.tableName, pk, spec.generation), { Put: { TableName: this.tableName,
       Item: this.row(pk, sk, 'playerHistoryGeneration', value), ConditionExpression: 'attribute_not_exists(pk)' } }]);
     return step(value);
   }
@@ -183,6 +186,9 @@ export class PlayerHistoryStore {
   }
   private async state(snapshot: Snapshot, key: string): Promise<AchievementAccumulator> {
     if (!key.startsWith(`${generationPrefix(snapshot.value.spec.generation)}STATE#`)) unavailable('Invalid summary reference.');
+    return this.readState(snapshot, key);
+  }
+  private async readState(snapshot: Snapshot, key: string): Promise<AchievementAccumulator> {
     const item = await this.read(snapshot.pk, key);
     if (!item) unavailable('History summary is missing.');
     const value = historyBody<HistorySummary>(item!, snapshot.pk, key, 'playerHistorySummary');
@@ -282,6 +288,75 @@ export class PlayerHistoryStore {
     ]);
     return publication;
   }
+  /** Keep the existing read ranges and commit an ordered match as one publication. */
+  async appendFinishedGame(input: { context: HistoryContext; predecessor: HistoryPublication; facts: MatchFacts;
+    calculatedAt: string; actions: TransactWriteItem[] }): Promise<boolean> {
+    const { context, predecessor, calculatedAt, actions } = input;
+    const facts = matchFactsSchema.parse(input.facts);
+    const { leagueId, playerId } = context;
+    if (facts.leagueId !== leagueId || facts.sourceRevision !== context.sourceRevision ||
+        !facts.roster.some(member => member.playerId === playerId)) return false;
+    const view = await this.publishedSnapshot(leagueId, playerId);
+    if (!view || canonical(view.publication) !== canonical(predecessor)) return changed();
+    const { publication, snapshot, pointer } = view;
+    const baseline = snapshot.value;
+    const prior = baseline.spec.context;
+    if (publication.sourceRevision === context.sourceRevision || publication.identityEpoch !== context.identityEpoch ||
+        publication.readinessRevision !== context.readinessRevision || publication.ruleVersion !== context.ruleVersion ||
+        canonical([...prior.members].sort()) !== canonical([...context.members].sort()) ||
+        Object.entries(baseline.summaryKeys).some(([scope, key]) => !summaryKey.test(key) || !key.endsWith(`#${scope}`))) return false;
+    const auditSk = `PUBLICATION#${historyHash(publication.generation)}`;
+    const audit = await this.read(snapshot.pk, auditSk);
+    if (audit?.entityType?.S !== 'playerHistoryPublicationAudit' || audit.data?.S !== pointer.data?.S) return false;
+
+    const season = scopeKey({ scope: 'season', seasonId: facts.seasonId });
+    const career = await this.publishedState(view, 'CAREER');
+    const previousSeason = await this.publishedState(view, season, facts.seasonId);
+    if (career.first === undefined || previousSeason.first === undefined) return false;
+    for (const saved of [career, previousSeason]) {
+      if (saved.cursor && (saved.cursor.gameId === facts.gameId || compareMatchOrder(facts, saved.cursor) <= 0)) return false;
+    }
+    const careerResult = applyAppearance(career, facts, playerId, 'career');
+    const seasonResult = applyAppearance(previousSeason, facts, playerId, 'season');
+    const appearance = careerResult.appearance;
+    if (!appearance) return false;
+    const updatedSeason = { seasonId: facts.seasonId, lastPlayedAt: facts.kickoffAt };
+    const seasons = publication.seasons.map(value => value.seasonId === facts.seasonId ? updatedSeason : value);
+    if (!publication.seasons.some(value => value.seasonId === facts.seasonId)) seasons.push(updatedSeason);
+    if (seasons.length > 256) return false;
+
+    const generation = randomUUID();
+    const spec = { generation, context, calculatedAt };
+    this.validateSpec(spec);
+    const prefix = generationPrefix(generation);
+    const projectionGeneration = publication.projectionGeneration ?? publication.generation;
+    const projection = generationPrefix(projectionGeneration);
+    const order = matchOrderKey(facts);
+    const ordinal = String(baseline.evaluated + 1).padStart(16, '0');
+    const careerKey = `${prefix}STATE#${ordinal}#CAREER`, seasonKey = `${prefix}STATE#${ordinal}#${season}`;
+    const next: HistoryPublication = { ...publication, generation, projectionGeneration, sourceRevision: context.sourceRevision,
+      identityWriteVersion: context.identityWriteVersion, calculatedAt, latest: appearance, seasons, previousGeneration: publication.generation };
+    const meta: GenerationRecord = { ...baseline, spec, previousPublication: pointer.data!.S!, version: 0,
+      collected: baseline.collected + 1, evaluated: baseline.evaluated + 1, evaluationCursor: null, latest: appearance, seasons,
+      summaryKeys: { ...baseline.summaryKeys, CAREER: careerKey, [season]: seasonKey } };
+    const insert = (sk: string, type: string, value: unknown): TransactWriteItem => ({ Put: { TableName: this.tableName,
+      Item: this.row(snapshot.pk, sk, type, value), ConditionExpression: 'attribute_not_exists(pk)' } });
+    const awards = [...careerResult.unlocks, ...seasonResult.unlocks];
+    const transaction = [...context.checks, ...actions, this.guard(snapshot),
+      { ConditionCheck: { TableName: this.tableName, Key: historyKey(snapshot.pk, auditSk), ...this.equals(audit) } },
+      insert(careerKey, 'playerHistorySummary', { state: careerResult.state }),
+      insert(seasonKey, 'playerHistorySummary', { state: seasonResult.state }),
+      insert(`${projection}MATCH#${order}`, 'playerHistoryAppearance', appearance),
+      insert(`${projection}${season}#MATCH#${order}`, seasonAppearanceType, { seasonId: facts.seasonId }),
+      ...awards.map(award => insert(`${projection}AWARD#${scopeKey(award)}#${award.earnedAt}#${award.id}`,
+        'playerHistoryAward', { ...award, calculatedAt })),
+      insert(`${prefix}META`, 'playerHistoryGeneration', meta),
+      insert(`PUBLICATION#${historyHash(generation)}`, 'playerHistoryPublicationAudit', next),
+      { Put: { TableName: this.tableName, Item: this.row(snapshot.pk, 'PUBLISHED', 'playerHistoryPublication', next), ...this.equals(pointer) } }];
+    if (transaction.length > 100 || Buffer.byteLength(JSON.stringify(transaction)) > 3_500_000) return false;
+    await this.transact(transaction);
+    return true;
+  }
   /** Operator comparison only: never exposed as a live profile before publish. */
   async previewCareer(spec: HistoryGeneration): Promise<HistorySummary> {
     const snapshot = await this.snapshot(spec);
@@ -291,19 +366,24 @@ export class PlayerHistoryStore {
   async getPublication(leagueId: string, playerId: string): Promise<HistoryPublication | null> {
     const pk = historyPartition(leagueId, playerId), item = await this.read(pk, 'PUBLISHED');
     if (!item) return null;
+    return this.readPublication(item, pk, leagueId, playerId);
+  }
+  private readPublication(item: HistoryItem, pk: string, leagueId: string, playerId: string): HistoryPublication {
     const result = historyBody<HistoryPublication>(item, pk, 'PUBLISHED', 'playerHistoryPublication');
-    if (!result || result.leagueId !== leagueId || result.playerId !== playerId || !text(result.generation) || !text(result.sourceRevision)) unavailable('Malformed history publication.');
+    if (!result || result.leagueId !== leagueId || result.playerId !== playerId || !text(result.generation) || !text(result.sourceRevision) ||
+        (result.projectionGeneration !== undefined && !text(result.projectionGeneration))) return unavailable('Malformed history publication.');
     return result;
   }
-  private async publishedSnapshot(leagueId: string, playerId: string): Promise<{ publication: HistoryPublication; snapshot: Snapshot } | null> {
-    const publication = await this.getPublication(leagueId, playerId);
-    if (!publication) return null;
-    const pk = historyPartition(leagueId, playerId), sk = `${generationPrefix(publication.generation)}META`, item = await this.read(pk, sk);
+  private async publishedSnapshot(leagueId: string, playerId: string) {
+    const pk = historyPartition(leagueId, playerId), pointer = await this.read(pk, 'PUBLISHED');
+    if (!pointer) return null;
+    const publication = this.readPublication(pointer, pk, leagueId, playerId);
+    const sk = `${generationPrefix(publication.generation)}META`, item = await this.read(pk, sk);
     if (!item) unavailable('Published history generation is missing.');
     const value = historyBody<GenerationRecord>(item!, pk, sk, 'playerHistoryGeneration');
     if (!value || value.phase !== 'published' || value.spec?.generation !== publication.generation ||
       value.spec.context.leagueId !== leagueId || value.spec.context.playerId !== playerId) unavailable('Malformed published history generation.');
-    return { publication, snapshot: { pk, sk, item: item!, value } };
+    return { publication, pointer, snapshot: { pk, sk, item: item!, value } };
   }
   private async unchanged(publication: HistoryPublication): Promise<void> {
     const current = await this.getPublication(publication.leagueId, publication.playerId);
@@ -312,15 +392,22 @@ export class PlayerHistoryStore {
   async getSummary(leagueId: string, playerId: string, scope: AchievementScopeContext): Promise<HistorySummary | null> {
     const view = await this.publishedSnapshot(leagueId, playerId);
     if (!view) return null;
-    const key = view.snapshot.value.summaryKeys[scopeKey(scope)];
+    const state = await this.publishedState(view, scopeKey(scope), scope.seasonId ?? undefined);
+    await this.unchanged(view.publication);
+    return { state };
+  }
+  private async publishedState(view: { publication: HistoryPublication; snapshot: Snapshot }, scope: string,
+    seasonId?: string): Promise<AchievementAccumulator> {
+    const key = view.snapshot.value.summaryKeys[scope];
     // Every published generation has a career accumulator, including verified
     // zero-appearance history. A missing played-season pointer is corruption too;
     // only a season absent from complete appearance coverage is confirmed empty.
-    if (!key && (scope.scope === 'career' || view.publication.seasons.some(value => value.seasonId === scope.seasonId)))
+    if (!key && (scope === 'CAREER' || view.publication.seasons.some(value => value.seasonId === seasonId)))
       unavailable('Published history summary coverage is incomplete.');
-    const state = key ? await this.state(view.snapshot, key) : emptyAccumulator();
-    await this.unchanged(view.publication);
-    return { state };
+    if (!key) return emptyAccumulator();
+    if (!view.publication.projectionGeneration) return this.state(view.snapshot, key);
+    if (!summaryKey.test(key) || !key.endsWith(`#${scope}`)) unavailable('Invalid published summary reference.');
+    return this.readState(view.snapshot, key);
   }
   private decodeCursor(cursor: string | undefined, pk: string, generation: string, prefix: string): string | null {
     if (!cursor) return null;
@@ -334,25 +421,38 @@ export class PlayerHistoryStore {
     } catch { return invalidCursor(); }
   }
   private async publicPage<T>(input: { leagueId: string; playerId: string; cursor?: string; limit?: number },
-    suffix: string, entityType: string): Promise<HistoryPage<T> | null> {
+    suffix: string, entityType: string, seasonId?: string): Promise<HistoryPage<T> | null> {
     const limit = input.limit ?? 20;
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 20) unavailable('History pages contain between one and twenty entries.');
     const view = await this.publishedSnapshot(input.leagueId, input.playerId);
     if (!view) { if (input.cursor) invalidCursor(); return null; }
-    const pk = view.snapshot.pk, generation = view.publication.generation, prefix = `${generationPrefix(generation)}${suffix}`;
+    const pk = view.snapshot.pk, generation = view.publication.generation;
+    const projection = generationPrefix(view.publication.projectionGeneration ?? generation), prefix = `${projection}${suffix}`;
     const last = this.decodeCursor(input.cursor, pk, generation, prefix);
     if (last) {
       const row = await this.read(pk, last);
-      if (!row || row.entityType?.S !== entityType) invalidCursor();
+      if (!row || (row.entityType?.S !== entityType && !(seasonId && row.entityType?.S === seasonAppearanceType))) invalidCursor();
     }
     const page = await this.query(pk, prefix, last, limit, false);
-    const items = page.rows.map(row => historyBody<T>(row, pk, row.sk!.S!, entityType));
+    const items = await Promise.all(page.rows.map(async row => {
+      if (!seasonId || row.entityType?.S !== seasonAppearanceType) return historyBody<T>(row, pk, row.sk!.S!, entityType);
+      const reference = historyBody<{ seasonId: string }>(row, pk, row.sk!.S!, seasonAppearanceType);
+      if (reference?.seasonId !== seasonId) return unavailable('Season appearance reference is out of scope.');
+      const key = `${projection}MATCH#${row.sk!.S!.slice(prefix.length)}`;
+      const target = await this.read(pk, key);
+      if (!target) return unavailable('Season appearance is missing.');
+      const appearance = historyBody<T & PlayerAppearance>(target, pk, key, 'playerHistoryAppearance');
+      if (appearance.seasonId !== seasonId || key !== `${projection}MATCH#${matchOrderKey(appearance)}`)
+        return unavailable('Season appearance does not match its reference.');
+      return appearance;
+    }));
     await this.unchanged(view.publication);
     const cursor = page.last ? Buffer.from(canonical({ version: 1, pk, generation, prefix, last: page.last })).toString('base64url') : null;
     return { items, cursor };
   }
   pageMatches(input: { leagueId: string; playerId: string; seasonId?: string; cursor?: string; limit?: number }): Promise<HistoryPage<PlayerAppearance> | null> {
-    return this.publicPage(input, input.seasonId === undefined ? 'MATCH#' : `SEASON#${historyHash(input.seasonId)}#MATCH#`, 'playerHistoryAppearance');
+    return this.publicPage(input, input.seasonId === undefined ? 'MATCH#' : `SEASON#${historyHash(input.seasonId)}#MATCH#`,
+      'playerHistoryAppearance', input.seasonId);
   }
   pageAwards(input: { leagueId: string; playerId: string; scope: AchievementScopeContext; cursor?: string; limit?: number }): Promise<HistoryPage<HistoryAward> | null> {
     return this.publicPage(input, `AWARD#${scopeKey(input.scope)}#`, 'playerHistoryAward');
