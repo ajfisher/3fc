@@ -40,6 +40,22 @@ transitions preserve invalidation and reinstatement history, calculation time,
 original achievement date and stable unlock identity. Do not delete or TTL these
 records as temporary work. Future storage compaction must preserve this audit trail.
 
+An ordinary finish can append one match when the preceding source revision is
+covered and the player's current accumulators precede the incoming match. An
+append commits the new appearance, season lookup, changed summaries, newly
+earned awards, publication audit and job completion together. It keeps the
+existing appearance and award ranges and uses a new publication identifier so
+pagination still detects a changed publication. A summary for an untouched
+season can reference its last saved state. Retirement must account for these
+live references even when their storage generation is no longer current.
+
+Corrections, identity or rule changes, and finishes without a proved predecessor
+continue through ordered replay and publish a replacement range. Deploy readers
+that understand the shared ranges before setting
+`HISTORY_INCREMENTAL_FINISH_ENABLED=true` on the worker. To stop appends,
+disable the flag on a compatible build. Keep compatible readers and workers
+while appended publications or scoped checkpoints exist.
+
 ## Source and delivery boundary
 
 This foundation does not enable a runtime endpoint or claim that source writers

@@ -5,12 +5,14 @@ import { z } from 'zod';
 import { ACHIEVEMENT_RULE_VERSION, TEAM_IDS } from '@3fc/contracts';
 import { publicUnlock, type AchievementAccumulator } from '../achievements/evaluate.js';
 import { historyQueueReferenceSchema, type HistoryQueueReference } from '../history-transport.js';
-import { PlayerIdentityPlanner, PlayerIdentityError, identityCondition, identityDirectorySk, identityTombstoneSk, type IdentitySnapshot } from './player-identity.js';
+import { PlayerIdentityPlanner, PlayerIdentityError, identityCondition, identityDirectorySk, identityGameSk, identityTombstoneSk,
+  type IdentitySnapshot } from './player-identity.js';
 import { HistorySource } from './player-history-source.js';
+import { HistoryGameFacts } from './player-history-game-facts.js';
 import { ResumableHistoryCollector } from './player-history-collector.js';
 import { PlayerHistoryStore } from './player-history-store.js';
 import { requestHistoryRetirement } from './player-history-retirement.js';
-import type { HistoryRetirementReason } from './player-history-retirement-policy.js';
+import { historyRetirementKeys, type HistoryRetirementReason } from './player-history-retirement-policy.js';
 import { historyBody, historyHash, historyKey, historyRow, historyPartition, PlayerHistoryError,
   type HistoryClient, type HistoryContext, type HistoryGeneration, type HistoryItem, type HistoryPublication } from './player-history-model.js';
 import { readHistoryReadiness } from './player-history-readiness.js';
@@ -24,8 +26,17 @@ import { getProfileSeasonDefault, profileSeasonCandidateSchema, profileSeasonCan
 const text = z.string().min(1).refine(value => value.trim().length > 0);
 const scopedRosterLimit = 48;
 const scopedSweepSk = 'HISTORY_SCOPE_SWEEP';
+const appendProofSchema = z.object({
+  gameId: text, previousRevision: z.uuid(),
+  roster: z.array(z.object({ playerId: text, memberId: text, minimumOrdinal: z.number().int().nonnegative() }).strict())
+    .max(scopedRosterLimit)
+}).strict();
 const scopedSweepSchema = z.object({ version: z.literal(1), sweepId: z.string().uuid(), revision: text,
-  players: z.array(text).max(scopedRosterLimit).refine(values => new Set(values).size === values.length) }).strict();
+  players: z.array(text).max(scopedRosterLimit).refine(values => new Set(values).size === values.length),
+  reconcileDirectory: z.boolean().optional(), append: appendProofSchema.optional() }).strict()
+  .refine(value => !value.append || (value.append.roster.length === value.players.length &&
+    value.players.every(player => value.append!.roster.some(entry => entry.playerId === player))),
+  'Append proof must match the scoped roster');
 const jobSchema = z.object({ version: z.literal(1), leagueId: text, playerId: text, status: z.enum(['pending', 'done', 'failed']),
   requestedRevision: text, spec: z.unknown().nullable(), updatedAt: z.string().datetime({ offset: true }), errorCode: text.optional() }).strict();
 interface Job extends Omit<z.infer<typeof jobSchema>, 'spec'> { spec: HistoryGeneration | null }
@@ -70,11 +81,14 @@ export function publicationCurrent(publication: HistoryPublication | null, revis
  * a stranded player job too, so recovery never depends solely on stream retention. */
 export class HistoryCoordinator {
   private readonly source: HistorySource;
+  private readonly gameFacts: HistoryGameFacts;
   private readonly store: PlayerHistoryStore;
   private readonly identities: PlayerIdentityPlanner;
   constructor(private readonly client: HistoryClient, private readonly tableName: string,
-    private readonly now: () => string = () => new Date().toISOString()) {
+    private readonly now: () => string = () => new Date().toISOString(),
+    private readonly incrementalFinishEnabled = false) {
     this.source = new HistorySource(client, tableName); this.store = new PlayerHistoryStore(client, tableName);
+    this.gameFacts = new HistoryGameFacts(client, tableName, this.source);
     this.identities = new PlayerIdentityPlanner(client, tableName);
   }
   private async get(pk: string, sk: string): Promise<HistoryItem | null> {
@@ -217,7 +231,9 @@ export class HistoryCoordinator {
     if (!job.spec || !contextSame(job.spec.context, context)) { await this.ensurePlayer(ref.leagueId, job.playerId); return { done: false }; }
     if (job.status === 'failed') failure('History job needs source repair or explicit recovery.');
     try {
-      const step = await this.store.beginGeneration(job.spec);
+      if (this.incrementalFinishEnabled && job.status === 'pending' && publication &&
+          await this.appendFinishedGame(job.spec, job, item!, ref.key, publication, coverage)) return { done: true };
+      const step = await this.store.beginGeneration(job.spec, [this.check(item!, pk, ref.key)]);
       if (step.phase === 'collecting') await this.store.collectNext(job.spec,
         new ResumableHistoryCollector(this.client, this.tableName, job.spec.generation).readPage);
       else if (step.phase === 'evaluating') {
@@ -231,6 +247,56 @@ export class HistoryCoordinator {
       }
       throw error;
     }
+  }
+  /** A completed predecessor sweep makes an unchanged roster member's earlier
+   * publication sufficient. The checkpoint records that member's last invalidation
+   * before the new match overwrites it in coverage. */
+  private async appendFinishedGame(spec: HistoryGeneration, job: Job, jobItem: HistoryItem, jobKey: string,
+    predecessor: HistoryPublication, coverage: Awaited<ReturnType<HistoryCoordinator['coverage']>>): Promise<boolean> {
+    const { context } = spec, { leagueId, playerId, sourceRevision } = context, pk = `LEAGUE#${leagueId}`;
+    const prior = coverage.value;
+    if (!prior || prior.sourceRevision !== sourceRevision || prior.readinessRevision !== context.readinessRevision ||
+        predecessor.readinessRevision !== context.readinessRevision || predecessor.ruleVersion !== context.ruleVersion ||
+        predecessor.identityEpoch !== context.identityEpoch) return false;
+    const checkpointRow = await this.get(pk, scopedSweepSk);
+    if (!checkpointRow) return false;
+    const checkpoint = scopedSweepSchema.parse(historyBody(checkpointRow, pk, scopedSweepSk, 'playerHistoryScopedSweep'));
+    const proof = checkpoint.append, predecessorOrdinal = prior.revisions.length - 2;
+    if (checkpoint.revision !== sourceRevision || !proof || prior.revisions[predecessorOrdinal] !== proof.previousRevision ||
+        prior.games[historyHash(proof.gameId)] !== predecessorOrdinal + 1) return false;
+    const target = proof.roster.find(entry => entry.playerId === playerId);
+    const publishedOrdinal = prior.revisions.indexOf(predecessor.sourceRevision);
+    if (!target || !context.members.includes(target.memberId) ||
+        prior.targets[historyHash(playerId)] !== predecessorOrdinal + 1 ||
+        publishedOrdinal < target.minimumOrdinal || publishedOrdinal > predecessorOrdinal) return false;
+
+    const metadata = historyRetirementKeys({ leagueId, playerId, generation: spec.generation }).metadata;
+    const directorySk = identityDirectorySk(playerId), memberPk = `PLAYER#${target.memberId}`, memberSk = identityGameSk(proof.gameId);
+    const [generation, directoryRow, membership] = await Promise.all([
+      this.get(metadata.pk!.S!, metadata.sk!.S!), this.get(pk, directorySk), this.get(memberPk, memberSk)
+    ]);
+    if (generation || !directoryRow || !membership) return false;
+    const directory = directorySchema.parse(historyBody(directoryRow, pk, directorySk, 'leaguePlayer'));
+    if (directory.playerId !== playerId || !directory.active) return false;
+    const reference = z.object({ gameId: z.literal(proof.gameId), leagueId: z.literal(leagueId),
+      playerId: z.literal(target.memberId), seasonId: text, gameStartTs: z.string().datetime({ offset: true }) })
+      .parse(historyBody(membership, memberPk, memberSk, 'playerGameMembership'));
+    const disposition = await this.source.disposition(reference);
+    if (disposition.kind !== 'finished') return false;
+    const { game } = disposition;
+    const match = await this.gameFacts.read(context, proof.gameId, game);
+    if (!match) return false;
+    // Cache reuse may check the same coverage key. It must have read the exact
+    // same snapshot as this attempt before using the existing condition.
+    if (match.cacheAction?.ConditionCheck && JSON.stringify(match.cacheAction) !== JSON.stringify(coverage.check)) return false;
+    return this.store.appendFinishedGame({ context, predecessor, facts: match.facts, calculatedAt: spec.calculatedAt,
+      actions: [
+        coverage.check, this.check(checkpointRow, pk, scopedSweepSk), this.check(directoryRow, pk, directorySk),
+        this.check(membership, memberPk, memberSk), this.check(game, game.pk!.S!, game.sk!.S!),
+        this.check(null, metadata.pk!.S!, metadata.sk!.S!),
+        this.put(jobItem, pk, jobKey, 'playerHistoryJob', { ...job, status: 'done', spec: null, updatedAt: this.now() }),
+        ...(match.cacheAction?.Put ? [match.cacheAction] : [])
+      ] });
   }
   /** Directory revisions trigger coverage reconciliation, including zero-appearance players.
    * Coalesce duplicate/old stream delivery against the CURRENT authoritative revision.
@@ -287,7 +353,8 @@ export class HistoryCoordinator {
       .parse(historyBody(gameRow, gamePk, 'METADATA', 'game'));
     const roster = await this.page(gamePk, 'ROSTER#', null, scopedRosterLimit);
     if (roster.cursor !== null) return null;
-    const players: string[] = [];
+    const appendFinished = this.incrementalFinishEnabled && work.reason === 'game-finished';
+    const players: string[] = [], appendRoster: z.infer<typeof appendProofSchema>['roster'] = [];
     for (const item of roster.items) {
       const entry = z.object({ gameId: z.literal(game.gameId), teamId: z.enum(TEAM_IDS), playerId: text })
         .parse(historyBody(item, gamePk, item.sk!.S!, 'roster'));
@@ -300,6 +367,8 @@ export class HistoryCoordinator {
       const directory = directorySchema.parse(historyBody(directoryRow, scope.pk, directorySk, 'leaguePlayer'));
       if (!directory.active || directory.playerId !== playerId) return null;
       players.push(playerId);
+      if (appendFinished) appendRoster.push({ playerId, memberId: entry.playerId,
+        minimumOrdinal: coverage.targets[historyHash(playerId)] ?? 0 });
     }
     if (work.playerId && !players.includes((await this.identities.resolve(work.playerId)).root.value.playerId)) return null;
     players.sort((left, right) => identityDirectorySk(left).localeCompare(identityDirectorySk(right)));
@@ -312,7 +381,10 @@ export class HistoryCoordinator {
     // A roster writer can also change the directory. Keep the match coverage
     // proof, then reconcile the whole directory to discover any new profiles.
     const reconcileDirectory = prior.directoryData !== (scope.directory?.data?.S ?? null);
-    return { players, reconcileDirectory, season: fallback.value.season, actions: [
+    const append = appendFinished ? {
+      gameId: game.gameId, previousRevision: proof.previousRevision, roster: appendRoster
+    } : undefined;
+    return { players, reconcileDirectory, append, season: fallback.value.season, actions: [
       this.check(proofRow, scopedKey.pk, scopedKey.sk), this.check(workRow, scope.pk, workKey),
       this.check(gameRow, gamePk, 'METADATA'),
       this.put(scope.coverage.row, scope.pk, HISTORY_COVERAGE_SK, HISTORY_COVERAGE_TYPE, next),
@@ -338,7 +410,8 @@ export class HistoryCoordinator {
     let sweep = sweepItem ? sweepSchema.parse(historyBody(sweepItem, pk, 'HISTORY_SWEEP', 'playerHistorySweep')) : null;
     const scopedCheckpoint = scopedSweepRow
       ? scopedSweepSchema.parse(historyBody(scopedSweepRow, pk, scopedSweepSk, 'playerHistoryScopedSweep')) : null;
-    const affectedPlayers = scopedCheckpoint && sweep && scopedCheckpoint.sweepId === sweep.id && scopedCheckpoint.revision === sweep.revision
+    const affectedPlayers = scopedCheckpoint && !scopedCheckpoint.reconcileDirectory && sweep &&
+      scopedCheckpoint.sweepId === sweep.id && scopedCheckpoint.revision === sweep.revision
       ? scopedCheckpoint.players : undefined;
     const scopedSweepCheck = this.check(scopedSweepRow, pk, scopedSweepSk);
     const currentCoverage = scope.coverage.value?.sourceRevision === scope.revision &&
@@ -350,8 +423,11 @@ export class HistoryCoordinator {
         directoryData: scope.directory?.data?.S ?? null, phase: scoped ? 'fanout' : 'seasons', seasonCatalogueVersion: 1,
         seasonCandidate: scoped?.season ?? null,
         cursor: null, enqueued: 0, checked: 0, startedAt: this.now(), completedAt: null };
-      const checkpoint = scoped && !scoped.reconcileDirectory ? this.put(scopedSweepRow, pk, scopedSweepSk, 'playerHistoryScopedSweep',
-        { version: 1, sweepId: sweep.id, revision: scope.revision, players: scoped.players }) : scopedSweepCheck;
+      const checkpoint = scoped && (!scoped.reconcileDirectory || scoped.append)
+        ? this.put(scopedSweepRow, pk, scopedSweepSk, 'playerHistoryScopedSweep',
+          { version: 1, sweepId: sweep.id, revision: scope.revision, players: scoped.players,
+            reconcileDirectory: scoped.reconcileDirectory || undefined, append: scoped.append })
+        : scopedSweepCheck;
       await this.transact([...scope.checks, ...(scoped?.actions ?? [scope.coverage.check]), checkpoint,
         this.put(sweepItem, pk, 'HISTORY_SWEEP', 'playerHistorySweep', sweep)]);
       return { done: false };

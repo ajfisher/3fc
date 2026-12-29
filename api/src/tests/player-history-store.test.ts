@@ -122,6 +122,43 @@ test('verified empty history publishes explicit zero while absent publication re
   assert.deepEqual(await f.store.pageMatches({ leagueId: 'league', playerId: player }), { items: [], cursor: null });
 });
 
+test('ordered finish appends once and paginates both old and new appearances without rewriting earlier rows', async () => {
+  const f = fixture(), spec = f.spec();
+  await complete(f.store, spec, [facts(1), facts(2, 'spring')]);
+  const predecessor = await f.store.publish(spec);
+  const season = { leagueId: 'league', playerId: player, seasonId: 'winter', limit: 1 };
+  const career = { leagueId: 'league', playerId: player, limit: 1 };
+  const oldCursor = (await f.store.pageMatches(career))!.cursor!;
+  const oldRows = new Map([...f.items].filter(([, row]) => row.sk.S !== 'PUBLISHED' && row.sk.S !== 'HISTORY_SOURCE'));
+  const source = historyRow('LEAGUE#league', 'HISTORY_SOURCE', 'historySource', { revision: 'source-2' });
+  const context = { ...spec.context, sourceRevision: 'source-2', checks: [{ ConditionCheck: {
+    ...spec.context.checks[0].ConditionCheck!, ExpressionAttributeValues: { ':expected': source.data }
+  } }] };
+  f.changeSource();
+  const input = { context, predecessor, calculatedAt: spec.calculatedAt, facts: { ...facts(3), sourceRevision: 'source-2' }, actions: [] };
+  assert.equal(await f.store.appendFinishedGame({ ...input, facts: { ...facts(1), sourceRevision: 'source-2' } }), false);
+  const publishes = (actions: TransactWriteItem[]) => actions.some(action => action.Put?.Item?.sk.S === 'PUBLISHED');
+  f.loseAckWhen(publishes);
+  await assert.rejects(f.store.appendFinishedGame(input), /lost transaction acknowledgement/);
+  f.loseAckWhen(null);
+  await assert.rejects(f.store.appendFinishedGame(input), /History changed/);
+  const publication = (await f.store.getPublication('league', player))!;
+  assert.equal(publication.previousGeneration, spec.generation);
+  assert.equal(publication.projectionGeneration, spec.generation);
+  for (const [key, row] of oldRows) assert.deepEqual(f.items.get(key), row);
+  assert.equal([...f.items.values()].filter(row => row.entityType.S === 'playerHistorySeasonAppearance').length, 1);
+  await assert.rejects(f.store.pageMatches({ ...career, cursor: oldCursor }), /continuation/);
+  const page = (await f.store.pageMatches(season))!;
+  assert.deepEqual(page.items.map(match => match.gameId), ['game-3']);
+  assert.deepEqual((await f.store.pageMatches({ ...season, cursor: page.cursor! }))!.items.map(match => match.gameId), ['game-1']);
+  const spring = await f.store.getSummary('league', player, { scope: 'season', seasonId: 'spring' });
+  const winter = await f.store.getSummary('league', player, { scope: 'season', seasonId: 'winter' });
+  const updated = await f.store.getSummary('league', player, { scope: 'career', seasonId: null });
+  assert.equal(spring?.state.totals.played, 1);
+  assert.equal(winter?.state.totals.played, 2);
+  assert.equal(updated?.state.totals.played, 3);
+});
+
 test('all members must be exhausted and source order is rebuilt chronologically for evaluation', async () => {
   const f = fixture(), spec = f.spec(); spec.context.members.push('alias');
   await f.store.beginGeneration(spec);

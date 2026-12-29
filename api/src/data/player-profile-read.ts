@@ -32,7 +32,7 @@ export const freshnessSchema = z.object({ status: z.enum(['ready', 'updating', '
   coverage: z.enum(['complete', 'partial', 'unknown']), revision: text.nullable(), computedAt: instant.nullable() }).strict();
 export const progressSchema = z.object({ achievementId: z.enum(achievementIds), count: integer, ordinal: integer,
   nextThreshold: integer.min(1), assessability: z.enum(['complete', 'partial']), currentRun: integer.nullable(), highest: unlockSchema.nullable() }).strict();
-const publicationSchema = z.object({ generation: text, leagueId: text, playerId: text, sourceRevision: text,
+const publicationSchema = z.object({ generation: text, projectionGeneration: text.optional(), leagueId: text, playerId: text, sourceRevision: text,
   readinessRevision: text.optional(), ruleVersion: integer.optional(), identityWriteVersion: text, identityEpoch: text,
   calculatedAt: instant, latest: appearanceSchema.nullable(), seasons: z.array(z.object({ seasonId: text, lastPlayedAt: instant }).strict()).max(256),
   previousGeneration: text.nullable() }).strict();

@@ -33,6 +33,8 @@ export interface HistoryGeneration {
 }
 export interface HistoryPublication {
   generation: string;
+  /** An ordered finish can extend the existing appearance and award ranges. */
+  projectionGeneration?: string;
   leagueId: string;
   playerId: string;
   sourceRevision: string;
