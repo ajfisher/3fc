@@ -44,9 +44,11 @@ correction rebuilds the affected history.
 
 Emit every crossed milestone with stable identity (player, league, scope/season,
 class, ordinal), original match completion date, source revision and rule version.
-The persistence slice must add calculation time and invalidation/reinstatement
-audit history, and must not confuse this pure evaluator with a durable ledger.
-No XP or levels are calculated.
+Persist the qualifying game and calculation time with the live milestone.
+Publication records track revision changes. Corrections replay canonical facts
+to revoke, redate or reinstate milestones. Reinstatement uses the same stable
+identity. [ADR 0004](0004-player-history-generations.md) defines when a displaced
+copy can retire. XP and levels are deferred.
 
 ## Alternatives and consequences
 

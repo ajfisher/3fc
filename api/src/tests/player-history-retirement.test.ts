@@ -6,8 +6,8 @@ import { matchOrderKey, type MatchFacts } from '../achievements/facts.js';
 import { historyHash, historyKey, historyRow, PlayerHistoryError, type HistoryGeneration, type HistoryItem } from '../data/player-history-model.js';
 import { historyRetirementKeys, historyStagingPrefix, reviewHistoryRetirement,
   type HistoryRetirementEvidence, type HistoryRetirementReason } from '../data/player-history-retirement-policy.js';
-import { HistoryRetirementWorker, historyResultRetirementPartition, historyRetirementPartition, requestHistoryResultRetirement,
-  requestHistoryRetirement } from '../data/player-history-retirement.js';
+import { HistoryRetirementWorker, historyAwardRetirementPartition, historyResultRetirementPartition, historyRetirementPartition,
+  requestHistoryAwardRetirement, requestHistoryResultRetirement, requestHistoryRetirement } from '../data/player-history-retirement.js';
 import { historyStagingOpen } from '../data/player-history-staging.js';
 import { PlayerHistoryStore } from '../data/player-history-store.js';
 
@@ -319,12 +319,16 @@ function resultSpec(generation: string, revision: string): HistoryGeneration {
   } }] } };
 }
 
-function resultFacts(index: number, sourceRevision: string): MatchFacts {
+function resultFacts(index: number, sourceRevision: string, goals = 0): MatchFacts {
   const day = `2026-11-${String(index).padStart(2, '0')}`;
   return { gameId: `game-${index}`, leagueId: target.leagueId, seasonId: index % 2 ? 'winter' : 'spring',
     sourceRevision, kickoffAt: `${day}T10:00:00.000Z`, finishedAt: `${day}T11:10:00.000Z`,
     thirdLengthMinutes: 20, thirdEndsSeconds: [1200, 1200, 1200],
-    roster: [{ playerId: target.playerId, teamId: 'red' }], goals: [] };
+    roster: [{ playerId: target.playerId, teamId: 'red' }], goals: Array.from({ length: goals }, (_, goal) => ({
+      eventId: `goal-${goal}`, scorerPlayerId: target.playerId, assistPlayerIds: [],
+      scoringTeamId: 'red', concedingTeamId: 'blue', ownGoal: false, third: 1, elapsedSeconds: 60 + goal,
+      createdAt: `${day}T10:01:00.000Z`, timing: 'live'
+    })) };
 }
 
 function resultFixture() {
@@ -332,10 +336,17 @@ function resultFixture() {
   let time = new Date(at);
   const worker = new HistoryRetirementWorker(client, table, { now: () => time });
   const queued = () => [...client.items.values()].filter(row => row.pk!.S === historyResultRetirementPartition);
+  const queuedAwards = () => [...client.items.values()].filter(row => row.pk!.S === historyAwardRetirementPartition);
   const partition = () => [...client.items.values()].filter(row => row.pk!.S === outputPk)
     .sort((a,b) => Buffer.compare(Buffer.from(a.sk!.S!), Buffer.from(b.sk!.S!)));
   return {
-    client, store, partition, queued,
+    client, store, partition, queued, queuedAwards,
+    resultWorkOnly() {
+      for (const ticket of queuedAwards()) client.items.delete(itemId(ticket));
+    },
+    awardWorkOnly() {
+      for (const ticket of queued()) client.items.delete(itemId(ticket));
+    },
     async publish(rebuild: HistoryGeneration, matches: MatchFacts[]) {
       client.put(currentSource(rebuild.context.sourceRevision));
       let step = await store.beginGeneration(rebuild);
@@ -346,7 +357,7 @@ function resultFixture() {
       });
       for (let index = 0; index <= matches.length; index++) await store.evaluateNext(rebuild);
       await store.markComplete(rebuild);
-      return store.publish(rebuild);
+      return store.publish(rebuild, at);
     },
     run: (date: string) => { time = new Date(date); return worker.run(); },
     runDue() {
@@ -356,6 +367,14 @@ function resultFixture() {
     },
     async enqueue() {
       await client.send(new TransactWriteItemsCommand({ TransactItems: [requestHistoryResultRetirement(table, target, at)] }));
+    },
+    async enqueueAward() {
+      await client.send(new TransactWriteItemsCommand({ TransactItems: [requestHistoryAwardRetirement(table, target, at)] }));
+    },
+    runAwardDue() {
+      assert.equal(queuedAwards().length, 1);
+      time = new Date(value(queuedAwards()[0]!).dueAt);
+      return worker.run();
     }
   };
 }
@@ -393,6 +412,7 @@ test('replacing a shared projection schedules bounded result cleanup and preserv
   await f.store.publish(corrected);
   assert.equal(f.queued().length, 1, 'a retry does not create a second cleanup request');
   assert.deepEqual(value(f.queued()[0]!).target, target, 'the old projection root is the cleanup target');
+  f.resultWorkOnly();
 
   const before = f.partition();
   const current = await liveResult(f.store);
@@ -451,6 +471,7 @@ test('result cleanup checks for a new durable job in the deletion transaction', 
   const f = resultFixture();
   await f.publish(spec, [resultFacts(1, 'old')]);
   await f.publish(resultSpec(newer, 'new'), [resultFacts(1, 'new')]);
+  f.resultWorkOnly();
   const before = f.partition();
   const pending = job('pending');
   f.client.beforeNextWrite = () => f.client.put(pending);
@@ -467,6 +488,7 @@ test('the ordered fact is verified atomically and a differing copy holds the dup
   const match = resultFacts(1, 'old');
   await f.publish(spec, [match]);
   await f.publish(resultSpec(newer, 'new'), [resultFacts(1, 'new')]);
+  f.resultWorkOnly();
   const guard = historyKey(outputPk, `${targetOutputPrefix}GAME#${historyHash(match.gameId)}`);
   const fact = historyKey(outputPk, `${targetOutputPrefix}FACT#${matchOrderKey(match)}`);
   const original = f.client.get(guard)!;
@@ -487,6 +509,7 @@ test('a malformed result cleanup continuation is held without skipping the range
   const f = resultFixture();
   await f.publish(spec, [resultFacts(1, 'old')]);
   await f.publish(resultSpec(newer, 'new'), [resultFacts(1, 'new')]);
+  f.resultWorkOnly();
   const request = f.queued()[0]!;
   const payload = value(request);
   f.client.put(historyRow(historyResultRetirementPartition, request.sk!.S!, 'playerHistoryResultRetirement', {
@@ -496,4 +519,95 @@ test('a malformed result cleanup continuation is held without skipping the range
   assert.equal((await f.runDue()).held, 1);
   assert.deepEqual(f.partition(), before);
   assert(f.queued()[0]!.sk!.S!.startsWith('HOLD#'));
+});
+
+test('award retirement follows the detached full projection and preserves every live award page across retries', async () => {
+  const f = resultFixture();
+  const previousMatches = Array.from({ length: 14 }, (_, index) => resultFacts(index + 1, 'old', 3));
+  const prior = await f.publish(spec, previousMatches);
+  f.client.put(currentSource('append'));
+  assert(await f.store.appendFinishedGame({ context: resultSpec(newer, 'append').context, predecessor: prior,
+    calculatedAt: at, facts: resultFacts(16, 'append', 16), actions: [] }));
+  assert.deepEqual(f.queuedAwards(), []);
+  const corrected = resultSpec(replacement, 'new');
+  await f.publish(corrected, [...previousMatches.map(match => ({ ...match, sourceRevision: 'new' })), resultFacts(16, 'new', 16)]);
+  await f.store.publish(corrected);
+  assert.equal(f.queued().length, 1);
+  assert.equal(f.queuedAwards().length, 1);
+  assert.deepEqual(value(f.queuedAwards()[0]!).target, target);
+  f.awardWorkOnly();
+
+  const before = f.partition(), published = await liveResult(f.store);
+  const archived = before.filter(row => row.sk!.S!.startsWith(`${targetOutputPrefix}AWARD#`));
+  assert(archived.length > 25);
+  assert(archived.some(row => value(row).sourceRevision === 'append'));
+  const archiveKeys = new Set(archived.map(itemId));
+  const scope = { scope: 'career', seasonId: null } as const;
+  const firstAwardPage = await f.store.pageAwards({ ...target, scope, limit: 1 });
+  assert(firstAwardPage?.cursor);
+  const secondAwardPage = () => f.store.pageAwards({ ...target, scope, limit: 1, cursor: firstAwardPage.cursor! });
+  const nextPage = await secondAwardPage();
+
+  f.client.loseNextAck = true;
+  await assert.rejects(f.runAwardDue(), /lost acknowledgement/);
+  assert.equal(f.partition().length, before.length - 25);
+  for (let call = 0; call < 8 && f.queuedAwards().length; call++) {
+    const result = await f.runAwardDue();
+    assert(result.deleted <= 25);
+    assert.equal(result.held, 0);
+  }
+  assert.deepEqual(f.queuedAwards(), []);
+  assert.deepEqual(f.partition(), before.filter(row => !archiveKeys.has(itemId(row))));
+  assert.deepEqual(await liveResult(f.store), published);
+  assert.deepEqual(await secondAwardPage(), nextPage);
+});
+
+test('a live shared award projection stays held and an award can be reinstated after its old copy is deleted', async () => {
+  const f = resultFixture();
+  const match = resultFacts(1, 'old', 1);
+  const identity = { leagueId: target.leagueId, playerId: target.playerId };
+  const goalAward = async () => (await f.store.pageAwards({
+    ...identity, scope: { scope: 'career', seasonId: null }
+  }))!.items.find(row => row.achievementId === 'goal');
+  const old = await f.publish(spec, [match]);
+  const original = await goalAward();
+  assert(original);
+  f.client.put(currentSource('append'));
+  assert(await f.store.appendFinishedGame({ context: resultSpec(newer, 'append').context, predecessor: old,
+    calculatedAt: at, facts: resultFacts(2, 'append'), actions: [] }));
+  const shared = f.partition();
+  await f.enqueueAward();
+  assert.equal((await f.runAwardDue()).held, 1);
+  assert.deepEqual(f.partition(), shared);
+  assert.deepEqual(await goalAward(), original);
+  f.client.items.delete(itemId(f.queuedAwards()[0]!)); // The held fixture request would normally wait for its next turn.
+
+  await f.publish(resultSpec(newer, 'corrected'), [resultFacts(1, 'corrected'), resultFacts(2, 'corrected')]);
+  f.awardWorkOnly();
+  assert.equal(await goalAward(), undefined);
+  assert(await f.runAwardDue().then(result => result.deleted > 0));
+  assert(!f.partition().some(row => row.sk!.S!.startsWith(`${targetOutputPrefix}AWARD#`)));
+  assert.equal(await goalAward(), undefined);
+  await f.publish(resultSpec(replacement, 'restored'), [resultFacts(1, 'restored', 1), resultFacts(2, 'restored')]);
+  const restored = await goalAward();
+  assert(restored);
+  assert.equal(restored.id, original.id);
+  assert.equal(restored.earnedAt, original.earnedAt);
+  assert.equal(restored.gameId, original.gameId);
+  assert.equal(f.partition().filter(row => row.entityType!.S === 'playerHistoryAward' && value(row).id === original.id).length, 1);
+  assert.equal(f.partition().filter(row => row.entityType!.S === 'playerHistoryPublicationAudit').length, 4);
+});
+
+test('award retirement holds a whole page when a stored milestone disagrees with its key', async () => {
+  const f = resultFixture();
+  await f.publish(spec, [resultFacts(1, 'old', 1)]);
+  await f.publish(resultSpec(newer, 'new'), [resultFacts(1, 'new', 1)]);
+  f.awardWorkOnly();
+  const award = f.partition().find(row => row.sk!.S!.startsWith(`${targetOutputPrefix}AWARD#`))!;
+  const data = value(award);
+  f.client.put(fromKey(award, 'playerHistoryAward', { ...data, ordinal: data.ordinal + 1 }));
+  const before = f.partition();
+  assert.equal((await f.runAwardDue()).held, 1);
+  assert.deepEqual(f.partition(), before);
+  assert.equal(f.queuedAwards().length, 1);
 });

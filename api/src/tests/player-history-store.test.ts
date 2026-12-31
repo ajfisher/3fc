@@ -205,7 +205,7 @@ test('a changed source fence or previous published pointer prevents stale public
   assert.equal(audits.length, 1, 'failed publications cannot append audit or move pointer');
 });
 
-test('publication retains prior evidence and stable award IDs through revocation and reinstatement', async () => {
+test('revocation and reinstatement preserve the live award identity and earned game', async () => {
   const f = fixture(), one = f.spec('one');
   await complete(f.store, one, [facts(1)]); await f.store.publish(one);
   const first = await f.store.pageAwards({ leagueId: 'league', playerId: player, scope: { scope: 'career', seasonId: null } });
@@ -215,9 +215,10 @@ test('publication retains prior evidence and stable award IDs through revocation
   const three = f.spec('three'); await complete(f.store, three, [facts(1)]); await f.store.publish(three);
   const restored = (await f.store.pageAwards({ leagueId: 'league', playerId: player, scope: { scope: 'career', seasonId: null } }))!.items.find(value => value.achievementId === 'goal')!;
   assert.equal(restored.id, award.id);
+  assert.equal(restored.earnedAt, award.earnedAt);
+  assert.equal(restored.gameId, award.gameId);
   assert.equal((await f.store.getPublication('league', player))?.previousGeneration, 'two');
   assert.equal([...f.items.values()].filter(item => item.entityType.S === 'playerHistoryPublicationAudit').length, 3);
-  assert.equal([...f.items.values()].filter(item => item.entityType.S === 'playerHistoryAward' && JSON.parse(item.data.S!).id === award.id).length, 2);
   assert.equal([...f.items.values()].some(item => 'ttlEpoch' in item), false);
 });
 

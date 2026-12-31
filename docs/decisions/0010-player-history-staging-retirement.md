@@ -52,24 +52,34 @@ milestones follow the generation retention decision.
 
 ## Superseded result cleanup
 
-A full publication queues the displaced projection in its publication
-transaction. When the previous publication shares a projection with an earlier
-generation, queue that earlier generation. Incremental appends keep the
-projection live. The separate `PLAYER_HISTORY#OUTPUT_RETIREMENT` partition
-lets older cleanup workers continue to process scratch during rollout.
+A full publication queues result cleanup for the displaced projection in its
+publication transaction. It also queues award cleanup when the previous
+publication had an appearance. When the previous publication shares a projection
+with an earlier generation, queue that earlier generation. Incremental appends
+keep the projection live. The application table stores result requests under
+`PLAYER_HISTORY#OUTPUT_RETIREMENT` and award requests under
+`PLAYER_HISTORY#AWARD_RETIREMENT`. In-flight result requests finish their
+original ranges. A rollback to a cleaner that predates award retirement leaves
+award requests waiting for a compatible worker.
 
-Each result request waits an hour. Before each page, verify the active
+Result and award requests wait an hour. Before each page, verify the active
 publication, both metadata and audit pairs, and the relevant job and comparison
 records. Hold a generation that serves the live projection. Exclude final
 summary keys from both publications. To delete a duplicate game fact, check
 the content and exact key of the retained ordered fact in the same transaction.
-The current publication and source remain part of the transaction checks.
+For an award, validate the target generation and the award's full key and
+payload. Awards appended to a shared projection can carry newer source revisions
+than that generation. Keep the live award range, publication audits and needed
+metadata. The current publication and source remain part of the transaction
+checks.
 
-The worker shares its limit of eight due requests per invocation across both
-queues. It reads at most 25 rows from one result range at a time and advances
-the request atomically with any deletions. Invalid evidence defers the request
-for review. Both ranges finish before the queue request is removed. Older
-superseded generations enter cleanup through separately reviewed supervision.
+The worker shares its limit of eight due requests per invocation across the
+scratch, result and award queues. It reads at most 25 rows from one range at a
+time and advances the request atomically with any deletions. Invalid evidence
+defers the request for review. All ranges in a request finish before the worker
+removes the request. The existing hourly production and six-hour QA schedules
+serve all three queues. The production award backlog requires a separate
+reviewed enrollment.
 
 Rollback disables the scheduled cleanup and keeps its checkpoints and
 markers. A rollback must retain the collector marker check and the metadata
@@ -79,8 +89,9 @@ investigate any interrupted operation.
 ## Invariants
 
 INV-003 applies to retry and concurrency behavior. The enqueue is atomic with
-the job or comparison update, and cleanup and checkpoint movement are atomic.
+the job, comparison or publication update. Cleanup and checkpoint movement
+are atomic.
 
-INV-004 applies to the new due-request partition. Deletion works only against
-the exact generation's collector range. All authoritative source keys and
-active history output keys retain their existing ownership.
+INV-004 applies to the due-request partitions. Deletion works only against
+allowlisted ranges of the exact generation. Authoritative source keys and active
+history output keys retain their existing ownership.

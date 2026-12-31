@@ -9,8 +9,9 @@ Approved implementation brief · 3 October 2026; UI refinements · 4 October 202
 Give players useful statistics and a green-and-gold Club Card they are proud to
 share. Ship all 23 approved achievements and an in-app unlock gallery. XP, levels,
 email changes, notification preferences, public live profile links, manual badge
-selection and social features are deferred. Preserve all milestone history for
-later retrospective XP; Own Goal must never carry positive XP.
+selection and social features are deferred. Preserve every valid career and season
+milestone for the gallery and future retrospective XP. Own Goal must never carry
+positive XP.
 
 Live profiles require authorised league access, including verified participation
 or an existing league ACL. Participation grants read access, not management rights.
@@ -174,11 +175,13 @@ for timed badges. Unknown goal timing also affects third clean sheets and lead
 transitions: keep aggregate statistics but mark affected achievements unassessable.
 
 Corrected/deleted goals, final roster corrections and consolidation trigger bounded,
-retryable reconciliation. Recompute later streaks/milestones when earlier history
-changes. Keep stable unlock IDs, source evidence, rule version and audit history;
-remove invalid awards from display and reinstate when justified. Preserve every
-milestone, including tiers hidden by higher awards. Retries and alias merges must
-never duplicate unlocks. Publish only revision-consistent projections.
+retryable reconciliation. Recompute later streaks and milestones when earlier
+history changes. Keep each live milestone's stable ID, qualifying game, earned
+date, calculation time and source and rule revisions, including tiers hidden by
+higher awards. Corrections remove invalid awards and reinstate qualifying awards
+with the same ID. The retirement policy can remove detached award copies after
+the grace period. Retries and alias merges must never duplicate unlocks. Publish
+only revision-consistent projections.
 
 ## Delivery and acceptance
 
