@@ -1,4 +1,6 @@
+import { ACHIEVEMENT_DEFINITIONS } from '@3fc/contracts';
 import { z } from 'zod';
+import { stableUnlockId } from '../achievements/evaluate.js';
 import { matchOrderKey } from '../achievements/facts.js';
 import { historyBody, historyHash, historyKey, historyPartition, historySourceVersion, type HistoryItem } from './player-history-model.js';
 import {
@@ -24,13 +26,28 @@ const factGuard = z.object({
   facts: z.object({ gameId: identifier, leagueId: identifier, sourceRevision: identifier, kickoffAt: timestamp }),
   collectionVersion: count
 });
+const earnedAt = z.iso.datetime({ precision: 3 });
+const awardFields = {
+  id: z.string().regex(/^[a-f0-9]{64}$/),
+  achievementId: z.enum(ACHIEVEMENT_DEFINITIONS.map(definition => definition.id)),
+  ordinal: count.min(1), threshold: count.min(1), earnedAt, gameId: identifier,
+  calculatedAt: timestamp, ruleVersion: count.min(1), sourceRevision: identifier
+};
+const award = z.discriminatedUnion('scope', [
+  z.strictObject({ ...awardFields, scope: z.literal('career'), seasonId: z.null() }),
+  z.strictObject({ ...awardFields, scope: z.literal('season'), seasonId: identifier })
+]);
 const summaryKey = /^GEN#[a-f0-9]{64}#STATE#([0-9]{16})#(CAREER|SEASON#[a-f0-9]{64})$/;
+const awardSuffix = /^(?:CAREER|SEASON#[a-f0-9]{64})#([^#]+)#[a-f0-9]{64}$/;
 const generationPrefix = (generation: string) => 'GEN#' + historyHash(generation) + '#';
 const sameScope = (first: z.infer<typeof scope>, second: z.infer<typeof scope>) =>
   first.leagueId === second.leagueId && first.playerId === second.playerId;
 
 export type HistoryResultRetirementEvidence = HistoryRetirementEvidence & { activeMetadata?: HistoryItem | null };
-export type HistoryResultRetirementFamily = 'summary' | 'duplicate-fact';
+export type HistoryResultRetirementFamily = 'summary' | 'duplicate-fact' | 'award';
+const familyPrefixes: Record<HistoryResultRetirementFamily, string> = {
+  summary: 'STATE#', 'duplicate-fact': 'GAME#', award: 'AWARD#'
+};
 type ResultRetirementReview = { eligible: true; protectedSummaries: ReadonlySet<string>; sourceRevision: string } |
   { eligible: false; reason: string };
 type RowReview = { kind: 'keep' } | { kind: 'delete' } | { kind: 'twin'; key: HistoryItem };
@@ -101,13 +118,17 @@ export function reviewHistoryResultRetirement(target: HistoryRetirementTarget,
 }
 
 export function historyResultRetirementPrefix(target: HistoryRetirementTarget, family: HistoryResultRetirementFamily): string {
-  return generationPrefix(target.generation) + (family === 'summary' ? 'STATE#' : 'GAME#');
+  return generationPrefix(target.generation) + familyPrefixes[family];
 }
 
 export function historyResultRetirementCursor(target: HistoryRetirementTarget, family: HistoryResultRetirementFamily, cursor: string): boolean {
   const prefix = historyResultRetirementPrefix(target, family);
-  return cursor.startsWith(prefix) &&
-    (family === 'summary' ? summaryKey.test(cursor) : /^[a-f0-9]{64}$/.test(cursor.slice(prefix.length)));
+  if (!cursor.startsWith(prefix)) return false;
+  if (family === 'summary') return summaryKey.test(cursor);
+  const suffix = cursor.slice(prefix.length);
+  if (family === 'duplicate-fact') return /^[a-f0-9]{64}$/.test(suffix);
+  const match = awardSuffix.exec(suffix);
+  return !!match && match[0] === suffix && earnedAt.safeParse(match[1]).success;
 }
 
 function hasEnvelope(item: HistoryItem, pk: string, sk: string, type: string): boolean {
@@ -125,6 +146,14 @@ export function reviewHistoryResultRetirementRow(row: HistoryItem, target: Histo
       if (!summaryKey.test(sk) || !hasEnvelope(row, pk, sk, 'playerHistorySummary')) return null;
       read(row, historyKey(pk, sk), 'playerHistorySummary', summary);
       return { kind: protectedSummaries.has(sk) ? 'keep' : 'delete' };
+    }
+    if (family === 'award') {
+      if (!hasEnvelope(row, pk, sk, 'playerHistoryAward')) return null;
+      const value = read(row, historyKey(pk, sk), 'playerHistoryAward', award);
+      const scopeKey = value.scope === 'career' ? 'CAREER' : 'SEASON#' + historyHash(value.seasonId);
+      const stableId = stableUnlockId(target.playerId, target.leagueId, value, value.achievementId, value.ordinal);
+      // An append may have written this milestone into the root at a later source revision.
+      return value.id === stableId && sk === prefix + scopeKey + '#' + value.earnedAt + '#' + stableId ? { kind: 'delete' } : null;
     }
     if (!hasEnvelope(row, pk, sk, 'playerHistoryFactIdentity')) return null;
     const { facts } = read(row, historyKey(pk, sk), 'playerHistoryFactIdentity', factGuard);

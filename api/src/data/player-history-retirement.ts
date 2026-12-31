@@ -12,13 +12,16 @@ import {
 } from './player-history-retirement-policy.js';
 import {
   historyResultRetirementCursor, historyResultRetirementKeys, historyResultRetirementPrefix, historyResultRetirementPublication, historyResultRetirementTwin,
-  reviewHistoryResultRetirement, reviewHistoryResultRetirementRow, type HistoryResultRetirementEvidence
+  reviewHistoryResultRetirement, reviewHistoryResultRetirementRow,
+  type HistoryResultRetirementEvidence, type HistoryResultRetirementFamily
 } from './player-history-result-retirement-policy.js';
 
 export const historyRetirementPartition = 'PLAYER_HISTORY#RETIREMENT';
 export const historyResultRetirementPartition = 'PLAYER_HISTORY#OUTPUT_RETIREMENT';
+export const historyAwardRetirementPartition = 'PLAYER_HISTORY#AWARD_RETIREMENT';
 const requestType = 'playerHistoryRetirement';
 const resultRequestType = 'playerHistoryResultRetirement';
+const awardRequestType = 'playerHistoryAwardRetirement';
 const deadline = 'DUE#';
 const hour = 60 * 60 * 1000;
 const queuePage = 8;
@@ -35,11 +38,16 @@ const ready = commonRequest.extend({
 }).strict();
 const requestSchema = z.discriminatedUnion('status', [requested, ready]);
 type Request = z.infer<typeof requestSchema>;
-const resultRequestSchema = z.strictObject({
-  version: z.literal(1), target: historyRetirementTargetSchema, dueAt: timestamp,
+const projectionRequest = z.strictObject({ version: z.literal(1), target: historyRetirementTargetSchema, dueAt: timestamp });
+const resultRequestSchema = projectionRequest.extend({
   progress: z.strictObject({ family: z.enum(['summary', 'duplicate-fact']), after: z.string().min(1).max(1024).nullable() })
 });
-type ResultRequest = z.infer<typeof resultRequestSchema>;
+const awardRequestSchema = projectionRequest.extend({
+  progress: z.strictObject({ family: z.literal('award'), after: z.string().min(1).max(1024).nullable() })
+});
+type ProjectionRequest = z.infer<typeof projectionRequest> & {
+  progress: { family: HistoryResultRetirementFamily; after: string | null };
+};
 type Snapshot = { key: HistoryItem; item: HistoryItem | null };
 type Clock = { now?: () => Date; remaining?: () => number };
 export interface HistoryCleanupResult { inspected: number; sealed: number; deleted: number; completed: number; held: number; conflicted: number }
@@ -51,10 +59,11 @@ const itemKey = (item: HistoryItem) => historyKey(item.pk!.S!, item.sk!.S!);
 const id = (key: HistoryItem) => JSON.stringify([key.pk?.S, key.sk?.S]);
 const body = (item: HistoryItem, key: HistoryItem, type: string) => historyBody(item, key.pk!.S!, key.sk!.S!, type);
 const requestItem = (request: Request) => historyRow(historyRetirementPartition, requestKey(request).sk!.S!, requestType, request);
-const resultRequestItem = (request: ResultRequest) => {
+const projectionRequestItem = (request: ProjectionRequest) => {
   const { dueAt, target } = request;
   const key = `${deadline}${dueAt}#${historyHash(target.leagueId, target.playerId, target.generation)}`;
-  return historyRow(historyResultRetirementPartition, key, resultRequestType, request);
+  return request.progress.family === 'award' ? historyRow(historyAwardRetirementPartition, key, awardRequestType, request)
+    : historyRow(historyResultRetirementPartition, key, resultRequestType, request);
 };
 
 function check(tableName: string, snapshot: Snapshot) {
@@ -81,7 +90,15 @@ export function requestHistoryRetirement(tableName: string, target: HistoryRetir
 export function requestHistoryResultRetirement(tableName: string, target: HistoryRetirementTarget, publishedAt: string): TransactWriteItem {
   const request = resultRequestSchema.parse({ version: 1, target, dueAt: plus(publishedAt, hour),
     progress: { family: 'summary', after: null } });
-  const item = resultRequestItem(request);
+  const item = projectionRequestItem(request);
+  return replace(tableName, absent(item), item);
+}
+
+/** Separate award work from result-only requests and from readers on older releases. */
+export function requestHistoryAwardRetirement(tableName: string, target: HistoryRetirementTarget, publishedAt: string): TransactWriteItem {
+  const request = awardRequestSchema.parse({ version: 1, target, dueAt: plus(publishedAt, hour),
+    progress: { family: 'award', after: null } });
+  const item = projectionRequestItem(request);
   return replace(tableName, absent(item), item);
 }
 
@@ -91,10 +108,15 @@ function parseRequest(item: HistoryItem): Request {
     throw new Error('Invalid history cleanup work key.');
   return value;
 }
-function parseResultRequest(item: HistoryItem): ResultRequest {
-  const value = resultRequestSchema.parse(body(item, itemKey(item), resultRequestType));
+function projectionRequestType(partition: string) {
+  return partition === historyAwardRetirementPartition ? awardRequestType : resultRequestType;
+}
+function parseProjectionRequest(item: HistoryItem): ProjectionRequest {
+  const type = projectionRequestType(item.pk!.S!);
+  const schema = type === awardRequestType ? awardRequestSchema : resultRequestSchema;
+  const value = schema.parse(body(item, itemKey(item), type));
   const { family, after } = value.progress;
-  if (id(item) !== id(resultRequestItem(value)) || (after && !historyResultRetirementCursor(value.target, family, after)))
+  if (id(item) !== id(projectionRequestItem(value)) || (after && !historyResultRetirementCursor(value.target, family, after)))
     throw new Error('Invalid result cleanup work key or continuation.');
   return value;
 }
@@ -208,12 +230,12 @@ export class HistoryRetirementWorker {
     return { deleted: rows.length, completed: false };
   }
 
-  private moveResult(saved: Snapshot, request: ResultRequest, dueAt: string): TransactWriteItem[] {
-    const next = resultRequestItem({ ...request, dueAt });
+  private moveProjection(saved: Snapshot, request: ProjectionRequest, dueAt: string): TransactWriteItem[] {
+    const next = projectionRequestItem({ ...request, dueAt });
     return [remove(this.tableName, saved), replace(this.tableName, absent(next), next)];
   }
 
-  private async compact(request: ResultRequest, saved: Snapshot, now: string): Promise<{ deleted: number; completed: boolean }> {
+  private async compact(request: ProjectionRequest, saved: Snapshot, now: string): Promise<{ deleted: number; completed: boolean }> {
     const { target, progress } = request;
     const pointer = await this.get(historyResultRetirementKeys(target).publication);
     let active: string;
@@ -270,7 +292,7 @@ export class HistoryRetirementWorker {
       if (moreInFamily && !size) break;
       const nextProgress = moreInFamily ? { ...progress, after: selectedEntries.at(-1)!.after } : nextFamily;
       const checkpoint = nextProgress
-        ? this.moveResult(saved, { ...request, progress: nextProgress }, plus(now, 1000))
+        ? this.moveProjection(saved, { ...request, progress: nextProgress }, plus(now, 1000))
         : [remove(this.tableName, saved)];
       const actions = [...controls, ...selectedEntries.flatMap(entry => entry.actions), ...checkpoint];
       if (Buffer.byteLength(JSON.stringify(actions)) > 3_500_000) continue;
@@ -300,13 +322,13 @@ export class HistoryRetirementWorker {
     await this.transaction([remove(this.tableName, saved), replace(this.tableName, absent(held), held)]);
   }
 
-  private async processResult(saved: Snapshot, now: string, result: HistoryCleanupResult) {
-    let request: ResultRequest;
+  private async processProjection(saved: Snapshot, now: string, result: HistoryCleanupResult) {
+    let request: ProjectionRequest;
     try {
-      request = parseResultRequest(saved.item!);
+      request = parseProjectionRequest(saved.item!);
       if (request.dueAt > now) throw new Error('Result cleanup work is not due.');
     } catch {
-      await this.quarantine(saved, resultRequestType);
+      await this.quarantine(saved, projectionRequestType(saved.key.pk!.S!));
       result.held++;
       return;
     }
@@ -316,7 +338,7 @@ export class HistoryRetirementWorker {
       if (collected.completed) result.completed++;
     } catch (error) {
       if (!(error instanceof CleanupEvidenceError)) throw error;
-      await this.transaction(this.moveResult(saved, request, plus(now, 24 * hour)));
+      await this.transaction(this.moveProjection(saved, request, plus(now, 24 * hour)));
       result.held++;
     }
   }
@@ -324,7 +346,8 @@ export class HistoryRetirementWorker {
   async run(): Promise<HistoryCleanupResult> {
     const now = (this.clock.now?.() ?? new Date()).toISOString();
     const result = { inspected: 0, sealed: 0, deleted: 0, completed: 0, held: 0, conflicted: 0 };
-    const pages = await Promise.all([this.due(historyRetirementPartition, now), this.due(historyResultRetirementPartition, now)]);
+    const partitions = [historyRetirementPartition, historyResultRetirementPartition, historyAwardRetirementPartition];
+    const pages = await Promise.all(partitions.map(partition => this.due(partition, now)));
     const rows = pages.flat().sort((left, right) => left.sk!.S! < right.sk!.S! ? -1 : left.sk!.S! > right.sk!.S! ? 1 : 0)
       .slice(0, queuePage);
     for (const item of rows) {
@@ -332,8 +355,8 @@ export class HistoryRetirementWorker {
       const saved = { key: itemKey(item), item };
       result.inspected++;
       try {
-        if (item.pk!.S === historyResultRetirementPartition) {
-          await this.processResult(saved, now, result);
+        if (item.pk!.S !== historyRetirementPartition) {
+          await this.processProjection(saved, now, result);
           continue;
         }
         let request: Request;

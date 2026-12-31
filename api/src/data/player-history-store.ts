@@ -8,7 +8,7 @@ import { PlayerHistoryError, historyBody, historyHash, historyKey, historyPartit
   type HistoryAward, type HistoryClient, type HistoryContext, type HistoryGeneration, type HistoryItem,
   type HistoryPage, type HistoryPublication, type HistorySummary } from './player-history-model.js';
 import { historyStagingOpen } from './player-history-staging.js';
-import { requestHistoryResultRetirement } from './player-history-retirement.js';
+import { requestHistoryAwardRetirement, requestHistoryResultRetirement } from './player-history-retirement.js';
 import { historyRetirementTargetSchema } from './player-history-retirement-policy.js';
 
 /** This callback is constructed by the worker from the authoritative source adapter.
@@ -281,8 +281,11 @@ export class PlayerHistoryStore {
     const Item = this.row(snapshot.pk, 'PUBLISHED', 'playerHistoryPublication', publication);
     const displaced = historyRetirementTargetSchema.safeParse({ leagueId: publication.leagueId, playerId: publication.playerId,
       generation: previous?.projectionGeneration ?? previous?.generation });
-    const retirement = displaced.success && previous?.leagueId === publication.leagueId && previous.playerId === publication.playerId
-      ? [requestHistoryResultRetirement(this.tableName, displaced.data, publishedAt)] : [];
+    const retirement: TransactWriteItem[] = [];
+    if (displaced.success && previous?.leagueId === publication.leagueId && previous.playerId === publication.playerId) {
+      retirement.push(requestHistoryResultRetirement(this.tableName, displaced.data, publishedAt));
+      if (previous.latest) retirement.push(requestHistoryAwardRetirement(this.tableName, displaced.data, publishedAt));
+    }
     await this.advance(snapshot, { ...current, phase: 'published' }, [...spec.context.checks,
       { Put: { TableName: this.tableName, Item,
         ...(current.previousPublication === null ? { ConditionExpression: 'attribute_not_exists(pk)' } : {

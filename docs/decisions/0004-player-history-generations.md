@@ -34,18 +34,21 @@ and bind continuations to its scope; a newer generation invalidates old continua
 tokens rather than silently mixing revisions. A failed or stale worker leaves the
 previous publication untouched.
 
-Retain previous results and append-only publication records. The active pointer
-determines which awards are displayed. Retained milestone evidence and publication
-transitions preserve invalidation and reinstatement history, calculation time,
-original achievement date and stable unlock identity.
+Keep every milestone in the award range used by the live publication, with its
+stable unlock identity, earned date, qualifying game, rule and source revisions,
+and calculation time. Corrections replay authoritative match facts. A correction
+can change the qualifying game and earned date while keeping the milestone's
+identity. Reinstating the same facts restores the same milestone and earned date.
 
 A complete replacement can retire intermediate summary states and redundant
-duplicate-game facts from the displaced projection. Keep every final career and
-season summary, each ordered match fact, each appearance and award, the generation
-metadata and the publication audit. Intermediate states never enter the final
-summary map inherited by subsequent appends. The cleanup worker checks both
-the archived and the active publication's saved summary keys. It keeps duplicate
-game facts whenever their exact ordered facts are unavailable or differ.
+duplicate-game facts from the displaced projection. It can also retire awards
+after the grace period once the award range serves no live publication and no
+job or comparison holds the generation. Keep every final career and season
+summary, each ordered match fact, each appearance, generation metadata, and
+append-only publication audits. Intermediate states never enter the final summary map
+inherited by subsequent appends. The cleanup worker checks the archived and
+active publications' saved summary keys. It keeps duplicate-game facts whenever
+their exact ordered facts are unavailable or differ.
 
 An ordinary finish can append one match when the preceding source revision is
 covered and the player's current accumulators precede the incoming match. An
@@ -108,11 +111,10 @@ snapshots may contain legacy account identifiers. Never serialize these internal
 records into safe responses, queue payloads, exports, logs or telemetry. Only
 explicit allowlisted projections may cross the read boundary.
 
-Disable workers and feature exposure to roll back. Keep source data, prior
-results and publication history. Pausing scheduled cleanup preserves pending
-requests and their checkpoints. Already removed intermediate states and
-duplicate facts require the table's recovery window if an investigation needs
-their original rows.
+Disable workers and feature exposure to roll back. Preserve source data and
+publication records. Pausing scheduled cleanup preserves pending requests and
+their checkpoints. Rebuild awards from authoritative match facts. Use the
+table's recovery window if an investigation needs the original deleted rows.
 
 ## Evidence
 

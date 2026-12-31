@@ -49,10 +49,13 @@ activation remain subsequent rollout steps; pending markers must be recoverable.
 Publication conditions include the captured source, identity, identity-control,
 league and deletion boundaries, the completed generation and previous publication.
 
-Retained generations and publication records are the unlock audit history, including
-invalidation and reinstatement. They have no TTL. Incomplete/stale work cannot
-replace an active publication. See [ADR 0004](decisions/0004-player-history-generations.md)
-for rollout and rollback responsibilities.
+The live projection keeps every valid milestone with its earned date, qualifying
+game and provenance. Corrections derive the current awards from match facts.
+Publication records track transitions. The scheduled worker can remove detached
+award rows after the retirement grace period and a fresh reference check.
+Incomplete or stale work cannot replace an active publication. See
+[ADR 0004](decisions/0004-player-history-generations.md) for rollout and rollback
+responsibilities.
 
 ## History work, activation and recovery
 
@@ -86,6 +89,9 @@ work obligations; operator recovery uses bounded keyed queries, never table scan
 exact generation's retirement request and resumption state. The scheduler reads
 the due key range. `HOLD#<digest>` retains a malformed request for inspection.
 The generation's `COLLECT_SEAL` remains outside the deleted collector range.
+`PLAYER_HISTORY#OUTPUT_RETIREMENT` and `PLAYER_HISTORY#AWARD_RETIREMENT` use the
+same due-key structure. They track separate requests and checkpoints for the
+intermediate result ranges and award range of the displaced projection.
 See [ADR 0010](decisions/0010-player-history-staging-retirement.md).
 
 ## Home league lookup preparation
