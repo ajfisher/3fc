@@ -25,7 +25,8 @@ export const workHandler = (event: unknown, context?: { getRemainingTimeInMillis
     // Both configuration values are required before advancing a checkpoint.
     required('HISTORY_QUEUE_URL');
     const tableName = required('DYNAMODB_TABLE');
-    const coordinator = new HistoryCoordinator(dynamodb, tableName, undefined, process.env.HISTORY_INCREMENTAL_FINISH_ENABLED === 'true');
+    const coordinator = new HistoryCoordinator(dynamodb, tableName, undefined,
+      process.env.HISTORY_INCREMENTAL_FINISH_ENABLED === 'true', process.env.HISTORY_COMPACT_REBUILDS_ENABLED === 'true');
     const profiles = new ProfileNameWorker(dynamodb, tableName);
     return processHistorySteps(reference, ref => ref.kind === 'profile'
       ? (ref.key.startsWith('NAME#') ? profiles.process(ref) : new PlayerPortraitWorker(dynamodb, tableName, createPortraitStore()).process(ref))

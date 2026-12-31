@@ -48,6 +48,7 @@ function fixture() {
       assert(key);
       const prior = items.get(lookup(key));
       const expression = op.ConditionExpression;
+      if (expression === undefined && action.Put?.Item?.entityType.S === 'playerHistorySummary') return true;
       if (expression === 'attribute_not_exists(pk)' || expression === 'attribute_not_exists(pk) AND attribute_not_exists(sk)') return !prior;
       if (expression === 'attribute_not_exists(pk) OR #data = :same') return !prior || prior.data.S === op.ExpressionAttributeValues![':same'].S;
       if (expression === '#data = :expected') return prior?.data.S === op.ExpressionAttributeValues![':expected'].S;
@@ -332,19 +333,21 @@ test('unassigned registrations advance evaluation without adding an appearance o
   assert.equal(historyPartition('league', player).startsWith('PLAYER_HISTORY#'), true);
 });
 
-test('concurrent evaluation of one checkpoint advances once and preserves unique milestones', async () => {
-  const f = fixture(), spec = f.spec();
-  await f.store.beginGeneration(spec); await f.store.collectNext(spec, collector([facts(1)]));
-  const results = await Promise.allSettled([f.store.evaluateNext(spec), f.store.evaluateNext(spec)]);
-  assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
-  const rejected = results.find(result => result.status === 'rejected');
-  assert(rejected?.status === 'rejected'); assert.equal(rejected.reason.code, 'history_changed');
-  await f.store.evaluateNext(spec); await f.store.markComplete(spec); await f.store.publish(spec);
-  const summary = await f.store.getSummary('league', player, { scope: 'career', seasonId: null });
-  assert.equal(summary!.state.totals.played, 1); assert.equal(summary!.state.totals.goals, 1);
-  const awards = (await f.store.pageAwards({ leagueId: 'league', playerId: player, scope: { scope: 'career', seasonId: null } }))!.items;
-  assert.equal(awards.filter(value => value.achievementId === 'goal').length, 1);
-});
+for (const compact of [false, true]) {
+  test(`concurrent evaluation of a ${compact ? 'compact' : 'legacy'} checkpoint advances once`, async () => {
+    const f = fixture(), spec = f.spec(), store = new PlayerHistoryStore(f.client, 'fixture', compact);
+    await store.beginGeneration(spec); await store.collectNext(spec, collector([facts(1)]));
+    const results = await Promise.allSettled([store.evaluateNext(spec), store.evaluateNext(spec)]);
+    assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+    const rejected = results.find(result => result.status === 'rejected');
+    assert(rejected?.status === 'rejected'); assert.equal(rejected.reason.code, 'history_changed');
+    await store.evaluateNext(spec); await store.markComplete(spec); await store.publish(spec);
+    const summary = await store.getSummary('league', player, { scope: 'career', seasonId: null });
+    assert.equal(summary!.state.totals.played, 1); assert.equal(summary!.state.totals.goals, 1);
+    const awards = (await store.pageAwards({ leagueId: 'league', playerId: player, scope: { scope: 'career', seasonId: null } }))!.items;
+    assert.equal(awards.filter(value => value.achievementId === 'goal').length, 1);
+  });
+}
 
 test('lost acknowledgements resume from committed collection and evaluation checkpoints', async () => {
   const f = fixture(), spec = f.spec();
@@ -365,4 +368,35 @@ test('lost acknowledgements resume from committed collection and evaluation chec
   await f.store.evaluateNext(spec); await f.store.evaluateNext(spec); await f.store.markComplete(spec); await f.store.publish(spec);
   assert.equal((await f.store.getSummary('league', player, { scope: 'career', seasonId: null }))!.state.totals.played, 2);
   assert.deepEqual((await f.store.pageMatches({ leagueId: 'league', playerId: player }))!.items.map(value => value.gameId), ['game-2', 'game-1']);
+});
+
+test('compact rebuild resumes after a lost checkpoint response and keeps exactly one state per scope', async () => {
+  const f = fixture(), spec = f.spec(), writer = new PlayerHistoryStore(f.client, 'fixture', true);
+  const matches = [facts(1, 'winter', 8), facts(2, 'spring'), facts(3)];
+  await writer.beginGeneration(spec);
+  // Turning off new compact writes must leave started generations resumable.
+  const store = f.store;
+  await store.collectNext(spec, collector(matches));
+  const rows = (entityType: string) => [...f.items.values()].filter(item => item.entityType.S === entityType);
+  for (const row of rows('playerHistoryFact')) {
+    const { facts, collectionVersion } = JSON.parse(row.data.S!);
+    const guard = rows('playerHistoryFactIdentity').find(item => item.sk.S!.endsWith(`#GAME#${historyHash(facts.gameId)}`))!;
+    assert.deepEqual(JSON.parse(guard.data.S!), { version: 2, gameId: facts.gameId,
+      orderKey: row.sk.S!.split('#FACT#')[1], collectionVersion, factDigest: historyHash(row.data.S!) });
+  }
+  const stateKeys = () => rows('playerHistorySummary').map(row => row.sk.S).sort();
+  const [career] = stateKeys();
+  f.loseAckWhen(actions => actions.filter(action => action.Put?.Item?.entityType.S === 'playerHistorySummary').length === 2);
+  await assert.rejects(store.evaluateNext(spec), /lost transaction acknowledgement/);
+  assert.equal(stateKeys().length, 2);
+  f.loseAckWhen(null);
+  await store.evaluateNext(spec);
+  const finalKeys = stateKeys();
+  assert.equal(finalKeys.length, 3);
+  assert(finalKeys.includes(career));
+  await store.evaluateNext(spec); await store.evaluateNext(spec);
+  await store.markComplete(spec); await store.publish(spec);
+  assert.deepEqual(stateKeys(), finalKeys);
+  assert.equal((await store.getSummary('league', player, { scope: 'career', seasonId: null }))!.state.totals.goals, 10);
+  assert.equal((await store.getSummary('league', player, { scope: 'season', seasonId: 'winter' }))!.state.totals.played, 2);
 });

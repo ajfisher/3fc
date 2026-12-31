@@ -27,6 +27,8 @@ export function verifyHistorySnapshot(intent, snapshot) {
   assert(['true', 'false'].includes(intent.processingEnabled), 'Invalid processing switch');
   if (intent.incrementalEnabled !== undefined)
     assert(['true', 'false'].includes(intent.incrementalEnabled), 'Invalid incremental finish switch');
+  if (intent.compactRebuildsEnabled !== undefined)
+    assert(['true', 'false'].includes(intent.compactRebuildsEnabled), 'Invalid compact rebuild switch');
   assert(/^\d{12}$/.test(intent.accountId), 'Invalid AWS account');
   assert(nonempty(intent.region) && nonempty(intent.tableName), 'Missing deployment scope');
   assert.equal(intent.portraitBucket, `3fc-${intent.env}-portraits-${intent.accountId}`);
@@ -90,6 +92,7 @@ export function verifyHistorySnapshot(intent, snapshot) {
       assert.deepEqual(mapping.FilterCriteria?.Filters?.map(filter => JSON.parse(filter.Pattern)), historyFilters);
     } else {
       if (intent.incrementalEnabled !== undefined) assert.equal(f.incrementalEnabled, intent.incrementalEnabled);
+      if (intent.compactRebuildsEnabled !== undefined) assert.equal(f.compactRebuildsEnabled, intent.compactRebuildsEnabled);
       assert.equal(mapping.ScalingConfig?.MaximumConcurrency, 2);
       assert(!mapping.FilterCriteria?.Filters?.length, 'Worker queue messages must not be filtered away');
     }
@@ -130,8 +133,10 @@ export function readHistorySnapshot(intent) {
     const name = `3fc-${intent.env}-player-history-${kind}`;
     const incremental = kind === 'worker' && intent.incrementalEnabled !== undefined
       ? ',incrementalEnabled:Environment.Variables.HISTORY_INCREMENTAL_FINISH_ENABLED' : '';
+    const compact = kind === 'worker' && intent.compactRebuildsEnabled !== undefined
+      ? ',compactRebuildsEnabled:Environment.Variables.HISTORY_COMPACT_REBUILDS_ENABLED' : '';
     result.functions[kind] = read('lambda', 'get-function-configuration', '--function-name', name, '--query',
-      `{functionName:FunctionName,functionArn:FunctionArn,codeSha256:CodeSha256,revisionId:RevisionId,lastUpdateStatus:LastUpdateStatus,state:State,role:Role,handler:Handler,runtime:Runtime,architectures:Architectures,timeout:Timeout,memorySize:MemorySize,tableName:Environment.Variables.DYNAMODB_TABLE,queueUrl:Environment.Variables.HISTORY_QUEUE_URL,processingEnabled:Environment.Variables.HISTORY_PROCESSING_ENABLED,portraitBucket:Environment.Variables.PORTRAIT_BUCKET${incremental}}`);
+      `{functionName:FunctionName,functionArn:FunctionArn,codeSha256:CodeSha256,revisionId:RevisionId,lastUpdateStatus:LastUpdateStatus,state:State,role:Role,handler:Handler,runtime:Runtime,architectures:Architectures,timeout:Timeout,memorySize:MemorySize,tableName:Environment.Variables.DYNAMODB_TABLE,queueUrl:Environment.Variables.HISTORY_QUEUE_URL,processingEnabled:Environment.Variables.HISTORY_PROCESSING_ENABLED,portraitBucket:Environment.Variables.PORTRAIT_BUCKET${incremental}${compact}}`);
     result.concurrency[kind] = read('lambda', 'get-function-concurrency', '--function-name', name);
     result.mappings[kind] = read('lambda', 'list-event-source-mappings', '--function-name', name, '--query',
       'EventSourceMappings[].{UUID:UUID,FunctionArn:FunctionArn,State:State,EventSourceArn:EventSourceArn,BatchSize:BatchSize,MaximumBatchingWindowInSeconds:MaximumBatchingWindowInSeconds,FunctionResponseTypes:FunctionResponseTypes,StartingPosition:StartingPosition,ParallelizationFactor:ParallelizationFactor,BisectBatchOnFunctionError:BisectBatchOnFunctionError,MaximumRetryAttempts:MaximumRetryAttempts,MaximumRecordAgeInSeconds:MaximumRecordAgeInSeconds,DestinationConfig:DestinationConfig,FilterCriteria:FilterCriteria,ScalingConfig:ScalingConfig}');
@@ -152,6 +157,7 @@ function main() {
       deadQueueArn: required('HISTORY_DEAD_QUEUE_ARN'), dispatchDeadQueueArn: required('HISTORY_DISPATCH_DEAD_QUEUE_ARN'),
       portraitBucket: required('PORTRAIT_BUCKET'), processingEnabled: required('HISTORY_PROCESSING_ENABLED'),
       incrementalEnabled: process.env.HISTORY_INCREMENTAL_FINISH_ENABLED ?? 'false',
+      compactRebuildsEnabled: process.env.HISTORY_COMPACT_REBUILDS_ENABLED ?? 'false',
       roles: { dispatch: required('HISTORY_DISPATCH_ROLE_ARN'), worker: required('HISTORY_WORKER_ROLE_ARN') },
       packageHashes: { dispatch: createHash('sha256').update(readFileSync('.serverless/dispatch.zip')).digest('base64'),
         worker: createHash('sha256').update(readFileSync('.serverless/work.zip')).digest('base64') } };

@@ -355,7 +355,7 @@ queues a separate request for those rebuilds' outputs. Award requests use
 `PLAYER_HISTORY#RETIRED_OUTPUT_RETIREMENT` with independent progress. The
 production deploy preserves the worker's live incremental-finish setting and
 verifies it after deployment. The hourly production and six-hour QA schedules
-serve all four queues with a shared limit of eight due requests per invocation
+serve all five queues with a shared limit of eight due requests per invocation
 and at most 25 rows checked per output page.
 
 The result cleaner removes intermediate summary states, exact duplicate-game
@@ -397,3 +397,20 @@ every publication audit. A scope or evidence change requires a new review.
 Use `scripts/qa/player-history-result-retirement.mjs` with the same deployment
 and pipeline proof to verify the scheduled rule, shared historical ranges and
 bounded deletion across multiple invocations in QA.
+
+### Archived facts, summaries and compact rebuilds
+
+The hourly cleaner handles newly displaced facts and summaries through
+`PLAYER_HISTORY#ARCHIVE_RETIREMENT`. Check the matching duplicate-game guard
+for ordered facts and the live summary map for final summaries. Inherited
+summary keys also need evidence from their owner. Retain canonical game data,
+publication audits and records consulted by current publications and open work.
+Use a separate supervised dry run and explicit enrollment for historical rows.
+Keep any player-specific reconciliation holds out of that enrollment.
+
+`HISTORY_COMPACT_REBUILDS_ENABLED` applies when starting a full rebuild. QA
+enables it after compatible code is deployed. Production can enable it with
+the release environment variable of the same name after compatibility checks.
+To pause compact writes, deploy the compatible worker with the setting off.
+Let any compact generations finish or use the existing job replacement flow
+before rolling back to a worker from before the compact format.

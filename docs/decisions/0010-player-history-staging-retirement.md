@@ -47,8 +47,8 @@ a separate operational decision and fresh ownership checks.
 
 Keep cleanup markers while deployed collectors or delayed notifications can
 recreate an old generation. Age and TTL are insufficient to prove that a
-rebuild is closed. Archived results and evidence kept for previously awarded
-milestones follow the generation retention decision.
+rebuild is closed. Publication and milestone retention follow the generation
+retention decision.
 
 ## Superseded result cleanup
 
@@ -83,8 +83,8 @@ season ranges in turn. A full appearance is eligible only when the live
 projection contains the same key suffix and row type and the entire saved
 payload matches byte for byte. The deletion transaction checks both rows and
 the live publication. Missing or differing copies and season lookup rows that
-only store a season ID are retained. Published ordered match facts, final
-summaries, metadata and audits stay available.
+only store a season ID are retained. Ordered facts and final summaries follow
+the separate archive rules below. Metadata and audits stay available.
 
 ### Retired unpublished rebuild outputs
 
@@ -101,14 +101,27 @@ match facts, summaries, awards and career and season appearances. Metadata and
 the collection marker remain. The worker compares the evidence in the same
 transaction as deletion and checkpoint advancement.
 
+### Archived ordered facts and final summaries
+
+A full replacement queues ordered facts for the displaced projection and the
+final summary keys of the preceding publication. A normal append queues only
+the replaced career and affected season keys. Requests wait an hour in
+`PLAYER_HISTORY#ARCHIVE_RETIREMENT`. The worker verifies current source coverage,
+publication and rebuild evidence, and work references in each delete
+transaction. An ordered fact needs a detached projection and an absent matching
+duplicate-game guard. A final summary needs an exact saved key absent from the
+live summary map. For inherited keys, the worker also verifies their original
+owner and its audit and work references. Archived metadata records which final
+keys were retired and preserves the original map for older workers.
+
 ### Limits and rollout
 
 The worker shares its limit of eight due requests per invocation across all
-four queues. It reads at most 25 rows from one output range at a time and
+five queues. It reads at most 25 rows from one output range at a time and
 advances the request atomically with any deletions. Invalid evidence defers the
 request for review. All ranges in a request finish before the worker removes the
 request. The existing hourly production and six-hour QA schedules serve all
-four queues. Deployment does not scan or enroll old work. Any existing
+five queues. Deployment does not scan or enroll old work. Any existing
 result, award, appearance or unpublished output backlog with no queued request
 requires separately reviewed enrollment. An already queued job-replacement
 scratch request can enqueue its successor when scratch cleanup finishes on a
