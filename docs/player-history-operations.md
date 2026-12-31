@@ -344,22 +344,33 @@ environment. It only reads data. Keep pending jobs, unfinished comparisons and
 audit evidence protected. Approve any legacy enrollment separately after
 reviewing the current candidate counts.
 
-### Superseded result rows
+### Superseded result and retired rebuild rows
 
 A full replacement publication queues cleanup for its displaced projection
 under `PLAYER_HISTORY#OUTPUT_RETIREMENT`. When the previous publication had an
-appearance, it also queues `PLAYER_HISTORY#AWARD_RETIREMENT`. The production deploy
-preserves the worker's live incremental-finish setting and verifies it after deployment.
-The existing hourly production and six-hour QA schedules serve all three queues
-with a shared limit of eight due requests per invocation.
+appearance, it also queues award and detached appearance cleanup. Completed
+scratch cleanup for job-replaced, unpublished rebuilds with retired metadata
+queues a separate request for those rebuilds' outputs. Award requests use
+`PLAYER_HISTORY#AWARD_RETIREMENT`. The new request scopes use
+`PLAYER_HISTORY#RETIRED_OUTPUT_RETIREMENT` with independent progress. The
+production deploy preserves the worker's live incremental-finish setting and
+verifies it after deployment. The hourly production and six-hour QA schedules
+serve all four queues with a shared limit of eight due requests per invocation
+and at most 25 rows checked per output page.
 
 The result cleaner removes intermediate summary states, exact duplicate-game
 facts and awards in detached projections. The current publication and any
 projection it shares stay protected, including every career and season award
-tier and the exact saved summaries inherited from older seasons. The worker
-retains final summaries, appearances, ordered facts, metadata and publication
-audits. Missing or changed authority holds the work or forces a retry from
-the last committed checkpoint.
+tier and the exact saved summaries inherited from older seasons. Published
+ordered match facts, final summaries, metadata and publication audits remain
+available. A detached full match appearance is eligible when the current
+projection has an identical full appearance under the same key suffix. The
+worker retains different or missing copies and season links containing only a
+season ID. A retired unpublished rebuild can release its derived output after
+its scratch range empties and the worker confirms that no job, comparison,
+publication audit, live projection or live summary references it. Keep the
+retired metadata and collector closure marker. Missing or changed authority
+holds the work or forces a retry from the last committed checkpoint.
 
 The read-only December 2026 production review found 50,474 superseded award
 rows across 3,824 rebuilds. Each matched a live award on stable ID, scope, tier,
@@ -368,17 +379,20 @@ awards with that evidence. Corrections replay canonical match facts to revoke
 or reinstate awards. The retirement rule also applies when a correction changes
 a milestone, once the previous award range is detached.
 
-Prepare the old backlog separately. Inventory exact target generations with
-strong reads and compare them with the active publication's projection and
-saved summary keys. Check job and comparison references and verify the
-target's publication audit. Review the exact proposed deletions and before
-snapshots before explicitly enrolling a generation in the eligible retirement
-queue. Review the result and award backlogs separately. Start with a single
-small generation. Check each page's committed changes and the live results and
-audit records before advancing to the next generation. For award cleanup,
-compare the live paginated career and season unlocks, earned dates and
-qualifying games. Keep every publication audit needed by the cleanup. A scope
-or evidence change requires a new review.
+Inventory the existing backlogs with strong reads before reviewing exact
+target generations for enrollment. Review pending job-replacement scratch
+requests too, since the new worker can queue retired output cleanup when they
+finish. For a published target, check its audit and
+compare its scope with the active projection and saved summary keys. Compare
+full appearance payloads against the active projection. For a retired
+unpublished target, verify its retired metadata and closure marker, absence
+of a publication audit and an empty scratch range. Check job and comparison
+references in both cases. Review exact proposed deletions and before
+snapshots before explicitly enrolling a generation. Start with a single small
+generation. Check each page's committed changes and the live results and audit
+records before advancing to the next one. For award cleanup, compare live
+paginated career and season unlocks, earned dates and qualifying games. Keep
+every publication audit. A scope or evidence change requires a new review.
 
 Use `scripts/qa/player-history-result-retirement.mjs` with the same deployment
 and pipeline proof to verify the scheduled rule, shared historical ranges and

@@ -12,16 +12,18 @@ import {
 } from './player-history-retirement-policy.js';
 import {
   historyResultRetirementCursor, historyResultRetirementKeys, historyResultRetirementPrefix, historyResultRetirementPublication, historyResultRetirementTwin,
-  reviewHistoryResultRetirement, reviewHistoryResultRetirementRow,
+  reviewHistoryResultRetirement, reviewHistoryResultRetirementRow, reviewHistoryRetiredOutput,
   type HistoryResultRetirementEvidence, type HistoryResultRetirementFamily
 } from './player-history-result-retirement-policy.js';
 
 export const historyRetirementPartition = 'PLAYER_HISTORY#RETIREMENT';
 export const historyResultRetirementPartition = 'PLAYER_HISTORY#OUTPUT_RETIREMENT';
 export const historyAwardRetirementPartition = 'PLAYER_HISTORY#AWARD_RETIREMENT';
+export const historyRetiredOutputRetirementPartition = 'PLAYER_HISTORY#RETIRED_OUTPUT_RETIREMENT';
 const requestType = 'playerHistoryRetirement';
 const resultRequestType = 'playerHistoryResultRetirement';
 const awardRequestType = 'playerHistoryAwardRetirement';
+const retiredOutputRequestType = 'playerHistoryRetiredOutputRetirement';
 const deadline = 'DUE#';
 const hour = 60 * 60 * 1000;
 const queuePage = 8;
@@ -45,6 +47,10 @@ const resultRequestSchema = projectionRequest.extend({
 const awardRequestSchema = projectionRequest.extend({
   progress: z.strictObject({ family: z.literal('award'), after: z.string().min(1).max(1024).nullable() })
 });
+const retiredOutputRequestSchema = projectionRequest.extend({
+  progress: z.strictObject({ family: z.enum(['retired-output', 'career-appearance', 'season-appearance']),
+    after: z.string().min(1).max(1024).nullable() })
+});
 type ProjectionRequest = z.infer<typeof projectionRequest> & {
   progress: { family: HistoryResultRetirementFamily; after: string | null };
 };
@@ -60,10 +66,14 @@ const id = (key: HistoryItem) => JSON.stringify([key.pk?.S, key.sk?.S]);
 const body = (item: HistoryItem, key: HistoryItem, type: string) => historyBody(item, key.pk!.S!, key.sk!.S!, type);
 const requestItem = (request: Request) => historyRow(historyRetirementPartition, requestKey(request).sk!.S!, requestType, request);
 const projectionRequestItem = (request: ProjectionRequest) => {
-  const { dueAt, target } = request;
+  const { dueAt, target, progress } = request;
   const key = `${deadline}${dueAt}#${historyHash(target.leagueId, target.playerId, target.generation)}`;
-  return request.progress.family === 'award' ? historyRow(historyAwardRetirementPartition, key, awardRequestType, request)
-    : historyRow(historyResultRetirementPartition, key, resultRequestType, request);
+  switch (progress.family) {
+    case 'award': return historyRow(historyAwardRetirementPartition, key, awardRequestType, request);
+    case 'summary':
+    case 'duplicate-fact': return historyRow(historyResultRetirementPartition, key, resultRequestType, request);
+    default: return historyRow(historyRetiredOutputRetirementPartition, key, retiredOutputRequestType, request);
+  }
 };
 
 function check(tableName: string, snapshot: Snapshot) {
@@ -102,6 +112,14 @@ export function requestHistoryAwardRetirement(tableName: string, target: History
   return replace(tableName, absent(item), item);
 }
 
+/** Schedule only the outputs of a closed unpublished rebuild or a displaced appearance range. */
+export function requestHistoryRetiredOutputRetirement(tableName: string, target: HistoryRetirementTarget,
+  family: 'retired-output' | 'career-appearance', retiredAt: string): TransactWriteItem {
+  const request = retiredOutputRequestSchema.parse({ version: 1, target, dueAt: plus(retiredAt, hour), progress: { family, after: null } });
+  const item = projectionRequestItem(request);
+  return replace(tableName, absent(item), item);
+}
+
 function parseRequest(item: HistoryItem): Request {
   const value = requestSchema.parse(body(item, itemKey(item), requestType));
   if (item.pk!.S !== historyRetirementPartition || item.sk!.S !== requestKey(value).sk!.S)
@@ -109,11 +127,14 @@ function parseRequest(item: HistoryItem): Request {
   return value;
 }
 function projectionRequestType(partition: string) {
-  return partition === historyAwardRetirementPartition ? awardRequestType : resultRequestType;
+  if (partition === historyAwardRetirementPartition) return awardRequestType;
+  if (partition === historyRetiredOutputRetirementPartition) return retiredOutputRequestType;
+  return resultRequestType;
 }
 function parseProjectionRequest(item: HistoryItem): ProjectionRequest {
   const type = projectionRequestType(item.pk!.S!);
-  const schema = type === awardRequestType ? awardRequestSchema : resultRequestSchema;
+  const schema = type === retiredOutputRequestType ? retiredOutputRequestSchema
+    : type === awardRequestType ? awardRequestSchema : resultRequestSchema;
   const value = schema.parse(body(item, itemKey(item), type));
   const { family, after } = value.progress;
   if (id(item) !== id(projectionRequestItem(value)) || (after && !historyResultRetirementCursor(value.target, family, after)))
@@ -220,7 +241,9 @@ export class HistoryRetirementWorker {
       throw new CleanupEvidenceError('Unexpected row in the history cleanup range.');
     const controls = [assertSnapshot(this.tableName, marker), assertSnapshot(this.tableName, metadata)];
     if (!rows.length) {
-      await this.transaction([...controls, remove(this.tableName, saved)]);
+      const retiredOutputs = request.fence === 'retired' && request.reason === 'job-replaced'
+        ? [requestHistoryRetiredOutputRetirement(this.tableName, target, 'retired-output', now)] : [];
+      await this.transaction([...controls, remove(this.tableName, saved), ...retiredOutputs]);
       return { deleted: 0, completed: true };
     }
     await this.transaction([
@@ -250,10 +273,20 @@ export class HistoryRetirementWorker {
     const evidence = Object.fromEntries(Object.entries(keys).map(([name, key]) =>
       [name, snapshots.get(id(key))!.item])) as HistoryResultRetirementEvidence;
     if (pointer.data?.S !== evidence.publication?.data?.S) return this.conflict();
-    const review = reviewHistoryResultRetirement(target, evidence);
+    const retired = progress.family === 'retired-output';
+    const review = retired ? reviewHistoryRetiredOutput(target, evidence) : reviewHistoryResultRetirement(target, evidence);
     if (!review.eligible) throw new CleanupEvidenceError(review.reason);
 
     const prefix = historyResultRetirementPrefix(target, progress.family), pk = keys.metadata.pk!.S!;
+    if (retired) {
+      const scratch = await this.client.send(new QueryCommand({ TableName: this.tableName, ConsistentRead: true, Limit: 1,
+        KeyConditionExpression: 'pk = :pk AND begins_with(sk, :prefix)',
+        ExpressionAttributeValues: { ':pk': { S: pk }, ':prefix': { S: historyStagingPrefix(target.generation) } }
+      })) as QueryCommandOutput;
+      if (scratch.Count !== 0 || scratch.ScannedCount !== 0 || scratch.Items?.length ||
+          (scratch.LastEvaluatedKey && Object.keys(scratch.LastEvaluatedKey).length > 0))
+        throw new CleanupEvidenceError('Retired collector scratch is not empty.');
+    }
     const page = await this.client.send(new QueryCommand({ TableName: this.tableName, ConsistentRead: true, Limit: deletePage,
       KeyConditionExpression: 'pk = :pk AND begins_with(sk, :prefix)', ExpressionAttributeValues: { ':pk': { S: pk }, ':prefix': { S: prefix } },
       ...(progress.after ? { ExclusiveStartKey: historyKey(pk, progress.after) } : {})
@@ -267,7 +300,8 @@ export class HistoryRetirementWorker {
     const selected = rows.map(item => {
       if (!item.sk?.S || item.sk.S <= last) throw new CleanupEvidenceError('Result cleanup made no progress.');
       last = item.sk.S;
-      const row = reviewHistoryResultRetirementRow(item, target, progress.family, review.protectedSummaries, review.sourceRevision);
+      const row = reviewHistoryResultRetirementRow(item, target, progress.family, review.protectedSummaries,
+        review.sourceRevision, review.projectionGeneration);
       if (!row) throw new CleanupEvidenceError('Unexpected row in the result cleanup range.');
       return { item, row };
     });
@@ -275,17 +309,21 @@ export class HistoryRetirementWorker {
     const twins = twinKeys.length ? await this.snapshots(twinKeys) : null;
     const entries = selected.map(({ item, row }) => {
       const actions: TransactWriteItem[] = [];
-      if (row.kind !== 'keep') actions.push(remove(this.tableName, { key: itemKey(item), item }));
       if (row.kind === 'twin') {
         const twin = twins!.get(id(row.key))!;
-        if (!twin.item || !historyResultRetirementTwin(item, twin.item, row.key))
+        if (!twin.item || !historyResultRetirementTwin(item, twin.item, row.key)) {
+          if (progress.family === 'career-appearance' || progress.family === 'season-appearance')
+            return { after: item.sk!.S!, actions, deleted: 0 };
           throw new CleanupEvidenceError('Duplicate game fact differs from its retained match fact.');
+        }
         actions.push(assertSnapshot(this.tableName, twin));
       }
+      if (row.kind !== 'keep') actions.push(remove(this.tableName, { key: itemKey(item), item }));
       return { after: item.sk!.S!, actions, deleted: Number(row.kind !== 'keep') };
     });
     const controls = Array.from(snapshots.values(), snapshot => assertSnapshot(this.tableName, snapshot));
-    const nextFamily = progress.family === 'summary' ? { family: 'duplicate-fact', after: null } as const : null;
+    const nextFamily = progress.family === 'summary' ? { family: 'duplicate-fact', after: null } as const
+      : progress.family === 'career-appearance' ? { family: 'season-appearance', after: null } as const : null;
     for (let size = entries.length; size >= 0; size--) {
       const selectedEntries = entries.slice(0, size);
       const moreInFamily = continuation || size < entries.length;
@@ -346,7 +384,8 @@ export class HistoryRetirementWorker {
   async run(): Promise<HistoryCleanupResult> {
     const now = (this.clock.now?.() ?? new Date()).toISOString();
     const result = { inspected: 0, sealed: 0, deleted: 0, completed: 0, held: 0, conflicted: 0 };
-    const partitions = [historyRetirementPartition, historyResultRetirementPartition, historyAwardRetirementPartition];
+    const partitions = [historyRetirementPartition, historyResultRetirementPartition, historyAwardRetirementPartition,
+      historyRetiredOutputRetirementPartition];
     const pages = await Promise.all(partitions.map(partition => this.due(partition, now)));
     const rows = pages.flat().sort((left, right) => left.sk!.S! < right.sk!.S! ? -1 : left.sk!.S! > right.sk!.S! ? 1 : 0)
       .slice(0, queuePage);

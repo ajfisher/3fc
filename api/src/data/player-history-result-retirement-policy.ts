@@ -1,10 +1,11 @@
-import { ACHIEVEMENT_DEFINITIONS } from '@3fc/contracts';
+import { ACHIEVEMENT_DEFINITIONS, TEAM_IDS } from '@3fc/contracts';
 import { z } from 'zod';
 import { stableUnlockId } from '../achievements/evaluate.js';
-import { matchOrderKey } from '../achievements/facts.js';
+import { matchFactsSchema, matchOrderKey } from '../achievements/facts.js';
 import { historyBody, historyHash, historyKey, historyPartition, historySourceVersion, type HistoryItem } from './player-history-model.js';
 import {
-  historyRetirementKeys, reviewHistoryRetirement, type HistoryRetirementEvidence, type HistoryRetirementTarget
+  historyRetirementKeys, historyRetirementPhase, historyRetirementSeal, reviewHistoryRetirement,
+  type HistoryRetirementEvidence, type HistoryRetirementTarget
 } from './player-history-retirement-policy.js';
 
 const identifier = z.string().min(1).refine(value => Boolean(value.trim()));
@@ -15,17 +16,24 @@ const publication = scope.extend({
   generation: z.uuid(), projectionGeneration: z.uuid().optional(), calculatedAt: timestamp, sourceRevision: identifier,
   seasons: z.array(z.object({ seasonId: identifier })).max(256)
 });
+const generationSpec = z.object({ generation: z.uuid(), calculatedAt: timestamp, context: scope.extend({ sourceRevision: identifier }) });
 const metadata = z.object({
   phase: z.literal('published'), evaluationDone: z.literal(true), collected: count, evaluated: count,
-  spec: z.object({ generation: z.uuid(), calculatedAt: timestamp, context: scope.extend({ sourceRevision: identifier }) }),
+  spec: generationSpec,
   summaryKeys: z.record(z.string(), z.string())
 });
+const retiredMetadata = z.object({ phase: z.literal('retired'), spec: generationSpec });
 const source = z.object({ version: z.literal(historySourceVersion), leagueId: identifier, revision: identifier });
 const summary = z.object({ state: z.record(z.string(), z.unknown()) }).strict();
 const factGuard = z.object({
   facts: z.object({ gameId: identifier, leagueId: identifier, sourceRevision: identifier, kickoffAt: timestamp }),
   collectionVersion: count
 });
+const orderedFact = z.strictObject({ facts: matchFactsSchema, collectionVersion: count });
+const appearance = z.strictObject({ gameId: identifier, seasonId: identifier, kickoffAt: timestamp, finishedAt: timestamp,
+  teamId: z.enum(TEAM_IDS), outcome: z.enum(['win', 'draw', 'loss']), goals: count, assists: count, ownGoals: count,
+  scored: count, conceded: count });
+const seasonAppearance = z.strictObject({ seasonId: identifier });
 const earnedAt = z.iso.datetime({ precision: 3 });
 const awardFields = {
   id: z.string().regex(/^[a-f0-9]{64}$/),
@@ -39,16 +47,19 @@ const award = z.discriminatedUnion('scope', [
 ]);
 const summaryKey = /^GEN#[a-f0-9]{64}#STATE#([0-9]{16})#(CAREER|SEASON#[a-f0-9]{64})$/;
 const awardSuffix = /^(?:CAREER|SEASON#[a-f0-9]{64})#([^#]+)#[a-f0-9]{64}$/;
+const appearanceSuffix = /^(?:SEASON#([a-f0-9]{64})#)?MATCH#(.+)$/;
 const generationPrefix = (generation: string) => 'GEN#' + historyHash(generation) + '#';
 const sameScope = (first: z.infer<typeof scope>, second: z.infer<typeof scope>) =>
   first.leagueId === second.leagueId && first.playerId === second.playerId;
 
 export type HistoryResultRetirementEvidence = HistoryRetirementEvidence & { activeMetadata?: HistoryItem | null };
-export type HistoryResultRetirementFamily = 'summary' | 'duplicate-fact' | 'award';
+export type HistoryResultRetirementFamily =
+  'summary' | 'duplicate-fact' | 'award' | 'retired-output' | 'career-appearance' | 'season-appearance';
 const familyPrefixes: Record<HistoryResultRetirementFamily, string> = {
-  summary: 'STATE#', 'duplicate-fact': 'GAME#', award: 'AWARD#'
+  summary: 'STATE#', 'duplicate-fact': 'GAME#', award: 'AWARD#', 'retired-output': '',
+  'career-appearance': 'MATCH#', 'season-appearance': 'SEASON#'
 };
-type ResultRetirementReview = { eligible: true; protectedSummaries: ReadonlySet<string>; sourceRevision: string } |
+type ResultRetirementReview = { eligible: true; protectedSummaries: ReadonlySet<string>; sourceRevision: string; projectionGeneration: string } |
   { eligible: false; reason: string };
 type RowReview = { kind: 'keep' } | { kind: 'delete' } | { kind: 'twin'; key: HistoryItem };
 
@@ -111,9 +122,35 @@ export function reviewHistoryResultRetirement(target: HistoryRetirementTarget,
       ...savedSummaries(evidence.metadata, keys.metadata, archived),
       ...savedSummaries(evidence.activeMetadata, keys.activeMetadata!, active)
     ]);
-    return { eligible: true, protectedSummaries, sourceRevision: archived.sourceRevision };
+    return { eligible: true, protectedSummaries, sourceRevision: archived.sourceRevision,
+      projectionGeneration: active.projectionGeneration ?? active.generation };
   } catch {
     return { eligible: false, reason: 'invalid-result-evidence' };
+  }
+}
+
+export function reviewHistoryRetiredOutput(target: HistoryRetirementTarget,
+  evidence: HistoryResultRetirementEvidence): ResultRetirementReview {
+  const review = reviewHistoryRetirement(target, 'job-replaced', evidence);
+  if (!review.eligible) return review;
+  if (review.phase !== 'retired' || !evidence.metadata || !evidence.seal || evidence.generationAudit ||
+    !evidence.publication || !evidence.publicationAudit || !evidence.activeMetadata || !evidence.source)
+    return { eligible: false, reason: 'retired-output-evidence-missing' };
+  try {
+    const active = historyResultRetirementPublication(evidence.publication, target);
+    const projectionGeneration = active.projectionGeneration ?? active.generation;
+    if (target.generation === active.generation || target.generation === projectionGeneration)
+      return { eligible: false, reason: 'current-projection' };
+    const keys = historyResultRetirementKeys(target, active.generation);
+    const protectedSummaries = new Set(savedSummaries(evidence.activeMetadata, keys.activeMetadata!, active));
+    if ([...protectedSummaries].some(key => key.startsWith(generationPrefix(target.generation))))
+      return { eligible: false, reason: 'current-summary-reference' };
+    if (read(evidence.source, keys.source, 'playerHistorySource', source).leagueId !== target.leagueId)
+      return { eligible: false, reason: 'source-scope-mismatch' };
+    const archived = read(evidence.metadata, keys.metadata, 'playerHistoryGeneration', retiredMetadata);
+    return { eligible: true, protectedSummaries, sourceRevision: archived.spec.context.sourceRevision, projectionGeneration };
+  } catch {
+    return { eligible: false, reason: 'invalid-retired-output-evidence' };
   }
 }
 
@@ -127,8 +164,32 @@ export function historyResultRetirementCursor(target: HistoryRetirementTarget, f
   if (family === 'summary') return summaryKey.test(cursor);
   const suffix = cursor.slice(prefix.length);
   if (family === 'duplicate-fact') return /^[a-f0-9]{64}$/.test(suffix);
+  const generationSuffix = cursor.slice(generationPrefix(target.generation).length);
+  if (family === 'career-appearance' || family === 'season-appearance') return !!matchAppearanceKey(generationSuffix);
+  if (family === 'retired-output') {
+    if (generationSuffix === 'META' || generationSuffix === 'COLLECT_SEAL') return true;
+    if (generationSuffix.startsWith('FACT#')) return validMatchOrder(generationSuffix.slice('FACT#'.length));
+    if (generationSuffix.startsWith('GAME#')) return /^[a-f0-9]{64}$/.test(generationSuffix.slice('GAME#'.length));
+    if (generationSuffix.startsWith('STATE#')) return summaryKey.test(cursor);
+    if (generationSuffix.startsWith('AWARD#')) return validAwardSuffix(generationSuffix.slice('AWARD#'.length));
+    return !!matchAppearanceKey(generationSuffix);
+  }
+  return validAwardSuffix(suffix);
+}
+
+function validAwardSuffix(suffix: string): boolean {
   const match = awardSuffix.exec(suffix);
   return !!match && match[0] === suffix && earnedAt.safeParse(match[1]).success;
+}
+
+function validMatchOrder(order: string): boolean {
+  const [kickoff, hash, extra] = order.split('#');
+  return extra === undefined && hash?.length === 64 && /^[a-f0-9]{64}$/.test(hash) && earnedAt.safeParse(kickoff).success;
+}
+
+function matchAppearanceKey(suffix: string) {
+  const match = appearanceSuffix.exec(suffix);
+  return match && match[0] === suffix && validMatchOrder(match[2]!) ? match : null;
 }
 
 function hasEnvelope(item: HistoryItem, pk: string, sk: string, type: string): boolean {
@@ -136,12 +197,61 @@ function hasEnvelope(item: HistoryItem, pk: string, sk: string, type: string): b
     Object.keys(item).length === 4 && Object.values(item).every(value => Object.keys(value).length === 1);
 }
 
+function appearanceRow(row: HistoryItem, pk: string, generation: string): 'appearance' | 'link' | null {
+  const sk = row.sk!.S!, prefix = generationPrefix(generation);
+  const parts = matchAppearanceKey(sk.slice(prefix.length));
+  if (!parts) return null;
+  const [, seasonHash, order] = parts;
+  const key = historyKey(pk, sk);
+  if (hasEnvelope(row, pk, sk, 'playerHistoryAppearance')) {
+    const value = read(row, key, 'playerHistoryAppearance', appearance);
+    if (matchOrderKey(value) !== order || (seasonHash && historyHash(value.seasonId) !== seasonHash)) return null;
+    return 'appearance';
+  }
+  if (seasonHash && hasEnvelope(row, pk, sk, 'playerHistorySeasonAppearance')) {
+    const value = read(row, key, 'playerHistorySeasonAppearance', seasonAppearance);
+    if (historyHash(value.seasonId) === seasonHash) return 'link';
+  }
+  return null;
+}
+
 export function reviewHistoryResultRetirementRow(row: HistoryItem, target: HistoryRetirementTarget,
-  family: HistoryResultRetirementFamily, protectedSummaries: ReadonlySet<string>, sourceRevision?: string): RowReview | null {
+  family: HistoryResultRetirementFamily, protectedSummaries: ReadonlySet<string>, sourceRevision?: string,
+  projectionGeneration?: string): RowReview | null {
   const pk = historyPartition(target.leagueId, target.playerId);
   const prefix = historyResultRetirementPrefix(target, family), sk = row.sk?.S;
   if (!sk?.startsWith(prefix)) return null;
   try {
+    if (family === 'career-appearance' || family === 'season-appearance') {
+      const result = appearanceRow(row, pk, target.generation);
+      if (!result) return null;
+      // A season link contains no match payload. Its bytes alone do not prove
+      // that the linked appearance from another projection is the same.
+      if (result === 'link') return { kind: 'keep' };
+      if (!z.uuid().safeParse(projectionGeneration).success || projectionGeneration === target.generation) return null;
+      return { kind: 'twin', key: historyKey(pk, generationPrefix(projectionGeneration!) + sk.slice(generationPrefix(target.generation).length)) };
+    }
+    if (family === 'retired-output') {
+      const suffix = sk.slice(prefix.length);
+      if (suffix === 'META') return historyRetirementPhase(row, target) === 'retired' ? { kind: 'keep' } : null;
+      if (suffix === 'COLLECT_SEAL') {
+        historyRetirementSeal(row, target);
+        return { kind: 'keep' };
+      }
+      if (suffix.startsWith('FACT#')) {
+        if (!hasEnvelope(row, pk, sk, 'playerHistoryFact')) return null;
+        const { facts } = read(row, historyKey(pk, sk), 'playerHistoryFact', orderedFact);
+        return suffix === 'FACT#' + matchOrderKey(facts) && facts.leagueId === target.leagueId &&
+          (sourceRevision === undefined || facts.sourceRevision === sourceRevision) ? { kind: 'delete' } : null;
+      }
+      if (matchAppearanceKey(suffix))
+        return appearanceRow(row, pk, target.generation) ? { kind: 'delete' } : null;
+      const outputFamily = suffix.startsWith('STATE#') ? 'summary'
+        : suffix.startsWith('GAME#') ? 'duplicate-fact' : suffix.startsWith('AWARD#') ? 'award' : null;
+      if (!outputFamily) return null;
+      const output = reviewHistoryResultRetirementRow(row, target, outputFamily, protectedSummaries, sourceRevision);
+      return output?.kind === 'twin' ? { kind: 'delete' } : output;
+    }
     if (family === 'summary') {
       if (!summaryKey.test(sk) || !hasEnvelope(row, pk, sk, 'playerHistorySummary')) return null;
       read(row, historyKey(pk, sk), 'playerHistorySummary', summary);
@@ -166,5 +276,6 @@ export function reviewHistoryResultRetirementRow(row: HistoryItem, target: Histo
 }
 
 export function historyResultRetirementTwin(row: HistoryItem, twin: HistoryItem | null, key: HistoryItem): boolean {
-  return !!twin && hasEnvelope(twin, key.pk!.S!, key.sk!.S!, 'playerHistoryFact') && twin.data!.S === row.data?.S;
+  const type = row.entityType?.S === 'playerHistoryAppearance' ? 'playerHistoryAppearance' : 'playerHistoryFact';
+  return !!twin && hasEnvelope(twin, key.pk!.S!, key.sk!.S!, type) && twin.data!.S === row.data?.S;
 }

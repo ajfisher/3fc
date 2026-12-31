@@ -6,8 +6,11 @@ import { matchOrderKey, type MatchFacts } from '../achievements/facts.js';
 import { historyHash, historyKey, historyRow, PlayerHistoryError, type HistoryGeneration, type HistoryItem } from '../data/player-history-model.js';
 import { historyRetirementKeys, historyStagingPrefix, reviewHistoryRetirement,
   type HistoryRetirementEvidence, type HistoryRetirementReason } from '../data/player-history-retirement-policy.js';
-import { HistoryRetirementWorker, historyAwardRetirementPartition, historyResultRetirementPartition, historyRetirementPartition,
-  requestHistoryAwardRetirement, requestHistoryResultRetirement, requestHistoryRetirement } from '../data/player-history-retirement.js';
+import {
+  HistoryRetirementWorker, historyAwardRetirementPartition, historyResultRetirementPartition,
+  historyRetiredOutputRetirementPartition, historyRetirementPartition, requestHistoryAwardRetirement,
+  requestHistoryResultRetirement, requestHistoryRetiredOutputRetirement, requestHistoryRetirement
+} from '../data/player-history-retirement.js';
 import { historyStagingOpen } from '../data/player-history-staging.js';
 import { PlayerHistoryStore } from '../data/player-history-store.js';
 
@@ -202,6 +205,8 @@ test('retirement waits for the grace period, fences writes and resumes small bat
   assert.equal((await f.run(1000)).completed, 1);
   assert.equal(f.remaining(), 0);
   assert.equal(f.queued().length, 0);
+  assert(![...f.client.items.values()].some(row => row.pk!.S === historyRetiredOutputRetirementPartition),
+    'a legacy scratch request does not enrol the unpublished output backlog');
   assert(f.client.get(keys.seal));
   assert.equal(value(f.client.get(keys.metadata)!).phase, 'retired');
   assert.deepEqual(f.client.get(keys.publicationAudit!), legacyEvidence().publicationAudit);
@@ -337,45 +342,55 @@ function resultFixture() {
   const worker = new HistoryRetirementWorker(client, table, { now: () => time });
   const queued = () => [...client.items.values()].filter(row => row.pk!.S === historyResultRetirementPartition);
   const queuedAwards = () => [...client.items.values()].filter(row => row.pk!.S === historyAwardRetirementPartition);
+  const queuedRetiredOutputs = () => [...client.items.values()].filter(row => row.pk!.S === historyRetiredOutputRetirementPartition);
   const partition = () => [...client.items.values()].filter(row => row.pk!.S === outputPk)
     .sort((a,b) => Buffer.compare(Buffer.from(a.sk!.S!), Buffer.from(b.sk!.S!)));
+  async function prepare(rebuild: HistoryGeneration, matches: MatchFacts[]) {
+    client.put(currentSource(rebuild.context.sourceRevision));
+    let step = await store.beginGeneration(rebuild);
+    while (step.phase === 'collecting') step = await store.collectNext(rebuild, async ({ cursor, limit }) => {
+      const offset = cursor ? Number(cursor) : 0;
+      return { matches: matches.slice(offset, offset + limit),
+        cursor: offset + limit < matches.length ? String(offset + limit) : null };
+    });
+    for (let index = 0; index <= matches.length; index++) await store.evaluateNext(rebuild);
+    await store.markComplete(rebuild);
+  }
+  async function runQueueDue(tickets: HistoryItem[]) {
+    assert.equal(tickets.length, 1);
+    time = new Date(value(tickets[0]!).dueAt);
+    return worker.run();
+  }
   return {
-    client, store, partition, queued, queuedAwards,
+    client, store, partition, queued, queuedAwards, queuedRetiredOutputs, prepare,
     resultWorkOnly() {
-      for (const ticket of queuedAwards()) client.items.delete(itemId(ticket));
+      for (const ticket of [...queuedAwards(), ...queuedRetiredOutputs()]) client.items.delete(itemId(ticket));
     },
     awardWorkOnly() {
-      for (const ticket of queued()) client.items.delete(itemId(ticket));
+      for (const ticket of [...queued(), ...queuedRetiredOutputs()]) client.items.delete(itemId(ticket));
+    },
+    retiredOutputWorkOnly() {
+      for (const ticket of [...queued(), ...queuedAwards()]) client.items.delete(itemId(ticket));
     },
     async publish(rebuild: HistoryGeneration, matches: MatchFacts[]) {
-      client.put(currentSource(rebuild.context.sourceRevision));
-      let step = await store.beginGeneration(rebuild);
-      while (step.phase === 'collecting') step = await store.collectNext(rebuild, async ({ cursor, limit }) => {
-        const offset = cursor ? Number(cursor) : 0;
-        return { matches: matches.slice(offset, offset + limit),
-          cursor: offset + limit < matches.length ? String(offset + limit) : null };
-      });
-      for (let index = 0; index <= matches.length; index++) await store.evaluateNext(rebuild);
-      await store.markComplete(rebuild);
+      await prepare(rebuild, matches);
       return store.publish(rebuild, at);
     },
     run: (date: string) => { time = new Date(date); return worker.run(); },
-    runDue() {
-      assert.equal(queued().length, 1);
-      time = new Date(value(queued()[0]!).dueAt);
-      return worker.run();
-    },
+    runDue: () => runQueueDue(queued()),
     async enqueue() {
       await client.send(new TransactWriteItemsCommand({ TransactItems: [requestHistoryResultRetirement(table, target, at)] }));
     },
     async enqueueAward() {
       await client.send(new TransactWriteItemsCommand({ TransactItems: [requestHistoryAwardRetirement(table, target, at)] }));
     },
-    runAwardDue() {
-      assert.equal(queuedAwards().length, 1);
-      time = new Date(value(queuedAwards()[0]!).dueAt);
-      return worker.run();
-    }
+    runAwardDue: () => runQueueDue(queuedAwards()),
+    async enqueueRetiredOutput(family: 'retired-output' | 'career-appearance') {
+      await client.send(new TransactWriteItemsCommand({
+        TransactItems: [requestHistoryRetiredOutputRetirement(table, target, family, at)]
+      }));
+    },
+    runRetiredOutputDue: () => runQueueDue(queuedRetiredOutputs())
   };
 }
 
@@ -610,4 +625,129 @@ test('award retirement holds a whole page when a stored milestone disagrees with
   assert.equal((await f.runAwardDue()).held, 1);
   assert.deepEqual(f.partition(), before);
   assert.equal(f.queuedAwards().length, 1);
+});
+
+test('appearance cleanup retires exact detached copies in small batches and checks the live twin on commit', async () => {
+  const f = resultFixture();
+  const earlier = Array.from({ length: 30 }, (_, index) => resultFacts(index + 1, 'old'));
+  await f.publish(spec, earlier);
+  await f.publish(resultSpec(newer, 'new'), Array.from({ length: 29 }, (_, index) =>
+    resultFacts(index + 1, 'new', index === 28 ? 1 : 0)));
+  assert.equal(f.queuedRetiredOutputs().length, 1);
+  assert.deepEqual(value(f.queuedRetiredOutputs()[0]!).target, target);
+  assert.deepEqual(value(f.queuedRetiredOutputs()[0]!).progress, { family: 'career-appearance', after: null });
+  f.retiredOutputWorkOnly();
+
+  const before = f.partition(), published = await liveResult(f.store);
+  const duplicateGames = new Set(earlier.slice(0, 28).map(match => match.gameId));
+  const expected = before.filter(row => row.sk!.S!.startsWith(targetOutputPrefix) &&
+    row.entityType!.S === 'playerHistoryAppearance' && duplicateGames.has(value(row).gameId));
+  assert.equal(expected.length, 56);
+  const removedKeys = new Set(expected.map(itemId));
+  const liveKey = historyKey(outputPk, `GEN#${historyHash(newer)}#MATCH#${matchOrderKey(earlier[0]!)}`);
+  const preservedTwin = f.client.get(liveKey)!;
+  const changedTwin = fromKey(liveKey, 'playerHistoryAppearance', { ...value(preservedTwin), goals: 8 });
+
+  f.client.beforeNextWrite = () => f.client.put(changedTwin);
+  const racing = await f.runRetiredOutputDue();
+  assert.equal(racing.conflicted, 1);
+  assert.equal(racing.deleted, 0);
+  assert.deepEqual(f.partition(), before.map(row => itemId(row) === itemId(liveKey) ? changedTwin : row));
+  f.client.put(preservedTwin);
+
+  f.client.loseNextAck = true;
+  await assert.rejects(f.runRetiredOutputDue(), /lost acknowledgement/);
+  assert.equal(f.partition().length, before.length - 25);
+  for (let call = 0; call < 8 && f.queuedRetiredOutputs().length; call++) {
+    const result = await f.runRetiredOutputDue();
+    assert(result.deleted <= 25);
+    assert.equal(result.held, 0);
+  }
+  assert.deepEqual(f.queuedRetiredOutputs(), []);
+  assert.deepEqual(f.partition(), before.filter(row => !removedKeys.has(itemId(row))),
+    'changed and missing twins, ordered facts, final summaries and publication proofs survive');
+  assert.deepEqual(await liveResult(f.store), published);
+});
+
+test('appearance cleanup holds a still-shared live projection after an incremental finish', async () => {
+  const f = resultFixture();
+  const prior = await f.publish(spec, [resultFacts(1, 'old')]);
+  f.client.put(currentSource('append'));
+  assert(await f.store.appendFinishedGame({ context: resultSpec(newer, 'append').context, predecessor: prior,
+    calculatedAt: at, facts: resultFacts(2, 'append'), actions: [] }));
+  assert.deepEqual(f.queuedRetiredOutputs(), []);
+
+  await f.enqueueRetiredOutput('career-appearance');
+  const before = f.partition(), published = await liveResult(f.store);
+  const result = await f.runRetiredOutputDue();
+  assert.equal(result.held, 1);
+  assert.equal(result.deleted, 0);
+  assert.deepEqual(f.partition(), before);
+  assert.deepEqual(await liveResult(f.store), published);
+});
+
+test('a displaced unpublished rebuild queues output cleanup after scratch completion and keeps its fence', async () => {
+  const f = resultFixture();
+  await f.publish(resultSpec(newer, 'new'), [resultFacts(1, 'new', 1)]);
+  await f.prepare(spec, Array.from({ length: 10 }, (_, index) => resultFacts(index + 1, 'old', 3)));
+  f.client.put(currentSource());
+  f.client.put(staging(0));
+  await f.client.send(new TransactWriteItemsCommand({ TransactItems: [requestHistoryRetirement(table, target, 'job-replaced', at)] }));
+  const published = await liveResult(f.store);
+  const first = await f.run('2026-12-15T01:00:00.000Z');
+  assert.equal(first.sealed, 1);
+  assert.deepEqual(f.queuedRetiredOutputs(), []);
+  assert.equal((await f.run('2026-12-15T01:00:01.000Z')).deleted, 1);
+  assert.deepEqual(f.queuedRetiredOutputs(), []);
+  assert.equal((await f.run('2026-12-15T01:00:02.000Z')).completed, 1);
+  assert.equal(f.queuedRetiredOutputs().length, 1);
+  assert.deepEqual(value(f.queuedRetiredOutputs()[0]!).target, target);
+  assert.deepEqual(value(f.queuedRetiredOutputs()[0]!).progress, { family: 'retired-output', after: null });
+
+  const before = f.partition();
+  const removable = before.filter(row => row.sk!.S!.startsWith(targetOutputPrefix) &&
+    itemId(row) !== itemId(keys.metadata) && itemId(row) !== itemId(keys.seal));
+  assert(removable.length > 25);
+  assert.deepEqual(new Set(removable.map(row => row.entityType!.S)), new Set([
+    'playerHistoryFact', 'playerHistoryFactIdentity', 'playerHistorySummary', 'playerHistoryAward', 'playerHistoryAppearance'
+  ]));
+  const removedKeys = new Set(removable.map(itemId));
+  for (let call = 0; call < 10 && f.queuedRetiredOutputs().length; call++) {
+    const result = await f.runRetiredOutputDue();
+    assert(result.deleted <= 25);
+    assert.equal(result.held, 0);
+  }
+  assert.deepEqual(f.queuedRetiredOutputs(), []);
+  assert.deepEqual(f.partition(), before.filter(row => !removedKeys.has(itemId(row))));
+  assert.equal(value(f.client.get(keys.metadata)!).phase, 'retired');
+  assert(f.client.get(keys.seal));
+  assert.equal(f.client.get(keys.generationAudit), undefined);
+  assert.deepEqual(await liveResult(f.store), published);
+  await assert.rejects(f.store.beginGeneration(spec), error => error instanceof PlayerHistoryError && error.code === 'history_changed');
+});
+
+test('retired output cleanup holds the whole page for references, remaining scratch or malformed output', async () => {
+  const scenarios = [
+    { item: job('pending'), reason: 'pending job' },
+    { item: compare(null), reason: 'pending comparison' },
+    { item: staging(0), reason: 'collector scratch' },
+    { item: auditOutsideStaging, reason: 'malformed award' }
+  ];
+  for (const { item, reason } of scenarios) {
+    const f = resultFixture();
+    await f.publish(resultSpec(newer, 'new'), [resultFacts(1, 'new', 1)]);
+    await f.prepare(spec, [resultFacts(1, 'old', 1)]);
+    f.client.put(currentSource());
+    const metadata = f.client.get(keys.metadata)!;
+    f.client.put(fromKey(keys.metadata, 'playerHistoryGeneration', { ...value(metadata), phase: 'retired', retiredAt: at }));
+    f.client.put(fromKey(keys.seal, 'playerHistoryStagingSeal', { ...target, version: 1, sealedAt: at }));
+    f.client.put(item);
+    const before = f.partition();
+    await f.enqueueRetiredOutput('retired-output');
+    const result = await f.runRetiredOutputDue();
+    assert.equal(result.held, 1, reason);
+    assert.equal(result.deleted, 0, reason);
+    assert.deepEqual(f.partition(), before, reason);
+    assert.deepEqual(f.client.get(item), item, reason);
+  }
 });

@@ -8,7 +8,7 @@ import { PlayerHistoryError, historyBody, historyHash, historyKey, historyPartit
   type HistoryAward, type HistoryClient, type HistoryContext, type HistoryGeneration, type HistoryItem,
   type HistoryPage, type HistoryPublication, type HistorySummary } from './player-history-model.js';
 import { historyStagingOpen } from './player-history-staging.js';
-import { requestHistoryAwardRetirement, requestHistoryResultRetirement } from './player-history-retirement.js';
+import { requestHistoryAwardRetirement, requestHistoryResultRetirement, requestHistoryRetiredOutputRetirement } from './player-history-retirement.js';
 import { historyRetirementTargetSchema } from './player-history-retirement-policy.js';
 
 /** This callback is constructed by the worker from the authoritative source adapter.
@@ -284,7 +284,8 @@ export class PlayerHistoryStore {
     const retirement: TransactWriteItem[] = [];
     if (displaced.success && previous?.leagueId === publication.leagueId && previous.playerId === publication.playerId) {
       retirement.push(requestHistoryResultRetirement(this.tableName, displaced.data, publishedAt));
-      if (previous.latest) retirement.push(requestHistoryAwardRetirement(this.tableName, displaced.data, publishedAt));
+      if (previous.latest) retirement.push(requestHistoryAwardRetirement(this.tableName, displaced.data, publishedAt),
+        requestHistoryRetiredOutputRetirement(this.tableName, displaced.data, 'career-appearance', publishedAt));
     }
     await this.advance(snapshot, { ...current, phase: 'published' }, [...spec.context.checks,
       { Put: { TableName: this.tableName, Item,

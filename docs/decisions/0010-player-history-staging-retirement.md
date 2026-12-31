@@ -25,8 +25,8 @@ row types under that player's exact generation prefix. The worker checks the
 marker and terminal metadata and compares each row in the same transaction as
 its deletion. It moves the request to its next due time in that transaction.
 An empty strong query completes the request. Duplicate invocations and lost
-acknowledgements converge from the saved state. Each invocation reads at most
-eight requests and deletes at most 25 rows per request. Held work is deferred so
+acknowledgements converge from the saved state. Each invocation processes at
+most eight requests and deletes at most 25 rows per request. Held work is deferred so
 it does not prevent other requests progressing. Malformed work is held for
 inspection.
 
@@ -53,14 +53,16 @@ milestones follow the generation retention decision.
 ## Superseded result cleanup
 
 A full publication queues result cleanup for the displaced projection in its
-publication transaction. It also queues award cleanup when the previous
-publication had an appearance. When the previous publication shares a projection
-with an earlier generation, queue that earlier generation. Incremental appends
-keep the projection live. The application table stores result requests under
-`PLAYER_HISTORY#OUTPUT_RETIREMENT` and award requests under
-`PLAYER_HISTORY#AWARD_RETIREMENT`. In-flight result requests finish their
-original ranges. A rollback to a cleaner that predates award retirement leaves
-award requests waiting for a compatible worker.
+publication transaction. It also queues award and detached appearance cleanup
+when the previous publication had an appearance. When the previous publication
+shares a projection with an earlier generation, queue that earlier generation.
+Incremental appends keep the projection live. The application table stores
+result requests under `PLAYER_HISTORY#OUTPUT_RETIREMENT`, award requests under
+`PLAYER_HISTORY#AWARD_RETIREMENT`, and detached appearance and retired
+unpublished output requests under `PLAYER_HISTORY#RETIRED_OUTPUT_RETIREMENT`.
+Each request has its own scope and progress. Existing result and award requests
+finish their original ranges. An older compatible cleaner leaves requests from
+newer queues waiting for a worker that understands them.
 
 Result and award requests wait an hour. Before each page, verify the active
 publication, both metadata and audit pairs, and the relevant job and comparison
@@ -73,13 +75,44 @@ than that generation. Keep the live award range, publication audits and needed
 metadata. The current publication and source remain part of the transaction
 checks.
 
-The worker shares its limit of eight due requests per invocation across the
-scratch, result and award queues. It reads at most 25 rows from one range at a
-time and advances the request atomically with any deletions. Invalid evidence
-defers the request for review. All ranges in a request finish before the worker
-removes the request. The existing hourly production and six-hour QA schedules
-serve all three queues. The production award backlog requires a separate
-reviewed enrollment.
+### Detached match appearances
+
+An appearance request waits an hour. The worker uses the same publication,
+job, comparison and source checks as result cleanup. It checks the career and
+season ranges in turn. A full appearance is eligible only when the live
+projection contains the same key suffix and row type and the entire saved
+payload matches byte for byte. The deletion transaction checks both rows and
+the live publication. Missing or differing copies and season lookup rows that
+only store a season ID are retained. Published ordered match facts, final
+summaries, metadata and audits stay available.
+
+### Retired unpublished rebuild outputs
+
+When collection scratch cleanup finishes for a job-replaced rebuild with
+retired metadata, it atomically queues a separate request due after one hour.
+The worker checks that the collection marker and retired metadata are valid,
+the scratch range is empty, and the target has no publication audit or job or
+comparison reference. It requires valid current publication, audit, metadata
+and source records. The target cannot be the current publication or shared
+projection or hold any summary referenced by the current publication. Before
+deleting it validates the exact key, row type and contents of each supported
+derived row in that generation. Supported rows include ordered and duplicate
+match facts, summaries, awards and career and season appearances. Metadata and
+the collection marker remain. The worker compares the evidence in the same
+transaction as deletion and checkpoint advancement.
+
+### Limits and rollout
+
+The worker shares its limit of eight due requests per invocation across all
+four queues. It reads at most 25 rows from one output range at a time and
+advances the request atomically with any deletions. Invalid evidence defers the
+request for review. All ranges in a request finish before the worker removes the
+request. The existing hourly production and six-hour QA schedules serve all
+four queues. Deployment does not scan or enroll old work. Any existing
+result, award, appearance or unpublished output backlog with no queued request
+requires separately reviewed enrollment. An already queued job-replacement
+scratch request can enqueue its successor when scratch cleanup finishes on a
+new worker.
 
 Rollback disables the scheduled cleanup and keeps its checkpoints and
 markers. A rollback must retain the collector marker check and the metadata
