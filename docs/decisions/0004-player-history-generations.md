@@ -44,11 +44,22 @@ A complete replacement can retire intermediate summary states and redundant
 duplicate-game facts from the displaced projection. It can also retire awards
 after the grace period once the award range serves no live publication and no
 job or comparison holds the generation. Keep every final career and season
-summary, each ordered match fact, each appearance, generation metadata, and
-append-only publication audits. Intermediate states never enter the final summary map
-inherited by subsequent appends. The cleanup worker checks the archived and
-active publications' saved summary keys. It keeps duplicate-game facts whenever
-their exact ordered facts are unavailable or differ.
+summary and ordered match fact from published generations, generation metadata,
+and append-only publication audits. Intermediate states never enter the final
+summary map inherited by subsequent appends. The cleanup worker checks the
+archived and active publications' saved summary keys. It keeps duplicate-game
+facts whenever their exact ordered facts are unavailable or differ.
+
+A detached projection's full match appearance can be removed when an appearance
+at the same career or season key in the live projection has the identical
+stored payload. Missing or differing copies are kept. A season lookup that
+contains only the season ID stays in the detached projection because its payload
+does not establish match equality. Retired unpublished rebuilds can release
+all supported derived output once collection is closed, scratch is empty, and
+the live publication, summaries, jobs, comparisons and audits do not reference
+the rebuild. Keep its metadata and collection closure marker. The
+[retirement decision](0010-player-history-staging-retirement.md) defines the
+worker checks.
 
 An ordinary finish can append one match when the preceding source revision is
 covered and the player's current accumulators precede the incoming match. An
