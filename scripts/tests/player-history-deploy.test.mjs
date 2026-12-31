@@ -62,6 +62,16 @@ test('history deployment verifies both packages, explicit processing state and p
   }
 });
 
+test('the captured deployment rejects a reset incremental finish setting', () => {
+  const manifest = fixture('true');
+  manifest.incrementalEnabled = 'true';
+  manifest.snapshot.functions.worker.incrementalEnabled = 'true';
+  verifyHistoryManifest(manifest, structuredClone(manifest.snapshot), 'qa', manifest.gitCommit);
+  const live = structuredClone(manifest.snapshot);
+  live.functions.worker.incrementalEnabled = 'false';
+  assert.throws(() => verifyHistoryManifest(manifest, live, 'qa', manifest.gitCommit));
+});
+
 test('missing or changed live function evidence cannot pass, including a second accepted package', () => {
   const manifest = fixture();
   for (const kind of ['dispatch', 'worker']) {

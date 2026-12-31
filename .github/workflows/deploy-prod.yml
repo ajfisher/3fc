@@ -88,10 +88,30 @@ jobs:
       # Infrastructure is provisioned separately from the reviewed local Terraform plan.
       # Install and verify compatible consumers before the API can emit new work types.
       # Older stream filters can permanently skip new records, even if they are updated later.
+      - name: Read the production incremental finish setting
+        id: incremental-history
+        run: |
+          errors="$RUNNER_TEMP/incremental-history-lookup.log"
+          if setting="$(aws lambda get-function-configuration --function-name 3fc-prod-player-history-worker \
+            --query 'Environment.Variables.HISTORY_INCREMENTAL_FINISH_ENABLED' --output text 2>"$errors")"; then
+            case "$setting" in
+              true|false) ;;
+              None) setting=false ;;
+              *) echo 'Invalid production incremental finish setting.' >&2; exit 1 ;;
+            esac
+          elif grep -q 'ResourceNotFoundException' "$errors"; then
+            setting=false
+          else
+            cat "$errors" >&2
+            exit 1
+          fi
+          printf 'enabled=%s\n' "$setting" >> "$GITHUB_OUTPUT"
+
       - name: Deploy player history to prod
         env:
           SERVERLESS_ACCESS_KEY: ${{ secrets.SERVERLESS_ACCESS_KEY }}
           HISTORY_PROCESSING_ENABLED: ${{ vars.HISTORY_PROCESSING_ENABLED || 'false' }}
+          HISTORY_INCREMENTAL_FINISH_ENABLED: ${{ steps.incremental-history.outputs.enabled }}
         run: make deploy ENV=prod SERVICE=player-history
 
       - name: Deploy API core service to production

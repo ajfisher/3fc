@@ -60,7 +60,7 @@ export function verifyCleanupSnapshot(intent, snapshot, env = intent.env, head =
   assert.deepEqual(permission.Condition, { ArnLike: { 'AWS:SourceArn': rule.Arn } });
 }
 
-function readSnapshot(intent) {
+export function readCleanupSnapshot(intent) {
   const read = (...args) => {
     const profile = process.env.AWS_PROFILE;
     return JSON.parse(execFileSync('aws', [...args, ...(profile ? ['--profile', profile] : []),
@@ -95,7 +95,7 @@ function main([env, head, mode, ...extra]) {
   } : JSON.parse(readFileSync(file, 'utf8'));
   verifyIntent(intent, env, head);
   if (mode !== '--capture') verifyCleanupSnapshot(intent, intent.snapshot, env, head);
-  const snapshot = readSnapshot(intent);
+  const snapshot = readCleanupSnapshot(intent);
   verifyCleanupSnapshot(intent, snapshot, env, head);
   if (mode === '--capture') {
     mkdirSync(directory, { recursive: true });

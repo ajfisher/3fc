@@ -47,8 +47,29 @@ a separate operational decision and fresh ownership checks.
 
 Keep cleanup markers while deployed collectors or delayed notifications can
 recreate an old generation. Age and TTL are insufficient to prove that a
-rebuild is closed. This does not change retention of archived results or the
-evidence kept for previously awarded milestones.
+rebuild is closed. Archived results and evidence kept for previously awarded
+milestones follow the generation retention decision.
+
+## Superseded result cleanup
+
+A full publication queues the displaced projection in its publication
+transaction. When the previous publication shares a projection with an earlier
+generation, queue that earlier generation. Incremental appends keep the
+projection live. The separate `PLAYER_HISTORY#OUTPUT_RETIREMENT` partition
+lets older cleanup workers continue to process scratch during rollout.
+
+Each result request waits an hour. Before each page, verify the active
+publication, both metadata and audit pairs, and the relevant job and comparison
+records. Hold a generation that serves the live projection. Exclude final
+summary keys from both publications. To delete a duplicate game fact, check
+the content and exact key of the retained ordered fact in the same transaction.
+The current publication and source remain part of the transaction checks.
+
+The worker shares its limit of eight due requests per invocation across both
+queues. It reads at most 25 rows from one result range at a time and advances
+the request atomically with any deletions. Invalid evidence defers the request
+for review. Both ranges finish before the queue request is removed. Older
+superseded generations enter cleanup through separately reviewed supervision.
 
 Rollback disables the scheduled cleanup and keeps its checkpoints and
 markers. A rollback must retain the collector marker check and the metadata
