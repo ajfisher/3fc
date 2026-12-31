@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { GetItemCommand, QueryCommand, TransactGetItemsCommand, TransactWriteItemsCommand,
   type TransactWriteItem } from '@aws-sdk/client-dynamodb';
+import { matchOrderKey, type MatchFacts } from '../achievements/facts.js';
 import { historyHash, historyKey, historyRow, PlayerHistoryError, type HistoryGeneration, type HistoryItem } from '../data/player-history-model.js';
 import { historyRetirementKeys, historyStagingPrefix, reviewHistoryRetirement,
   type HistoryRetirementEvidence, type HistoryRetirementReason } from '../data/player-history-retirement-policy.js';
-import { HistoryRetirementWorker, historyRetirementPartition, requestHistoryRetirement } from '../data/player-history-retirement.js';
+import { HistoryRetirementWorker, historyResultRetirementPartition, historyRetirementPartition, requestHistoryResultRetirement,
+  requestHistoryRetirement } from '../data/player-history-retirement.js';
 import { historyStagingOpen } from '../data/player-history-staging.js';
 import { PlayerHistoryStore } from '../data/player-history-store.js';
 
@@ -21,6 +23,7 @@ const value = (row: HistoryItem) => JSON.parse(row.data!.S!);
 class MemoryClient {
   readonly items = new Map<string, HistoryItem>();
   readonly queries: QueryCommand['input'][] = [];
+  readonly writes: TransactWriteItem[][] = [];
   beforeNextWrite: (() => void) | undefined;
   loseNextAck = false;
 
@@ -47,12 +50,13 @@ class MemoryClient {
       assert.equal(input.IndexName, undefined);
       assert.equal(input.FilterExpression, undefined);
       const values = input.ExpressionAttributeValues!, pk = values[':pk'].S!;
+      const after = input.ExclusiveStartKey?.sk.S, forward = input.ScanIndexForward !== false;
       const rows = [...this.items.values()].filter(item => {
         const sk = item.sk!.S!;
-        return item.pk!.S === pk && (values[':prefix']
+        return item.pk!.S === pk && (!after || (forward ? sk > after : sk < after)) && (values[':prefix']
           ? sk.startsWith(values[':prefix'].S!)
           : sk >= values[':from'].S! && sk <= values[':until'].S!);
-      }).sort((a, b) => Buffer.compare(Buffer.from(a.sk!.S!), Buffer.from(b.sk!.S!)));
+      }).sort((a, b) => Buffer.compare(Buffer.from(a.sk!.S!), Buffer.from(b.sk!.S!)) * (forward ? 1 : -1));
       const items = rows.slice(0, input.Limit);
       return { Items: structuredClone(items), Count: items.length, ScannedCount: items.length,
         ...(rows.length > items.length ? { LastEvaluatedKey: historyKey(pk, items.at(-1)!.sk!.S!) } : {}) };
@@ -62,6 +66,7 @@ class MemoryClient {
     this.beforeNextWrite = undefined;
     first?.();
     const actions = command.input.TransactItems!;
+    this.writes.push(structuredClone(actions));
     const review = actions.map(action => {
       const op = action.Put ?? action.Delete ?? action.ConditionCheck!;
       assert.equal(op.TableName, table);
@@ -72,6 +77,8 @@ class MemoryClient {
         case 'attribute_not_exists(pk)':
         case 'attribute_not_exists(pk) AND attribute_not_exists(sk)':
           valid = !existing; break;
+        case 'attribute_not_exists(pk) OR #data = :same':
+          valid = !existing || existing.data?.S === op.ExpressionAttributeValues![':same'].S; break;
         case '#data = :data AND #type = :type':
           valid = existing?.data?.S === op.ExpressionAttributeValues![':data'].S &&
             existing?.entityType?.S === op.ExpressionAttributeValues![':type'].S; break;
@@ -99,7 +106,7 @@ class MemoryClient {
   }
 }
 
-const currentSource = (revision = 'new') => fromKey(keys.source, 'playerHistorySource', { leagueId: target.leagueId, revision });
+const currentSource = (revision = 'new') => fromKey(keys.source, 'playerHistorySource', { version: 1, leagueId: target.leagueId, revision });
 const publication = (generation = newer, sourceRevision = 'new') => ({
   leagueId: target.leagueId, playerId: target.playerId, generation, sourceRevision, calculatedAt: at
 });
@@ -299,4 +306,194 @@ test('a malformed due ticket does not block a valid retirement behind it', async
   assert.equal(f.client.get(malformed), undefined);
   assert(f.queued().some(row => row.sk!.S!.startsWith('HOLD#') && row.data!.S === malformed.data!.S));
   assert.equal((await f.run(1000)).deleted, 1);
+});
+
+const replacement = '00000000-0000-4000-8000-000000000003';
+const outputPk = keys.metadata.pk!.S!;
+const targetOutputPrefix = `GEN#${historyHash(target.generation)}#`;
+
+function resultSpec(generation: string, revision: string): HistoryGeneration {
+  return { ...spec, generation, context: { ...spec.context, sourceRevision: revision, checks: [{ ConditionCheck: {
+    ...spec.context.checks[0]!.ConditionCheck!,
+    ExpressionAttributeValues: { ':expected': currentSource(revision).data }
+  } }] } };
+}
+
+function resultFacts(index: number, sourceRevision: string): MatchFacts {
+  const day = `2026-11-${String(index).padStart(2, '0')}`;
+  return { gameId: `game-${index}`, leagueId: target.leagueId, seasonId: index % 2 ? 'winter' : 'spring',
+    sourceRevision, kickoffAt: `${day}T10:00:00.000Z`, finishedAt: `${day}T11:10:00.000Z`,
+    thirdLengthMinutes: 20, thirdEndsSeconds: [1200, 1200, 1200],
+    roster: [{ playerId: target.playerId, teamId: 'red' }], goals: [] };
+}
+
+function resultFixture() {
+  const client = new MemoryClient(), store = new PlayerHistoryStore(client, table);
+  let time = new Date(at);
+  const worker = new HistoryRetirementWorker(client, table, { now: () => time });
+  const queued = () => [...client.items.values()].filter(row => row.pk!.S === historyResultRetirementPartition);
+  const partition = () => [...client.items.values()].filter(row => row.pk!.S === outputPk)
+    .sort((a,b) => Buffer.compare(Buffer.from(a.sk!.S!), Buffer.from(b.sk!.S!)));
+  return {
+    client, store, partition, queued,
+    async publish(rebuild: HistoryGeneration, matches: MatchFacts[]) {
+      client.put(currentSource(rebuild.context.sourceRevision));
+      let step = await store.beginGeneration(rebuild);
+      while (step.phase === 'collecting') step = await store.collectNext(rebuild, async ({ cursor, limit }) => {
+        const offset = cursor ? Number(cursor) : 0;
+        return { matches: matches.slice(offset, offset + limit),
+          cursor: offset + limit < matches.length ? String(offset + limit) : null };
+      });
+      for (let index = 0; index <= matches.length; index++) await store.evaluateNext(rebuild);
+      await store.markComplete(rebuild);
+      return store.publish(rebuild);
+    },
+    run: (date: string) => { time = new Date(date); return worker.run(); },
+    runDue() {
+      assert.equal(queued().length, 1);
+      time = new Date(value(queued()[0]!).dueAt);
+      return worker.run();
+    },
+    async enqueue() {
+      await client.send(new TransactWriteItemsCommand({ TransactItems: [requestHistoryResultRetirement(table, target, at)] }));
+    }
+  };
+}
+
+async function liveResult(store: PlayerHistoryStore) {
+  const identity = { leagueId: target.leagueId, playerId: target.playerId };
+  const cursorInput = { ...identity, seasonId: 'winter', limit: 1 };
+  const matches = await store.pageMatches(cursorInput);
+  return {
+    publication: await store.getPublication(identity.leagueId, identity.playerId),
+    career: await store.getSummary(identity.leagueId, identity.playerId, { scope: 'career', seasonId: null }),
+    winter: await store.getSummary(identity.leagueId, identity.playerId, { scope: 'season', seasonId: 'winter' }),
+    spring: await store.getSummary(identity.leagueId, identity.playerId, { scope: 'season', seasonId: 'spring' }),
+    awards: await store.pageAwards({ ...identity, scope: { scope: 'career', seasonId: null } }),
+    matches,
+    nextMatches: matches?.cursor ? await store.pageMatches({ ...cursorInput, cursor: matches.cursor }) : null
+  };
+}
+
+test('replacing a shared projection schedules bounded result cleanup and preserves live and historical results across retry', async () => {
+  const f = resultFixture();
+  const olderMatches = Array.from({ length: 14 }, (_, index) => resultFacts(index + 1, 'old'));
+  const initial = await f.publish(spec, olderMatches);
+  f.client.put(currentSource('append'));
+  assert(await f.store.appendFinishedGame({ context: resultSpec(newer, 'append').context, predecessor: initial,
+    calculatedAt: at, facts: resultFacts(16, 'append'), actions: [] }));
+  const appended = await f.store.getPublication(target.leagueId, target.playerId);
+  assert.equal(appended!.projectionGeneration, target.generation);
+  assert.equal(f.queued().length, 0, 'an incremental finish keeps the projection live');
+  f.client.put(staging(0));
+  f.client.put(auditOutsideStaging);
+
+  const corrected = resultSpec(replacement, 'new');
+  await f.publish(corrected, [...olderMatches.map(match => ({ ...match, sourceRevision: 'new' })), resultFacts(16, 'new')]);
+  await f.store.publish(corrected);
+  assert.equal(f.queued().length, 1, 'a retry does not create a second cleanup request');
+  assert.deepEqual(value(f.queued()[0]!).target, target, 'the old projection root is the cleanup target');
+
+  const before = f.partition();
+  const current = await liveResult(f.store);
+  assert.equal(current.career!.state.totals.played, 15);
+  assert.equal(current.nextMatches!.items.length, 1);
+  const finalStates = new Set<string>(Object.values(value(f.client.get(keys.metadata)!).summaryKeys));
+  const removable = before.filter(row => {
+    const sk = row.sk!.S!;
+    return sk.startsWith(`${targetOutputPrefix}GAME#`) ||
+      (sk.startsWith(`${targetOutputPrefix}STATE#`) && !finalStates.has(sk));
+  });
+  assert.equal(removable.length, 40);
+  const removedKeys = new Set(removable.map(itemId));
+  const dueAt = value(f.queued()[0]!).dueAt;
+  assert.equal((await f.run(new Date(Date.parse(dueAt) - 1).toISOString())).inspected, 0);
+
+  f.client.loseNextAck = true;
+  await assert.rejects(f.runDue(), /lost acknowledgement/);
+  assert.equal(f.partition().length, before.length - 25, 'the first small batch committed before acknowledgement');
+  assert.equal((await f.run(dueAt)).inspected, 0);
+  for (let call = 0; call < 8 && f.queued().length; call++) {
+    const result = await f.runDue();
+    assert(result.deleted <= 25);
+    assert.equal(result.held, 0);
+  }
+  assert.equal(f.queued().length, 0);
+  assert.deepEqual(f.partition(), before.filter(row => !removedKeys.has(itemId(row))));
+  assert.deepEqual(await liveResult(f.store), current);
+  const deletionBatches = f.client.writes.map(actions => actions.filter(action => action.Delete?.Key?.pk.S === outputPk))
+    .filter(actions => actions.length > 0);
+  assert.equal(deletionBatches.reduce((count, batch) => count + batch.length, 0), removable.length);
+  assert(deletionBatches.every(batch => batch.length <= 25));
+});
+
+test('a superseded identifier stays held while its projection and untouched-season summary serve an append', async () => {
+  const f = resultFixture();
+  const prior = await f.publish(spec, [resultFacts(1, 'old'), resultFacts(2, 'old')]);
+  f.client.put(currentSource('append'));
+  assert(await f.store.appendFinishedGame({ context: resultSpec(newer, 'append').context, predecessor: prior,
+    calculatedAt: at, facts: resultFacts(4, 'append'), actions: [] }));
+  const active = (await f.store.getPublication(target.leagueId, target.playerId))!;
+  const activeMetadata = historyRetirementKeys({ ...target, generation: active.generation }).metadata;
+  assert.equal(active.projectionGeneration, target.generation);
+  const winter = value(f.client.get(activeMetadata)!).summaryKeys[`SEASON#${historyHash('winter')}`];
+  assert(winter.startsWith(targetOutputPrefix));
+  const before = f.partition(), published = await liveResult(f.store);
+
+  await f.enqueue();
+  assert.equal((await f.runDue()).held, 1);
+  assert.deepEqual(f.partition(), before);
+  assert.deepEqual(await liveResult(f.store), published);
+  assert.equal(f.queued().length, 1);
+});
+
+test('result cleanup checks for a new durable job in the deletion transaction', async () => {
+  const f = resultFixture();
+  await f.publish(spec, [resultFacts(1, 'old')]);
+  await f.publish(resultSpec(newer, 'new'), [resultFacts(1, 'new')]);
+  const before = f.partition();
+  const pending = job('pending');
+  f.client.beforeNextWrite = () => f.client.put(pending);
+
+  assert.equal((await f.runDue()).conflicted, 1);
+  assert.deepEqual(f.partition(), before);
+  assert.equal((await f.runDue()).held, 1);
+  assert.deepEqual(f.partition(), before);
+  assert.deepEqual(f.client.get(keys.job), pending);
+});
+
+test('the ordered fact is verified atomically and a differing copy holds the duplicate game fact', async () => {
+  const f = resultFixture();
+  const match = resultFacts(1, 'old');
+  await f.publish(spec, [match]);
+  await f.publish(resultSpec(newer, 'new'), [resultFacts(1, 'new')]);
+  const guard = historyKey(outputPk, `${targetOutputPrefix}GAME#${historyHash(match.gameId)}`);
+  const fact = historyKey(outputPk, `${targetOutputPrefix}FACT#${matchOrderKey(match)}`);
+  const original = f.client.get(guard)!;
+  assert.equal(original.data.S, f.client.get(fact)!.data.S);
+  for (let call = 0; call < 4 && value(f.queued()[0]!).progress.family === 'summary'; call++) await f.runDue();
+  assert.equal(value(f.queued()[0]!).progress.family, 'duplicate-fact');
+
+  const mismatched = fromKey(fact, 'playerHistoryFact', { ...value(f.client.get(fact)!), collectionVersion: 99 });
+  f.client.beforeNextWrite = () => f.client.put(mismatched);
+  assert.equal((await f.runDue()).conflicted, 1);
+  assert.deepEqual(f.client.get(guard), original);
+  assert.equal((await f.runDue()).held, 1);
+  assert.deepEqual(f.client.get(guard), original);
+  assert.deepEqual(f.client.get(fact), mismatched);
+});
+
+test('a malformed result cleanup continuation is held without skipping the range', async () => {
+  const f = resultFixture();
+  await f.publish(spec, [resultFacts(1, 'old')]);
+  await f.publish(resultSpec(newer, 'new'), [resultFacts(1, 'new')]);
+  const request = f.queued()[0]!;
+  const payload = value(request);
+  f.client.put(historyRow(historyResultRetirementPartition, request.sk!.S!, 'playerHistoryResultRetirement', {
+    ...payload, progress: { family: 'summary', after: `${targetOutputPrefix}STATE#z` }
+  }));
+  const before = f.partition();
+  assert.equal((await f.runDue()).held, 1);
+  assert.deepEqual(f.partition(), before);
+  assert(f.queued()[0]!.sk!.S!.startsWith('HOLD#'));
 });

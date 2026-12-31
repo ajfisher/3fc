@@ -10,9 +10,15 @@ import {
   historyRetirementTargetSchema, historyStagingPrefix, historyStagingRow, historyStagingSealType, reviewHistoryRetirement,
   type HistoryRetirementEvidence, type HistoryRetirementReason, type HistoryRetirementTarget
 } from './player-history-retirement-policy.js';
+import {
+  historyResultRetirementCursor, historyResultRetirementKeys, historyResultRetirementPrefix, historyResultRetirementPublication, historyResultRetirementTwin,
+  reviewHistoryResultRetirement, reviewHistoryResultRetirementRow, type HistoryResultRetirementEvidence
+} from './player-history-result-retirement-policy.js';
 
 export const historyRetirementPartition = 'PLAYER_HISTORY#RETIREMENT';
+export const historyResultRetirementPartition = 'PLAYER_HISTORY#OUTPUT_RETIREMENT';
 const requestType = 'playerHistoryRetirement';
+const resultRequestType = 'playerHistoryResultRetirement';
 const deadline = 'DUE#';
 const hour = 60 * 60 * 1000;
 const queuePage = 8;
@@ -29,6 +35,11 @@ const ready = commonRequest.extend({
 }).strict();
 const requestSchema = z.discriminatedUnion('status', [requested, ready]);
 type Request = z.infer<typeof requestSchema>;
+const resultRequestSchema = z.strictObject({
+  version: z.literal(1), target: historyRetirementTargetSchema, dueAt: timestamp,
+  progress: z.strictObject({ family: z.enum(['summary', 'duplicate-fact']), after: z.string().min(1).max(1024).nullable() })
+});
+type ResultRequest = z.infer<typeof resultRequestSchema>;
 type Snapshot = { key: HistoryItem; item: HistoryItem | null };
 type Clock = { now?: () => Date; remaining?: () => number };
 export interface HistoryCleanupResult { inspected: number; sealed: number; deleted: number; completed: number; held: number; conflicted: number }
@@ -40,6 +51,11 @@ const itemKey = (item: HistoryItem) => historyKey(item.pk!.S!, item.sk!.S!);
 const id = (key: HistoryItem) => JSON.stringify([key.pk?.S, key.sk?.S]);
 const body = (item: HistoryItem, key: HistoryItem, type: string) => historyBody(item, key.pk!.S!, key.sk!.S!, type);
 const requestItem = (request: Request) => historyRow(historyRetirementPartition, requestKey(request).sk!.S!, requestType, request);
+const resultRequestItem = (request: ResultRequest) => {
+  const { dueAt, target } = request;
+  const key = `${deadline}${dueAt}#${historyHash(target.leagueId, target.playerId, target.generation)}`;
+  return historyRow(historyResultRetirementPartition, key, resultRequestType, request);
+};
 
 function check(tableName: string, snapshot: Snapshot) {
   return identityCondition(tableName, { pk: snapshot.key.pk!.S!, sk: snapshot.key.sk!.S!, item: snapshot.item, value: null }).ConditionCheck!;
@@ -61,10 +77,25 @@ export function requestHistoryRetirement(tableName: string, target: HistoryRetir
   return replace(tableName, absent(item), item);
 }
 
+/** Enqueue a displaced projection only when the replacement publication commits. */
+export function requestHistoryResultRetirement(tableName: string, target: HistoryRetirementTarget, publishedAt: string): TransactWriteItem {
+  const request = resultRequestSchema.parse({ version: 1, target, dueAt: plus(publishedAt, hour),
+    progress: { family: 'summary', after: null } });
+  const item = resultRequestItem(request);
+  return replace(tableName, absent(item), item);
+}
+
 function parseRequest(item: HistoryItem): Request {
   const value = requestSchema.parse(body(item, itemKey(item), requestType));
   if (item.pk!.S !== historyRetirementPartition || item.sk!.S !== requestKey(value).sk!.S)
     throw new Error('Invalid history cleanup work key.');
+  return value;
+}
+function parseResultRequest(item: HistoryItem): ResultRequest {
+  const value = resultRequestSchema.parse(body(item, itemKey(item), resultRequestType));
+  const { family, after } = value.progress;
+  if (id(item) !== id(resultRequestItem(value)) || (after && !historyResultRetirementCursor(value.target, family, after)))
+    throw new Error('Invalid result cleanup work key or continuation.');
   return value;
 }
 const isConflict = (error: unknown) => {
@@ -177,33 +208,140 @@ export class HistoryRetirementWorker {
     return { deleted: rows.length, completed: false };
   }
 
-  async run(): Promise<HistoryCleanupResult> {
-    const now = (this.clock.now?.() ?? new Date()).toISOString();
-    const result = { inspected: 0, sealed: 0, deleted: 0, completed: 0, held: 0, conflicted: 0 };
+  private moveResult(saved: Snapshot, request: ResultRequest, dueAt: string): TransactWriteItem[] {
+    const next = resultRequestItem({ ...request, dueAt });
+    return [remove(this.tableName, saved), replace(this.tableName, absent(next), next)];
+  }
+
+  private async compact(request: ResultRequest, saved: Snapshot, now: string): Promise<{ deleted: number; completed: boolean }> {
+    const { target, progress } = request;
+    const pointer = await this.get(historyResultRetirementKeys(target).publication);
+    let active: string;
+    try {
+      if (!pointer) throw new Error('Missing current publication.');
+      active = historyResultRetirementPublication(pointer, target).generation;
+    } catch {
+      throw new CleanupEvidenceError('Invalid current publication for result cleanup.');
+    }
+    const keys = historyResultRetirementKeys(target, active);
+    const snapshots = await this.snapshots(Object.values(keys));
+    const evidence = Object.fromEntries(Object.entries(keys).map(([name, key]) =>
+      [name, snapshots.get(id(key))!.item])) as HistoryResultRetirementEvidence;
+    if (pointer.data?.S !== evidence.publication?.data?.S) return this.conflict();
+    const review = reviewHistoryResultRetirement(target, evidence);
+    if (!review.eligible) throw new CleanupEvidenceError(review.reason);
+
+    const prefix = historyResultRetirementPrefix(target, progress.family), pk = keys.metadata.pk!.S!;
+    const page = await this.client.send(new QueryCommand({ TableName: this.tableName, ConsistentRead: true, Limit: deletePage,
+      KeyConditionExpression: 'pk = :pk AND begins_with(sk, :prefix)', ExpressionAttributeValues: { ':pk': { S: pk }, ':prefix': { S: prefix } },
+      ...(progress.after ? { ExclusiveStartKey: historyKey(pk, progress.after) } : {})
+    })) as QueryCommandOutput;
+    const rows = page.Items ?? [];
+    const continuation = page.LastEvaluatedKey && Object.keys(page.LastEvaluatedKey).length > 0;
+    if (rows.length > deletePage || page.Count !== rows.length || page.ScannedCount !== rows.length ||
+      (continuation && (!rows.length || id(page.LastEvaluatedKey!) !== id(itemKey(rows.at(-1)!)))))
+      throw new CleanupEvidenceError('Unexpected result cleanup page.');
+    let last = progress.after ?? prefix;
+    const selected = rows.map(item => {
+      if (!item.sk?.S || item.sk.S <= last) throw new CleanupEvidenceError('Result cleanup made no progress.');
+      last = item.sk.S;
+      const row = reviewHistoryResultRetirementRow(item, target, progress.family, review.protectedSummaries, review.sourceRevision);
+      if (!row) throw new CleanupEvidenceError('Unexpected row in the result cleanup range.');
+      return { item, row };
+    });
+    const twinKeys = selected.flatMap(({ row }) => row.kind === 'twin' ? [row.key] : []);
+    const twins = twinKeys.length ? await this.snapshots(twinKeys) : null;
+    const entries = selected.map(({ item, row }) => {
+      const actions: TransactWriteItem[] = [];
+      if (row.kind !== 'keep') actions.push(remove(this.tableName, { key: itemKey(item), item }));
+      if (row.kind === 'twin') {
+        const twin = twins!.get(id(row.key))!;
+        if (!twin.item || !historyResultRetirementTwin(item, twin.item, row.key))
+          throw new CleanupEvidenceError('Duplicate game fact differs from its retained match fact.');
+        actions.push(assertSnapshot(this.tableName, twin));
+      }
+      return { after: item.sk!.S!, actions, deleted: Number(row.kind !== 'keep') };
+    });
+    const controls = Array.from(snapshots.values(), snapshot => assertSnapshot(this.tableName, snapshot));
+    const nextFamily = progress.family === 'summary' ? { family: 'duplicate-fact', after: null } as const : null;
+    for (let size = entries.length; size >= 0; size--) {
+      const selectedEntries = entries.slice(0, size);
+      const moreInFamily = continuation || size < entries.length;
+      if (moreInFamily && !size) break;
+      const nextProgress = moreInFamily ? { ...progress, after: selectedEntries.at(-1)!.after } : nextFamily;
+      const checkpoint = nextProgress
+        ? this.moveResult(saved, { ...request, progress: nextProgress }, plus(now, 1000))
+        : [remove(this.tableName, saved)];
+      const actions = [...controls, ...selectedEntries.flatMap(entry => entry.actions), ...checkpoint];
+      if (Buffer.byteLength(JSON.stringify(actions)) > 3_500_000) continue;
+      await this.transaction(actions);
+      return { deleted: selectedEntries.reduce((sum, entry) => sum + entry.deleted, 0), completed: !nextProgress };
+    }
+    throw new CleanupEvidenceError('Result cleanup exceeds the transaction size limit.');
+  }
+
+  private async due(partition: string, now: string): Promise<HistoryItem[]> {
     const page = await this.client.send(new QueryCommand({ TableName: this.tableName, ConsistentRead: true, Limit: queuePage,
       KeyConditionExpression: 'pk = :pk AND sk BETWEEN :from AND :until', ExpressionAttributeValues: {
-        ':pk': { S: historyRetirementPartition }, ':from': { S: deadline }, ':until': { S: `${deadline}${now}#~` }
+        ':pk': { S: partition }, ':from': { S: deadline }, ':until': { S: `${deadline}${now}#~` }
       }
     })) as QueryCommandOutput;
     const rows = page.Items ?? [];
-    if (rows.length > queuePage || page.Count !== rows.length || page.ScannedCount !== rows.length)
+    if (rows.length > queuePage || page.Count !== rows.length || page.ScannedCount !== rows.length ||
+      rows.some(item => item.pk?.S !== partition || !item.sk?.S?.startsWith(deadline)))
       throw new Error('Invalid history cleanup work page.');
+    return rows;
+  }
+
+  private async quarantine(saved: Snapshot, type: string) {
+    const item = saved.item!;
+    if (item.entityType?.S !== type || !item.data?.S) return;
+    const held = { ...item, sk: { S: `HOLD#${historyHash(item.sk!.S!, item.data.S)}` } };
+    await this.transaction([remove(this.tableName, saved), replace(this.tableName, absent(held), held)]);
+  }
+
+  private async processResult(saved: Snapshot, now: string, result: HistoryCleanupResult) {
+    let request: ResultRequest;
+    try {
+      request = parseResultRequest(saved.item!);
+      if (request.dueAt > now) throw new Error('Result cleanup work is not due.');
+    } catch {
+      await this.quarantine(saved, resultRequestType);
+      result.held++;
+      return;
+    }
+    try {
+      const collected = await this.compact(request, saved, now);
+      result.deleted += collected.deleted;
+      if (collected.completed) result.completed++;
+    } catch (error) {
+      if (!(error instanceof CleanupEvidenceError)) throw error;
+      await this.transaction(this.moveResult(saved, request, plus(now, 24 * hour)));
+      result.held++;
+    }
+  }
+
+  async run(): Promise<HistoryCleanupResult> {
+    const now = (this.clock.now?.() ?? new Date()).toISOString();
+    const result = { inspected: 0, sealed: 0, deleted: 0, completed: 0, held: 0, conflicted: 0 };
+    const pages = await Promise.all([this.due(historyRetirementPartition, now), this.due(historyResultRetirementPartition, now)]);
+    const rows = pages.flat().sort((left, right) => left.sk!.S! < right.sk!.S! ? -1 : left.sk!.S! > right.sk!.S! ? 1 : 0)
+      .slice(0, queuePage);
     for (const item of rows) {
       if (this.clock.remaining && this.clock.remaining() < 8000) break;
-      if (item.pk?.S !== historyRetirementPartition || !item.sk?.S?.startsWith(deadline))
-        throw new Error('Invalid history cleanup work scope.');
       const saved = { key: itemKey(item), item };
       result.inspected++;
       try {
+        if (item.pk!.S === historyResultRetirementPartition) {
+          await this.processResult(saved, now, result);
+          continue;
+        }
         let request: Request;
         try {
           request = parseRequest(item);
           if (request.dueAt > now) throw new Error('History cleanup work is not due.');
         } catch {
-          if (item.entityType?.S === requestType && item.data?.S) {
-            const held = { ...item, sk: { S: `HOLD#${historyHash(item.sk.S, item.data.S)}` } };
-            await this.transaction([remove(this.tableName, saved), replace(this.tableName, absent(held), held)]);
-          }
+          await this.quarantine(saved, requestType);
           result.held++;
           continue;
         }

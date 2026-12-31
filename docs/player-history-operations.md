@@ -341,8 +341,34 @@ and enabled state.
 
 The [legacy dry run](../scripts/player-history-retirement-dry-run.md) uses the
 same retirement policy to check old unpublished rebuilds in the reviewed
-environment. It only reads data. Keep pending jobs, unfinished comparisons,
-published outputs, and audit evidence protected. Approve any legacy enrollment
-separately after reviewing the current candidate counts. Plan the existing
-backlog as a supervised batch cleanup with fresh eligibility checks and
-before-and-after verification for each batch.
+environment. It only reads data. Keep pending jobs, unfinished comparisons and
+audit evidence protected. Approve any legacy enrollment separately after
+reviewing the current candidate counts.
+
+### Superseded result rows
+
+A full replacement publication schedules cleanup of its displaced projection
+using `PLAYER_HISTORY#OUTPUT_RETIREMENT`. The production deploy preserves the
+worker's live incremental-finish setting and verifies it after deployment.
+The existing hourly production and six-hour QA schedules serve both queues.
+
+The result cleaner can remove only intermediate summary states and exact
+duplicate-game facts. The current publication and any projection it shares
+stay protected, including exact saved summaries inherited from older seasons.
+The worker retains final summaries, appearances, awards, ordered facts,
+metadata and publication audits. Missing or changed authority holds the work or
+forces a retry from the last committed checkpoint.
+
+Prepare the old backlog separately. Inventory exact target generations with
+strong reads and compare them with the active publication's projection and
+saved summary keys. Check job and comparison references and verify the
+target's publication audit. Review the exact proposed deletions and before
+snapshots before explicitly enrolling a generation through the result
+retirement request writer. Start with a single small generation. Check each
+page's committed changes and the live results and audit records before
+advancing to the next generation. A scope or evidence change requires a new
+review.
+
+Use `scripts/qa/player-history-result-retirement.mjs` with the same deployment
+and pipeline proof to verify the scheduled rule, shared historical ranges and
+bounded deletion across multiple invocations in QA.

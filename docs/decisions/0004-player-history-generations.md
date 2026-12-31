@@ -34,11 +34,18 @@ and bind continuations to its scope; a newer generation invalidates old continua
 tokens rather than silently mixing revisions. A failed or stale worker leaves the
 previous publication untouched.
 
-Retain previous generations and append-only publication records. The active pointer
+Retain previous results and append-only publication records. The active pointer
 determines which awards are displayed. Retained milestone evidence and publication
 transitions preserve invalidation and reinstatement history, calculation time,
-original achievement date and stable unlock identity. Do not delete or TTL these
-records as temporary work. Future storage compaction must preserve this audit trail.
+original achievement date and stable unlock identity.
+
+A complete replacement can retire intermediate summary states and redundant
+duplicate-game facts from the displaced projection. Keep every final career and
+season summary, each ordered match fact, each appearance and award, the generation
+metadata and the publication audit. Intermediate states never enter the final
+summary map inherited by subsequent appends. The cleanup worker checks both
+the archived and the active publication's saved summary keys. It keeps duplicate
+game facts whenever their exact ordered facts are unavailable or differ.
 
 An ordinary finish can append one match when the preceding source revision is
 covered and the player's current accumulators precede the incoming match. An
@@ -102,8 +109,10 @@ records into safe responses, queue payloads, exports, logs or telemetry. Only
 explicit allowlisted projections may cross the read boundary.
 
 Disable workers and feature exposure to roll back. Keep source data, prior
-generations and publication history. This foundation has no active worker or route;
-its introduction requires no production migration or feature activation.
+results and publication history. Pausing scheduled cleanup preserves pending
+requests and their checkpoints. Already removed intermediate states and
+duplicate facts require the table's recovery window if an investigation needs
+their original rows.
 
 ## Evidence
 

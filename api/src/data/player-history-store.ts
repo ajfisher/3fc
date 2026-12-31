@@ -8,6 +8,8 @@ import { PlayerHistoryError, historyBody, historyHash, historyKey, historyPartit
   type HistoryAward, type HistoryClient, type HistoryContext, type HistoryGeneration, type HistoryItem,
   type HistoryPage, type HistoryPublication, type HistorySummary } from './player-history-model.js';
 import { historyStagingOpen } from './player-history-staging.js';
+import { requestHistoryResultRetirement } from './player-history-retirement.js';
+import { historyRetirementTargetSchema } from './player-history-retirement-policy.js';
 
 /** This callback is constructed by the worker from the authoritative source adapter.
  * It is never an HTTP/queue payload or a caller-provided completion attestation. */
@@ -48,9 +50,8 @@ const seasonAppearanceType = 'playerHistorySeasonAppearance';
 const step = (record: GenerationRecord): HistoryStep => ({ phase: record.phase, collected: record.collected,
   evaluated: record.evaluated, evaluationDone: record.evaluationDone, done: record.phase === 'complete' || record.phase === 'published' });
 
-/** Internal storage boundary, not an authorisation boundary. Routes must authenticate league
- * access separately. Staging never changes the published generation; prior generations and
- * their award evidence remain immutable indefinitely (no TTL or deletion in this slice). */
+/** Internal storage boundary. Routes authenticate league access separately. Staging leaves
+ * the published generation intact, and publication retains previous results and award evidence. */
 export class PlayerHistoryStore {
   constructor(private readonly client: HistoryClient, private readonly tableName: string) {}
 
@@ -264,7 +265,7 @@ export class PlayerHistoryStore {
     await this.advance(snapshot, next);
     return step(next);
   }
-  async publish(spec: HistoryGeneration): Promise<HistoryPublication> {
+  async publish(spec: HistoryGeneration, publishedAt = new Date().toISOString()): Promise<HistoryPublication> {
     const snapshot = await this.snapshot(spec), current = snapshot.value;
     if (current.phase === 'published') {
       const active = await this.getPublication(spec.context.leagueId, spec.context.playerId);
@@ -278,13 +279,18 @@ export class PlayerHistoryStore {
       calculatedAt: spec.calculatedAt, latest: current.latest, seasons: current.seasons,
       previousGeneration: previous?.generation ?? null };
     const Item = this.row(snapshot.pk, 'PUBLISHED', 'playerHistoryPublication', publication);
+    const displaced = historyRetirementTargetSchema.safeParse({ leagueId: publication.leagueId, playerId: publication.playerId,
+      generation: previous?.projectionGeneration ?? previous?.generation });
+    const retirement = displaced.success && previous?.leagueId === publication.leagueId && previous.playerId === publication.playerId
+      ? [requestHistoryResultRetirement(this.tableName, displaced.data, publishedAt)] : [];
     await this.advance(snapshot, { ...current, phase: 'published' }, [...spec.context.checks,
       { Put: { TableName: this.tableName, Item,
         ...(current.previousPublication === null ? { ConditionExpression: 'attribute_not_exists(pk)' } : {
           ConditionExpression: '#data = :expected', ExpressionAttributeNames: { '#data': 'data' },
           ExpressionAttributeValues: { ':expected': { S: current.previousPublication } } }) } },
       { Put: { TableName: this.tableName, Item: this.row(snapshot.pk, `PUBLICATION#${historyHash(spec.generation)}`, 'playerHistoryPublicationAudit', publication),
-        ConditionExpression: 'attribute_not_exists(pk)' } }
+        ConditionExpression: 'attribute_not_exists(pk)' } },
+      ...retirement
     ]);
     return publication;
   }

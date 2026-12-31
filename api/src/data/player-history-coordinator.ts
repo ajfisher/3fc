@@ -238,7 +238,7 @@ export class HistoryCoordinator {
         new ResumableHistoryCollector(this.client, this.tableName, job.spec.generation).readPage);
       else if (step.phase === 'evaluating') {
         if (step.evaluationDone) await this.store.markComplete(job.spec); else await this.store.evaluateNext(job.spec);
-      } else await this.store.publish(job.spec);
+      } else await this.store.publish(job.spec, this.now());
       return { done: false }; // A following delivery confirms the published pointer before marking this job done.
     } catch (error) {
       if ((error instanceof PlayerHistoryError && error.code === 'history_unavailable') || error instanceof z.ZodError
