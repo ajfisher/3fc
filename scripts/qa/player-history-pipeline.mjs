@@ -9,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { DynamoDBClient, GetItemCommand, QueryCommand, TransactWriteItemsCommand } from '@aws-sdk/client-dynamodb';
 import { applyAppearance, emptyAccumulator } from '../../api/dist/achievements/evaluate.js';
-import { compareMatchOrder } from '../../api/dist/achievements/facts.js';
+import { compareMatchOrder, matchOrderKey } from '../../api/dist/achievements/facts.js';
 import { joinCodePk } from '../../api/dist/data/keys.js';
 import { PlayerHistoryStore } from '../../api/dist/data/player-history-store.js';
 import { buildJoinCodeForGameId, ThreeFcRepository } from '../../api/dist/data/repository.js';
@@ -17,6 +17,8 @@ import { readHistorySnapshot, verifyHistoryManifest } from '../deploy/verify-pla
 
 const QA = { profile: '3fc-agent', region: 'ap-southeast-2', accountId: '301691475109', tableName: '3fc-qa-app' };
 const teams = ['red', 'blue', 'yellow'];
+const archiveQueue = 'PLAYER_HISTORY#ARCHIVE_RETIREMENT';
+const archiveEntity = 'playerHistoryArchiveRetirement';
 const stagingTypes = new Set(['playerHistoryCollectionRaw', 'playerHistoryCollectionResolved', 'playerHistoryCollectionCanonical']);
 const hash = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 const key = (pk, sk) => ({ pk: { S: pk }, sk: { S: sk } });
@@ -44,7 +46,7 @@ function deployment({ head, runId, manifestPath }) {
   process.env.AWS_PROFILE = QA.profile;
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
   verify(manifest.accountId === QA.accountId && manifest.region === QA.region && manifest.tableName === QA.tableName &&
-    manifest.processingEnabled === 'true', 'wrong_qa_manifest_scope_or_processing');
+    manifest.processingEnabled === 'true' && manifest.compactRebuildsEnabled === 'true', 'wrong_qa_manifest_scope_or_processing');
   verifyHistoryManifest(manifest, manifest.snapshot, 'qa', head);
   const execJson = (command, args) => JSON.parse(execFileSync(command, args, {
     encoding: 'utf8', timeout: 30_000, stdio: ['ignore', 'pipe', 'pipe']
@@ -58,8 +60,9 @@ function deployment({ head, runId, manifestPath }) {
     recheck: () => {
       verifyHistoryManifest(manifest, readHistorySnapshot(manifest), 'qa', head);
       const enabled = execJson('aws', ['lambda', 'get-function-configuration', '--function-name', manifest.snapshot.functions.worker.functionArn,
-        '--query', 'Environment.Variables.HISTORY_INCREMENTAL_FINISH_ENABLED', '--profile', QA.profile, '--region', QA.region, '--output', 'json']);
-      verify(enabled === 'true', 'qa_incremental_finish_not_enabled');
+        '--query', 'Environment.Variables.{incremental:HISTORY_INCREMENTAL_FINISH_ENABLED,compact:HISTORY_COMPACT_REBUILDS_ENABLED}',
+        '--profile', QA.profile, '--region', QA.region, '--output', 'json']);
+      verify(enabled.incremental === 'true' && enabled.compact === 'true', 'qa_incremental_or_compact_history_not_enabled');
     },
     replay: references => {
       const directory = mkdtempSync(join(tmpdir(), '3fc-qa-history-retry-'));
@@ -90,16 +93,19 @@ const replace = (row, expected) => ({ Put: { TableName: QA.tableName, Item: row,
 const unchanged = row => ({ ConditionCheck: { TableName: QA.tableName, Key: { pk: row.pk, sk: row.sk }, ...sameData(row) } });
 function fixture({ head, runId }) {
   const id = randomUUID(), leagueId = `qa-history-${id}`, gameId = `game-${id}`, otherGameId = `other-game-${id}`, seasonId = `season-${id}`;
+  const earlierSeasonId = `earlier-season-${id}`;
   const nextGameId = `next-game-${id}`, nextGame = `GAME#${nextGameId}`;
   const participant = `played-${id}`, unassigned = `unassigned-${id}`, newcomer = `newcomer-${id}`;
   const independent = `independent-${id}`, league = `LEAGUE#${leagueId}`, game = `GAME#${gameId}`, now = Date.now(), at = iso(now);
   const kickoff = now - 2 * 60 * 60_000, gameStartTs = iso(kickoff), finishedAt = iso(kickoff + 60 * 60_000);
   const scope = { leagueId, gameId, seasonId, gameStartTs };
-  const otherScope = { leagueId, gameId: otherGameId, seasonId, gameStartTs: iso(kickoff - 2 * 60 * 60_000) };
+  const otherScope = { leagueId, gameId: otherGameId, seasonId: earlierSeasonId, gameStartTs: iso(kickoff - 25 * 60 * 60_000) };
   const nextKickoff = kickoff + 60 * 60_000, nextScope = { leagueId, gameId: nextGameId, seasonId, gameStartTs: iso(nextKickoff) };
   const rows = [item(league, 'METADATA', 'league', { leagueId, name: `QA History ${id}`, slug: leagueId,
     acceptance: { id, head, runId } }, at),
-  item(league, `SEASON#${seasonId}`, 'season', { leagueId, seasonId, name: 'QA season', startsOn: gameStartTs.slice(0, 10) }, at)];
+  item(league, `SEASON#${seasonId}`, 'season', { leagueId, seasonId, name: 'QA season', startsOn: gameStartTs.slice(0, 10) }, at),
+  item(league, `SEASON#${earlierSeasonId}`, 'season', { leagueId, seasonId: earlierSeasonId, name: 'Earlier QA season',
+    startsOn: otherScope.gameStartTs.slice(0, 10) }, at)];
   const totals = teams.map(teamId => ({ teamId, scored: Number(teamId === 'red'), conceded: Number(teamId === 'blue'),
     outcome: teamId === 'red' ? 'win' : 'loss', rank: teamId === 'red' ? 1 : teamId === 'yellow' ? 2 : 3 }));
   rows.push(item(game, 'METADATA', 'game', { ...scope, status: 'finished', finishedAt, thirdLengthMinutes: 20,
@@ -115,7 +121,7 @@ function fixture({ head, runId }) {
     item(game, `AUDIT#GOAL#${goalAt}#${id}`, 'goalAudit', { auditId: id, gameId, eventId: goal.eventId, action: 'goal_created', after: goal }, goalAt),
     item(game, `ROSTER#red#${participant}`, 'roster', { gameId, playerId: participant, teamId: 'red' }, at));
   const otherGame = `GAME#${otherGameId}`, drawTotals = teams.map(teamId => ({ teamId, scored: 0, conceded: 0, outcome: 'draw' }));
-  rows.push(item(otherGame, 'METADATA', 'game', { ...otherScope, status: 'finished', finishedAt: iso(kickoff - 60 * 60_000),
+  rows.push(item(otherGame, 'METADATA', 'game', { ...otherScope, status: 'finished', finishedAt: iso(Date.parse(otherScope.gameStartTs) + 60 * 60_000),
     thirdLengthMinutes: 20, result: { winnerTeamId: null, outcome: 'draw', comparator: 'fewest_conceded_then_most_scored', teams: drawTotals } }, at),
   ...drawTotals.map(team => item(otherGame, `TEAM#${team.teamId}`, 'gameTeam', { gameId: otherGameId, ...team }, at)),
   item(otherGame, `ROSTER#red#${independent}`, 'roster', { gameId: otherGameId, playerId: independent, teamId: 'red' }, at),
@@ -130,15 +136,16 @@ function fixture({ head, runId }) {
   ...drawTotals.map(team => item(nextGame, `TEAM#${team.teamId}`, 'gameTeam', { gameId: nextGameId, ...team }, at))];
   function playerRows(playerId, registered, match = scope) {
     const pk = `PLAYER#${playerId}`, nickname = `QA ${playerId.split('-')[0]}`;
+    const seasonIds = !registered ? [] : playerId === participant ? [seasonId, earlierSeasonId] : [match.seasonId];
     const player = [item(pk, 'PROFILE', 'player', { playerId, nickname, claimedByUserId: null }, at),
       item(pk, 'IDENTITY', 'playerIdentity', { playerId, rootId: playerId, members: [playerId], identityVersion: 1,
         writeVersion: randomUUID(), displayName: nickname, formerNames: [] }, at),
       item(pk, `LEAGUE#${hash(leagueId)}`, 'playerLeagueMembership', { leagueId, playerId }, at),
       item(league, `PLAYER#${hash(playerId)}`, 'leaguePlayer', { playerId, nickname, formerNames: [], active: true,
-        seasonIds: registered ? [seasonId] : [], hasMoreSeasons: false }, at)];
+        seasonIds, hasMoreSeasons: false }, at)];
     if (registered) player.push(item(`GAME#${match.gameId}`, `PLAYER#${playerId}`, 'gamePlayer', { gameId: match.gameId, playerId }, at),
       item(pk, `GAME#${hash(match.gameId)}`, 'playerGameMembership', { ...match, playerId }, at),
-      item(pk, `SEASON#${hash(leagueId, seasonId)}`, 'playerSeasonMembership', { leagueId, seasonId, playerId }, at));
+      ...seasonIds.map(seasonId => item(pk, `SEASON#${hash(leagueId, seasonId)}`, 'playerSeasonMembership', { leagueId, seasonId, playerId }, at)));
     else player.push(item(pk, 'LEAGUE_CREATION', 'leaguePlayerCreation', { leagueId, playerId, nickname, actor: `synthetic-${id}` }, at));
     return player;
   }
@@ -151,7 +158,7 @@ function fixture({ head, runId }) {
       scope: previousRevision ? item(league, `HISTORY_GAME_SCOPE#${revision}`, 'playerHistoryGameScope',
         { version: 1, leagueId, gameId, revision, previousRevision }) : null };
   }
-  return { id, leagueId, gameId, otherGameId, nextGameId, nextGame, nextRows, seasonId, league, game, at, participant, unassigned, newcomer, independent,
+  return { id, leagueId, gameId, otherGameId, nextGameId, nextGame, nextRows, seasonId, earlierSeasonId, league, game, at, participant, unassigned, newcomer, independent,
     rows: [...rows, ...playerRows(participant, true), ...playerRows(unassigned, true), ...playerRows(independent, true, otherScope)],
     playerRows, directory, historyMutation };
 }
@@ -211,6 +218,14 @@ async function accept(client, options, { recheck, replay }) {
       return value.sourceRevision === revision && value.readinessRevision === fence.readinessRevision;
     }) ? published : null;
   }
+  async function jobsDone(players) {
+    const jobs = await Promise.all(players.map(playerId => get(f.league, `HISTORY_JOB#${hash(playerId)}`)));
+    return jobs.every((row, index) => {
+      if (!row) return false;
+      const job = parse(row, 'playerHistoryJob');
+      return job.playerId === players[index] && job.status === 'done' && job.spec === null;
+    });
+  }
   async function directoryAcknowledged(directory) {
     const row = await get(f.league, 'HISTORY_DIRECTORY');
     if (!row) return false;
@@ -226,6 +241,28 @@ async function accept(client, options, { recheck, replay }) {
     const summary = parse(await get(pk, meta.summaryKeys.CAREER), 'playerHistorySummary');
     verify(summary.state?.totals?.played === appearances && summary.state.totals.goals === goals &&
       (appearances ? value.latest?.gameId === expectedGameId : value.latest === null), 'history_totals_or_coverage_mismatch');
+    const generation = await rowsUnder(pk, prefix);
+    const facts = generation.filter(row => row.sk.S.startsWith(`${prefix}FACT#`));
+    const guards = generation.filter(row => row.sk.S.startsWith(`${prefix}GAME#`));
+    const states = generation.filter(row => row.sk.S.startsWith(`${prefix}STATE#`));
+    const finalKeys = Object.values(meta.summaryKeys).sort();
+    const ordinal = String(meta.collected).padStart(16, '0');
+    verify(meta.storageVersion === 2 && facts.length === appearances && guards.length === facts.length &&
+      isDeepStrictEqual(states.map(row => row.sk.S).sort(), finalKeys) &&
+      finalKeys.every(key => key.startsWith(`${prefix}STATE#${ordinal}#`)), 'qa_rebuild_persisted_unbounded_accumulators_or_missing_facts');
+    let guardBytes = 0, factBytes = 0;
+    for (const row of facts) {
+      const fact = parse(row, 'playerHistoryFact');
+      const expectedOrder = matchOrderKey(fact.facts);
+      const guard = guards.find(candidate => candidate.sk.S === `${prefix}GAME#${hash(fact.facts.gameId)}`);
+      const body = parse(guard, 'playerHistoryFactIdentity');
+      verify(row.sk.S === `${prefix}FACT#${expectedOrder}` && isDeepStrictEqual(body, {
+        version: 2, gameId: fact.facts.gameId, orderKey: expectedOrder,
+        factDigest: hash(row.data.S), collectionVersion: fact.collectionVersion
+      }) && Buffer.byteLength(guard.data.S) < Buffer.byteLength(row.data.S), 'qa_duplicate_game_fact_not_replaced_with_fingerprint');
+      guardBytes += Buffer.byteLength(guard.data.S);
+      factBytes += Buffer.byteLength(row.data.S);
+    }
     let cursor, stages = 0, receipts = 0;
     for (let page = 0; page < 8; page++) {
       const result = await send(new QueryCommand({ TableName: QA.tableName, ConsistentRead: true, Limit: 25, ExclusiveStartKey: cursor,
@@ -242,7 +279,9 @@ async function accept(client, options, { recheck, replay }) {
       if (!cursor) break;
     }
     verify(!cursor && stages === 0 && receipts > 0, 'match_staging_expectation_failed');
-    return { generation: value.generation, appearances, goals, matchStagingRows: stages, collectionReceipts: receipts };
+    return { generation: value.generation, appearances, goals, matchStagingRows: stages, collectionReceipts: receipts,
+      compactRebuild: { storageVersion: meta.storageVersion, orderedFacts: facts.length, gameGuards: guards.length, guardBytes,
+        factBytes, stateRows: states.length, liveScopes: finalKeys.length } };
   }
   async function sharedEvidence(changedRevision, changedPlayers, unrelatedRevision, nextRevision) {
     const rows = await rowsUnder(f.league, 'HISTORY_GAME_FACT#');
@@ -262,7 +301,7 @@ async function accept(client, options, { recheck, replay }) {
       return row;
     });
   }
-  const careerScope = { scope: 'career', seasonId: null }, seasonScope = { scope: 'season', seasonId: f.seasonId };
+  const scopes = [{ scope: 'career', seasonId: null }, ...[f.seasonId, f.earlierSeasonId].map(seasonId => ({ scope: 'season', seasonId }))];
   const historyInput = (playerId, seasonId) => ({ leagueId: f.leagueId, playerId, seasonId, limit: 1 });
   const evidenceOnly = ({ sourceRevision, calculatedAt, ...award }) => award;
   const ordered = rows => [...rows].sort((a, b) => a.id.localeCompare(b.id));
@@ -281,10 +320,10 @@ async function accept(client, options, { recheck, replay }) {
   async function replayEvidence(playerId, factRows) {
     const matches = factRows.map(row => parse(row, 'playerHistoryGameFacts').facts)
       .filter(facts => facts.roster.some(entry => entry.playerId === playerId)).sort(compareMatchOrder);
-    for (const scope of [careerScope, seasonScope]) {
+    for (const scope of scopes) {
       let expected = emptyAccumulator();
       const awards = [], appearances = [];
-      for (const match of matches) {
+      for (const match of matches.filter(match => !scope.seasonId || match.seasonId === scope.seasonId)) {
         const entry = applyAppearance(expected, match, playerId, scope.scope);
         expected = entry.state;
         awards.push(...entry.unlocks.map(evidenceOnly));
@@ -349,7 +388,7 @@ async function accept(client, options, { recheck, replay }) {
   const unaffectedRows = await Promise.all(unaffected.map(historyRows));
   const olderGameIds = [f.gameId, f.otherGameId];
   const olderSource = await Promise.all(olderGameIds.map(gameId => rowsUnder(`GAME#${gameId}`)));
-  const oldPage = await store.pageMatches(historyInput(f.participant, f.seasonId));
+  const oldPage = await store.pageMatches(historyInput(f.participant));
   verify(oldPage?.cursor, 'qa_prior_history_needs_a_cursor');
   const beforeFinishWork = await rowsUnder(f.league, 'HISTORY_WORK#');
   const finished = await repository.finishGame({ gameId: f.nextGameId });
@@ -366,6 +405,7 @@ async function accept(client, options, { recheck, replay }) {
     return currentPlayers(finishRevision, rostered);
   });
   const appendedRows = await Promise.all(rostered.map(historyRows));
+  const expectedAppendRequests = new Map();
   const incremental = appended.map((row, index) => {
     const base = parse(registered[index === 0 ? 0 : 2], 'playerHistoryPublication');
     const current = parse(row, 'playerHistoryPublication');
@@ -386,9 +426,37 @@ async function accept(client, options, { recheck, replay }) {
     verify(appearance.gameId === f.nextGameId && types.playerHistorySeasonAppearance[0].data.S.length <
       types.playerHistoryAppearance[0].data.S.length, 'qa_incremental_appearance_or_season_index_wrong');
     verify(types.playerHistoryPublicationAudit[0].data.S === row.data.S, 'qa_incremental_publication_audit_mismatch');
+    const beforeMeta = parse(original.get(generationPrefix(base.generation) + 'META'), 'playerHistoryGeneration');
+    const nextMeta = parse(types.playerHistoryGeneration[0], 'playerHistoryGeneration');
+    const inheritedScope = `SEASON#${hash(f.earlierSeasonId)}`;
+    const inheritedSummaryKey = beforeMeta.summaryKeys[inheritedScope];
+    verify(inheritedSummaryKey && nextMeta.summaryKeys[inheritedScope] === inheritedSummaryKey &&
+      nextMeta.summaryKeys.CAREER !== beforeMeta.summaryKeys.CAREER, 'qa_incremental_did_not_inherit_untouched_season');
+    const liveKeys = new Set(Object.values(nextMeta.summaryKeys));
+    const supersededSummaryKeys = Object.values(beforeMeta.summaryKeys).filter(key => !liveKeys.has(key)).sort();
+    verify(supersededSummaryKeys.length > 0 && !supersededSummaryKeys.includes(inheritedSummaryKey), 'qa_no_superseded_summary_keys');
+    const retirementTarget = { leagueId: f.leagueId, playerId: rostered[index], generation: base.generation };
+    expectedAppendRequests.set(hash(f.leagueId, rostered[index], base.generation, 'final-summary'), { retirementTarget, supersededSummaryKeys });
     return { generation: current.generation, historicalRowsPreserved: priorRows[index].length - 1,
-      appearanceRows: 1, seasonIndexRows: 1, accumulatorRows: 2, awardRows: types.playerHistoryAward?.length ?? 0 };
+      appearanceRows: 1, seasonIndexRows: 1, accumulatorRows: 2, awardRows: types.playerHistoryAward?.length ?? 0,
+      inheritedSummaryKey, supersededSummaryKeys };
   });
+  async function appendRequests() {
+    const rows = (await rowsUnder(archiveQueue, 'DUE#')).filter(row => expectedAppendRequests.has(row.sk.S.split('#').at(-1)));
+    verify(rows.length === expectedAppendRequests.size, 'qa_append_summary_retirement_not_scheduled_once');
+    for (const row of rows) {
+      const id = row.sk.S.split('#').at(-1);
+      const { retirementTarget, supersededSummaryKeys } = expectedAppendRequests.get(id);
+      const request = parse(row, archiveEntity);
+      verify(request.version === 1 && isDeepStrictEqual(request.target, retirementTarget) &&
+        isDeepStrictEqual(request.progress, { family: 'final-summary', after: null }) &&
+        isDeepStrictEqual(request.summaryKeys, supersededSummaryKeys) && row.sk.S === `DUE#${request.dueAt}#${id}` &&
+        Date.parse(request.dueAt) > Date.now() && Date.parse(request.dueAt) <= Date.now() + 60 * 60_000,
+      'qa_invalid_append_summary_retirement_request');
+    }
+    return rows;
+  }
+  const summaryRetirement = await appendRequests();
   verify(isDeepStrictEqual(unaffectedRows, await Promise.all(unaffected.map(historyRows))), 'qa_incremental_finish_rebuilt_unrostered_player');
   verify(isDeepStrictEqual(olderSource, await Promise.all(olderGameIds.map(gameId => rowsUnder(`GAME#${gameId}`)))),
     'qa_incremental_finish_rewrote_prior_game');
@@ -396,7 +464,7 @@ async function accept(client, options, { recheck, replay }) {
   verify(isDeepStrictEqual(incrementalFacts.slice(0, 2), initialFacts), 'qa_incremental_finish_replaced_prior_game_facts');
   await Promise.all(rostered.map(playerId => replayEvidence(playerId, incrementalFacts)));
   let invalidOldCursor = false;
-  try { await store.pageMatches({ ...historyInput(f.participant, f.seasonId), cursor: oldPage.cursor }); }
+  try { await store.pageMatches({ ...historyInput(f.participant), cursor: oldPage.cursor }); }
   catch (error) { if (error.code !== 'invalid_cursor') throw error; invalidOldCursor = true; }
   verify(invalidOldCursor, 'qa_old_history_cursor_survived_publication');
 
@@ -409,6 +477,7 @@ async function accept(client, options, { recheck, replay }) {
   verify(isDeepStrictEqual(finishSource, await get(f.league, 'HISTORY_SOURCE')) &&
     isDeepStrictEqual(afterFinishWork, await rowsUnder(f.league, 'HISTORY_WORK#')) &&
     isDeepStrictEqual(nextSourceRows, await rowsUnder(f.nextGame)) &&
+    isDeepStrictEqual(summaryRetirement, await appendRequests()) &&
     isDeepStrictEqual(appendedRows, await Promise.all(rostered.map(historyRows))), 'qa_duplicate_finish_changed_rows');
 
   progress('correct-older-game');
@@ -418,7 +487,8 @@ async function accept(client, options, { recheck, replay }) {
   const correctedDirectory = await get(f.league, 'PLAYER_DIRECTORY');
   verify(correctionScope.previousRevision === finishRevision && correctionScope.gameId === f.gameId, 'qa_correction_scope_mismatch');
   const corrected = await poll('finished-roster-correction', async () => {
-    if (!await workAcknowledged(changedRevision) || !await directoryAcknowledged(correctedDirectory)) return null;
+    if (!await workAcknowledged(changedRevision) || !await directoryAcknowledged(correctedDirectory) ||
+      !await jobsDone([f.participant, f.unassigned, f.independent])) return null;
     return currentPlayers(changedRevision, [f.participant, f.unassigned]);
   });
   const afterCorrection = await Promise.all([
@@ -448,7 +518,9 @@ async function accept(client, options, { recheck, replay }) {
   return { environment: 'qa', tableName: QA.tableName, head: options.head, runId: options.runId, fixture: f.id,
     before: { participant: before[0], unassigned: before[1], unrelatedParticipant: before[2] },
     directory: { existingPublicationsPreserved: true, newcomer },
-    incremental: { players: incremental, earlierGamesPreserved: olderGameIds.length, unrosteredPreserved: unaffected.length,
+    incremental: { players: incremental, newSeasonId: f.seasonId, inheritedSeasonId: f.earlierSeasonId,
+      summaryRetirementScheduledOnce: true,
+      earlierGamesPreserved: olderGameIds.length, unrosteredPreserved: unaffected.length,
       earlierGameFactsPreserved: initialFacts.length, duplicateFinishAndWorkerDeliveryPreservedRows: true,
       priorCursorInvalidated: true, orderedReplayParity: true },
     afterCorrection: { participant: afterCorrection[0], previouslyUnassigned: afterCorrection[1], unrelatedPublicationsPreserved: true },

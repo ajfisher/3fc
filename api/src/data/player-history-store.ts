@@ -8,7 +8,8 @@ import { PlayerHistoryError, historyBody, historyHash, historyKey, historyPartit
   type HistoryAward, type HistoryClient, type HistoryContext, type HistoryGeneration, type HistoryItem,
   type HistoryPage, type HistoryPublication, type HistorySummary } from './player-history-model.js';
 import { historyStagingOpen } from './player-history-staging.js';
-import { requestHistoryAwardRetirement, requestHistoryResultRetirement, requestHistoryRetiredOutputRetirement } from './player-history-retirement.js';
+import { requestHistoryArchivedFactRetirement, requestHistoryArchivedSummaryRetirement, requestHistoryAwardRetirement,
+  requestHistoryResultRetirement, requestHistoryRetiredOutputRetirement } from './player-history-retirement.js';
 import { historyRetirementTargetSchema } from './player-history-retirement-policy.js';
 
 /** This callback is constructed by the worker from the authoritative source adapter.
@@ -18,6 +19,7 @@ export type HistoryCollector = (input: { context: HistoryContext; memberId: stri
 export type HistoryPhase = 'collecting' | 'evaluating' | 'complete' | 'published';
 interface GenerationRecord {
   spec: HistoryGeneration;
+  storageVersion?: 2;
   previousPublication: string | null;
   phase: HistoryPhase;
   version: number;
@@ -47,13 +49,15 @@ const scopeKey = (scope: AchievementScopeContext): string => scope.scope === 'ca
 const generationPrefix = (generation: string): string => `GEN#${historyHash(generation)}#`;
 const summaryKey = /^GEN#[a-f0-9]{64}#STATE#[0-9]{16}#(?:CAREER|SEASON#[a-f0-9]{64})$/;
 const seasonAppearanceType = 'playerHistorySeasonAppearance';
+const stateKey = (prefix: string, ordinal: number, scope: string): string =>
+  `${prefix}STATE#${String(ordinal).padStart(16, '0')}#${scope}`;
 const step = (record: GenerationRecord): HistoryStep => ({ phase: record.phase, collected: record.collected,
   evaluated: record.evaluated, evaluationDone: record.evaluationDone, done: record.phase === 'complete' || record.phase === 'published' });
 
 /** Internal storage boundary. Routes authenticate league access separately. Staging leaves
  * the published generation intact, and publication retains previous results and award evidence. */
 export class PlayerHistoryStore {
-  constructor(private readonly client: HistoryClient, private readonly tableName: string) {}
+  constructor(private readonly client: HistoryClient, private readonly tableName: string, private readonly compactRebuilds = false) {}
 
   private row(pk: string, sk: string, type: string, data: unknown): HistoryItem {
     const row = historyRow(pk, sk, type, data);
@@ -104,6 +108,7 @@ export class PlayerHistoryStore {
     const value = historyBody<GenerationRecord | { phase: 'retired' }>(item!, pk, sk, 'playerHistoryGeneration');
     if (value?.phase === 'retired') return changed();
     if (!value || canonical(value.spec) !== canonical(spec) ||
+      (value.storageVersion !== undefined && value.storageVersion !== 2) ||
       ![value.version, value.member, value.collected, value.evaluated].every(number => Number.isSafeInteger(number) && number >= 0 && number < Number.MAX_SAFE_INTEGER) ||
       !Array.isArray(value.seasons) || value.seasons.length > 256 || !value.summaryKeys || Object.keys(value.summaryKeys).length > 257 ||
       !['collecting', 'evaluating', 'complete', 'published'].includes(value.phase)) unavailable('Malformed history generation.');
@@ -129,7 +134,8 @@ export class PlayerHistoryStore {
     const existing = await this.read(pk, sk);
     if (existing) return step((await this.snapshot(spec)).value);
     const prior = await this.read(pk, 'PUBLISHED');
-    const value: GenerationRecord = { spec, previousPublication: prior?.data?.S ?? null, phase: 'collecting', version: 0,
+    const value: GenerationRecord = { spec, ...(this.compactRebuilds ? { storageVersion: 2 } as const : {}),
+      previousPublication: prior?.data?.S ?? null, phase: 'collecting', version: 0,
       member: 0, sourceCursor: null, collected: 0, evaluated: 0, evaluationCursor: null, evaluationDone: false,
       summaryKeys: {}, latest: null, seasons: [] };
     await this.transact([...spec.context.checks, ...actions, historyStagingOpen(this.tableName, pk, spec.generation), { Put: { TableName: this.tableName,
@@ -140,8 +146,11 @@ export class PlayerHistoryStore {
     // A repeated game from a different member/page is contradictory canonical history.
     // The collection version makes that fail closed while allowing the same step's retry.
     const prefix = generationPrefix(snapshot.value.spec.generation), record: FactRecord = { facts, collectionVersion: snapshot.value.version };
-    await this.stage(snapshot, [this.row(snapshot.pk, `${prefix}FACT#${matchOrderKey(facts)}`, 'playerHistoryFact', record),
-      this.row(snapshot.pk, `${prefix}GAME#${historyHash(facts.gameId)}`, 'playerHistoryFactIdentity', record)]);
+    const orderKey = matchOrderKey(facts);
+    const ordered = this.row(snapshot.pk, `${prefix}FACT#${orderKey}`, 'playerHistoryFact', record);
+    const guard = snapshot.value.storageVersion === 2 ? { version: 2, gameId: facts.gameId, orderKey,
+      collectionVersion: record.collectionVersion, factDigest: historyHash(ordered.data!.S!) } : record;
+    await this.stage(snapshot, [ordered, this.row(snapshot.pk, `${prefix}GAME#${historyHash(facts.gameId)}`, 'playerHistoryFactIdentity', guard)]);
   }
   /** One authoritative member page per call; only this path advances collection coverage. */
   async collectNext(spec: HistoryGeneration, readPage: HistoryCollector): Promise<HistoryStep> {
@@ -161,9 +170,13 @@ export class PlayerHistoryStore {
     const next: GenerationRecord = { ...current, member, sourceCursor: page.cursor, collected: current.collected + facts.length,
       phase: member === spec.context.members.length ? 'evaluating' : 'collecting' };
     if (next.phase === 'evaluating') {
-      const key = `${generationPrefix(spec.generation)}STATE#0000000000000000#CAREER`;
+      const key = stateKey(generationPrefix(spec.generation), current.storageVersion === 2 ? next.collected : 0, 'CAREER');
+      next.summaryKeys = { CAREER: key };
+      if (current.storageVersion === 2) {
+        await this.advance(snapshot, next, [this.stateWrite(snapshot, key, emptyAccumulator())]);
+        return step(next);
+      }
       await this.stageSummary(snapshot, key, emptyAccumulator());
-      next.summaryKeys.CAREER = key;
     }
     await this.advance(snapshot, next);
     return step(next);
@@ -199,13 +212,15 @@ export class PlayerHistoryStore {
   private async stageSummary(snapshot: Snapshot, key: string, state: AchievementAccumulator): Promise<void> {
     await this.stage(snapshot, [this.row(snapshot.pk, key, 'playerHistorySummary', { state })]);
   }
+  private stateWrite(snapshot: Snapshot, key: string, state: AchievementAccumulator): TransactWriteItem {
+    return { Put: { TableName: this.tableName, Item: this.row(snapshot.pk, key, 'playerHistorySummary', { state }) } };
+  }
   private async stageAwards(snapshot: Snapshot, awards: HistoryAward[]): Promise<void> {
     const prefix = generationPrefix(snapshot.value.spec.generation);
     await this.stage(snapshot, awards.map(award => this.row(snapshot.pk,
       `${prefix}AWARD#${scopeKey(award)}#${award.earnedAt}#${award.id}`, 'playerHistoryAward', award)));
   }
-  /** One immutable canonical fact per step. All staging is retry-safe; checkpoint publication
-   * follows every award/summary write, so a failed chunk never advances evaluation coverage. */
+  /** Awards and appearances stage immutably. Compact states advance with the checkpoint in the same transaction. */
   async evaluateNext(spec: HistoryGeneration): Promise<HistoryStep> {
     const snapshot = await this.snapshot(spec), current = snapshot.value;
     if (current.phase !== 'evaluating') {
@@ -228,13 +243,20 @@ export class PlayerHistoryStore {
     const career = await this.state(snapshot, current.summaryKeys.CAREER);
     const seasonScope: AchievementScopeContext = { scope: 'season', seasonId: facts.seasonId }, season = scopeKey(seasonScope);
     const priorSeason = current.summaryKeys[season] ? await this.state(snapshot, current.summaryKeys[season]) : emptyAccumulator();
+    const compact = current.storageVersion === 2;
+    // A competing worker may have advanced the fixed state keys while we were reading them.
+    if (compact && (await this.read(snapshot.pk, snapshot.sk))?.data?.S !== snapshot.item.data?.S) changed();
     const careerResult = applyAppearance(career, facts, spec.context.playerId, 'career');
     const seasonResult = applyAppearance(priorSeason, facts, spec.context.playerId, 'season');
-    const ordinal = String(current.evaluated + 1).padStart(16, '0');
-    const careerKey = `${prefix}STATE#${ordinal}#CAREER`, seasonKey = `${prefix}STATE#${ordinal}#${season}`;
+    // Collection fixes the final ordinal. Only this generation can read its
+    // working states, and transitioning to complete freezes them.
+    const ordinal = compact ? current.collected : current.evaluated + 1;
+    const careerKey = stateKey(prefix, ordinal, 'CAREER'), seasonKey = stateKey(prefix, ordinal, season);
     await this.stageAwards(snapshot, [...careerResult.unlocks, ...seasonResult.unlocks].map(award => ({ ...award, calculatedAt: spec.calculatedAt })));
-    await this.stageSummary(snapshot, careerKey, careerResult.state);
-    await this.stageSummary(snapshot, seasonKey, seasonResult.state);
+    if (!compact) {
+      await this.stageSummary(snapshot, careerKey, careerResult.state);
+      await this.stageSummary(snapshot, seasonKey, seasonResult.state);
+    }
     const appearance = careerResult.appearance;
     if (appearance) await this.stage(snapshot, [
       this.row(snapshot.pk, `${prefix}MATCH#${matchOrderKey(facts)}`, 'playerHistoryAppearance', appearance),
@@ -251,7 +273,9 @@ export class PlayerHistoryStore {
     const next: GenerationRecord = { ...current, evaluated: current.evaluated + 1, evaluationCursor: row.sk!.S!,
       summaryKeys: { ...current.summaryKeys, CAREER: careerKey, [season]: seasonKey },
       latest: appearance ?? current.latest, seasons };
-    await this.advance(snapshot, next);
+    await this.advance(snapshot, next, compact ? [
+      this.stateWrite(snapshot, careerKey, careerResult.state), this.stateWrite(snapshot, seasonKey, seasonResult.state)
+    ] : []);
     return step(next);
   }
   async markComplete(spec: HistoryGeneration): Promise<HistoryStep> {
@@ -265,6 +289,29 @@ export class PlayerHistoryStore {
     await this.advance(snapshot, next);
     return step(next);
   }
+  private async retirePreviousSummaries(pk: string, prior: HistoryPublication, publishedAt: string): Promise<TransactWriteItem[]> {
+    const target = historyRetirementTargetSchema.safeParse({ leagueId: prior.leagueId, playerId: prior.playerId,
+      generation: prior.generation });
+    if (!target.success) return [];
+    const sk = `${generationPrefix(prior.generation)}META`, item = await this.read(pk, sk);
+    if (!item) return [];
+    let metadata: GenerationRecord | null;
+    try {
+      metadata = historyBody<GenerationRecord>(item, pk, sk, 'playerHistoryGeneration');
+    } catch (error) {
+      if (error instanceof PlayerHistoryError) return [];
+      throw error;
+    }
+    if (!metadata || metadata.phase !== 'published' || !metadata.summaryKeys ||
+      metadata.spec?.generation !== prior.generation || metadata.spec.context?.leagueId !== prior.leagueId ||
+      metadata.spec.context?.playerId !== prior.playerId) return [];
+    const scopes = Object.entries(metadata.summaryKeys);
+    if (!scopes.length || scopes.length > 257 || scopes.some(([scope, key]) =>
+      typeof key !== 'string' || !summaryKey.test(key) || !key.endsWith(`#${scope}`))) return [];
+    return [{ ConditionCheck: { TableName: this.tableName, Key: historyKey(pk, sk), ...this.equals(item) } },
+      requestHistoryArchivedSummaryRetirement(this.tableName, target.data, scopes.map(([, key]) => key), publishedAt)];
+  }
+
   async publish(spec: HistoryGeneration, publishedAt = new Date().toISOString()): Promise<HistoryPublication> {
     const snapshot = await this.snapshot(spec), current = snapshot.value;
     if (current.phase === 'published') {
@@ -283,9 +330,13 @@ export class PlayerHistoryStore {
       generation: previous?.projectionGeneration ?? previous?.generation });
     const retirement: TransactWriteItem[] = [];
     if (displaced.success && previous?.leagueId === publication.leagueId && previous.playerId === publication.playerId) {
-      retirement.push(requestHistoryResultRetirement(this.tableName, displaced.data, publishedAt));
+      retirement.push(requestHistoryResultRetirement(this.tableName, displaced.data, publishedAt),
+        requestHistoryArchivedFactRetirement(this.tableName, displaced.data, publishedAt));
       if (previous.latest) retirement.push(requestHistoryAwardRetirement(this.tableName, displaced.data, publishedAt),
         requestHistoryRetiredOutputRetirement(this.tableName, displaced.data, 'career-appearance', publishedAt));
+      if (previous.generation !== spec.generation) {
+        retirement.push(...await this.retirePreviousSummaries(snapshot.pk, previous, publishedAt));
+      }
     }
     await this.advance(snapshot, { ...current, phase: 'published' }, [...spec.context.checks,
       { Put: { TableName: this.tableName, Item,
@@ -352,7 +403,11 @@ export class PlayerHistoryStore {
     const insert = (sk: string, type: string, value: unknown): TransactWriteItem => ({ Put: { TableName: this.tableName,
       Item: this.row(snapshot.pk, sk, type, value), ConditionExpression: 'attribute_not_exists(pk)' } });
     const awards = [...careerResult.unlocks, ...seasonResult.unlocks];
-    const transaction = [...context.checks, ...actions, this.guard(snapshot),
+    const target = historyRetirementTargetSchema.safeParse({ leagueId, playerId, generation: publication.generation });
+    const displacedKeys = [baseline.summaryKeys.CAREER, baseline.summaryKeys[season]].filter((key): key is string => !!key);
+    const retirement = target.success && displacedKeys.length
+      ? [requestHistoryArchivedSummaryRetirement(this.tableName, target.data, displacedKeys, calculatedAt)] : [];
+    const transaction = [...context.checks, ...actions, this.guard(snapshot), ...retirement,
       { ConditionCheck: { TableName: this.tableName, Key: historyKey(snapshot.pk, auditSk), ...this.equals(audit) } },
       insert(careerKey, 'playerHistorySummary', { state: careerResult.state }),
       insert(seasonKey, 'playerHistorySummary', { state: seasonResult.state }),
@@ -415,9 +470,16 @@ export class PlayerHistoryStore {
     if (!key && (scope === 'CAREER' || view.publication.seasons.some(value => value.seasonId === seasonId)))
       unavailable('Published history summary coverage is incomplete.');
     if (!key) return emptyAccumulator();
-    if (!view.publication.projectionGeneration) return this.state(view.snapshot, key);
-    if (!summaryKey.test(key) || !key.endsWith(`#${scope}`)) unavailable('Invalid published summary reference.');
-    return this.readState(view.snapshot, key);
+    try {
+      if (!view.publication.projectionGeneration) return await this.state(view.snapshot, key);
+      if (!summaryKey.test(key) || !key.endsWith(`#${scope}`)) unavailable('Invalid published summary reference.');
+      return await this.readState(view.snapshot, key);
+    } catch (error) {
+      // A stale reader can outlive the retention delay. Let its existing retry
+      // path distinguish pointer movement from a missing state under a live map.
+      if (error instanceof PlayerHistoryError && error.code === 'history_unavailable') await this.unchanged(view.publication);
+      throw error;
+    }
   }
   private decodeCursor(cursor: string | undefined, pk: string, generation: string, prefix: string): string | null {
     if (!cursor) return null;

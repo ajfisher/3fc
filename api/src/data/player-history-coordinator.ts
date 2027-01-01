@@ -86,8 +86,8 @@ export class HistoryCoordinator {
   private readonly identities: PlayerIdentityPlanner;
   constructor(private readonly client: HistoryClient, private readonly tableName: string,
     private readonly now: () => string = () => new Date().toISOString(),
-    private readonly incrementalFinishEnabled = false) {
-    this.source = new HistorySource(client, tableName); this.store = new PlayerHistoryStore(client, tableName);
+    private readonly incrementalFinishEnabled = false, compactRebuildsEnabled = false) {
+    this.source = new HistorySource(client, tableName); this.store = new PlayerHistoryStore(client, tableName, compactRebuildsEnabled);
     this.gameFacts = new HistoryGameFacts(client, tableName, this.source);
     this.identities = new PlayerIdentityPlanner(client, tableName);
   }

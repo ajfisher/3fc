@@ -100,20 +100,24 @@ jobs:
           HISTORY_PROCESSING_ENABLED: ${{ vars.HISTORY_PROCESSING_ENABLED || 'false' }}
         run: make deploy ENV=qa SERVICE=api-core
 
-      - name: Enable incremental finishes after deploying compatible QA readers
-        if: vars.HISTORY_PROCESSING_ENABLED == 'true'
-        env:
-          SERVERLESS_ACCESS_KEY: ${{ secrets.SERVERLESS_ACCESS_KEY }}
-          HISTORY_PROCESSING_ENABLED: 'true'
-          HISTORY_INCREMENTAL_FINISH_ENABLED: 'true'
-        run: make deploy ENV=qa SERVICE=player-history
-
       - name: Deploy scheduled player history cleanup to QA
         if: vars.HISTORY_CLEANUP_DEPLOYED == 'true'
         env:
           SERVERLESS_ACCESS_KEY: ${{ secrets.SERVERLESS_ACCESS_KEY }}
           HISTORY_CLEANUP_ENABLED: ${{ vars.HISTORY_CLEANUP_ENABLED || 'false' }}
         run: make deploy ENV=qa SERVICE=player-history-cleanup
+
+      - name: Enable incremental finishes and compact rebuilds in QA
+        if: vars.HISTORY_PROCESSING_ENABLED == 'true'
+        env:
+          SERVERLESS_ACCESS_KEY: ${{ secrets.SERVERLESS_ACCESS_KEY }}
+          HISTORY_PROCESSING_ENABLED: 'true'
+          HISTORY_INCREMENTAL_FINISH_ENABLED: 'true'
+          HISTORY_COMPACT_REBUILDS_ENABLED: 'true'
+        run: |
+          # An older worker has a 60-second timeout and may still own an invocation.
+          sleep 60
+          make deploy ENV=qa SERVICE=player-history
 
       - name: Smoke test deployed QA core endpoints
         run: |

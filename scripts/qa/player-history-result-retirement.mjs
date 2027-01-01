@@ -28,14 +28,18 @@ const appearanceQueue = {
 };
 const retiredOutputQueue = { ...appearanceQueue, family: 'retired-output' };
 const publicationQueues = [resultQueue, awardQueue, appearanceQueue];
+const finalSummaryQueue = { partition: 'PLAYER_HISTORY#ARCHIVE_RETIREMENT', entity: 'playerHistoryArchiveRetirement', family: 'final-summary' };
+const orderedFactQueue = { ...finalSummaryQueue, family: 'ordered-fact' };
+const queuePartitions = [...new Set([scratchQueue, ...publicationQueues.map(queue => queue.partition), finalSummaryQueue.partition])];
 const awardType = 'playerHistoryAward';
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const prefix = generation => 'GEN#' + historyHash(generation) + '#';
 const auditKey = generation => 'PUBLICATION#' + historyHash(generation);
 const rowKey = row => historyKey(row.pk.S, row.sk.S);
 const now = () => new Date();
-const keyOf = target => historyHash(target.leagueId, target.playerId, target.generation);
-const sortKeyOf = request => 'DUE#' + request.dueAt + '#' + keyOf(request.target);
+const keyOf = (target, queue) => historyHash(target.leagueId, target.playerId, target.generation,
+  ...(queue.partition === finalSummaryQueue.partition ? [queue.family] : []));
+const sortKeyOf = (request, queue) => 'DUE#' + request.dueAt + '#' + keyOf(request.target, queue);
 const progress = (phase, detail = {}) => console.error(JSON.stringify({ phase, ...detail }));
 function requireProof(condition, message) {
   if (!condition) throw new Error(message);
@@ -65,6 +69,8 @@ function binding({ history, cleanup, pipeline, head, runId }) {
     'invalid_qa_pipeline_proof');
   requireProof(pipeline.environment === 'qa' && pipeline.tableName === table &&
     pipeline.incremental?.duplicateFinishAndWorkerDeliveryPreservedRows === true && pipeline.incremental?.orderedReplayParity === true &&
+    pipeline.incremental?.summaryRetirementScheduledOnce === true &&
+    pipeline.afterCorrection?.participant?.compactRebuild?.storageVersion === 2 &&
     pipeline.afterCorrection?.unrelatedPublicationsPreserved === true, 'incomplete_qa_pipeline_proof');
   const local = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8', timeout: 5000 }).trim();
   requireProof(local === head, 'wrong_local_qa_commit');
@@ -72,7 +78,8 @@ function binding({ history, cleanup, pipeline, head, runId }) {
     requireProof(manifest.env === 'qa' && manifest.accountId === account && manifest.region === region &&
       manifest.tableName === table && manifest.gitCommit === head, 'wrong_qa_manifest_scope');
   }
-  requireProof(history.processingEnabled === 'true' && cleanup.enabled === 'true', 'qa_history_or_cleanup_disabled');
+  requireProof(history.processingEnabled === 'true' && history.compactRebuildsEnabled === 'true' && cleanup.enabled === 'true',
+    'qa_history_compaction_or_cleanup_disabled');
   const run = cli('gh', ['api', 'repos/ajfisher/3fc/actions/runs/' + runId]);
   requireProof(run.repository?.full_name === 'ajfisher/3fc' && run.name === 'Deploy QA' && run.head_sha === head &&
     run.status === 'completed' && run.conclusion === 'success', 'wrong_or_incomplete_qa_run');
@@ -99,26 +106,32 @@ const replace = (item, previous) => {
   return { Put: { ...condition, Item: item } };
 };
 const request = (queue, target, dueAt) => ({ version: 1, target, dueAt, progress: { family: queue.family, after: null } });
-const requestRow = (queue, payload) => historyRow(queue.partition, sortKeyOf(payload), queue.entity, payload);
+const requestRow = (queue, payload) => historyRow(queue.partition, sortKeyOf(payload, queue), queue.entity, payload);
 
-function createSynthetic({ originalRows, target, activeRow, archive }) {
+function expectAutomatic(work, queue, summaryKeys) {
+  requireProof(work && Date.parse(work.body.dueAt) > Date.now() && Date.parse(work.body.dueAt) <= Date.now() + 60 * 60_000 &&
+    work.body.progress.family === queue.family && work.body.progress.after === null, 'qa_retirement_was_not_scheduled');
+  assert.deepEqual(work.body.summaryKeys, summaryKeys);
+}
+
+function createSynthetic({ originalRows, target, activeRow, archive, seasonId }) {
   const playerId = 'result-retirement-proof-' + randomUUID();
   const pk = historyPartition(target.leagueId, playerId);
   const retired = randomUUID(), appended = randomUUID(), current = randomUUID();
   const archivedPrefix = prefix(retired), samplePrefix = prefix(target.generation);
   const sampleMeta = parse(originalRows.find(row => row.sk.S === samplePrefix + 'META'), 'playerHistoryGeneration');
   const sampleState = parse(originalRows.find(row => row.sk.S === sampleMeta.summaryKeys.CAREER), 'playerHistorySummary');
-  const seasonId = archive.seasons[0].seasonId;
   const season = 'SEASON#' + historyHash(seasonId);
   const seasonState = parse(originalRows.find(row => row.sk.S === sampleMeta.summaryKeys[season]), 'playerHistorySummary');
-  const appearances = originalRows.filter(row => row.sk.S.startsWith(samplePrefix + 'MATCH#'));
+  const appearances = originalRows.filter(row => row.sk.S.startsWith(samplePrefix + 'MATCH#') &&
+    parse(row, 'playerHistoryAppearance').seasonId === seasonId);
   const seasonAppearances = originalRows.filter(row => row.sk.S.startsWith(samplePrefix + season + '#MATCH#'));
   const sampleAward = originalRows.filter(row => row.sk.S.startsWith(samplePrefix + 'AWARD#'))
     .map(row => parse(row, awardType)).find(award => award.achievementId === 'lockdown');
   requireProof(appearances.length >= 2 && seasonAppearances.length === appearances.length && sampleAward,
     'qa_fixture_missing_expected_history');
 
-  const base = { ...archive, playerId, seasons: [archive.seasons[0]] };
+  const base = { ...archive, playerId, seasons: archive.seasons.filter(season => season.seasonId === seasonId) };
   const calculatedAt = now().toISOString();
   const activeRevision = parse(activeRow, 'playerHistoryPublication').sourceRevision;
   const oldPublication = { ...base, generation: retired, previousGeneration: null };
@@ -231,22 +244,22 @@ async function prove(client, options, recheck) {
   }
   async function workFor(scope, queue) {
     const rows = await readRows(queue.partition, ' AND begins_with(sk, :due)', { ':due': { S: 'DUE#' } });
-    const matching = rows.filter(row => row.sk.S.endsWith('#' + keyOf(scope)));
+    const matching = rows.filter(row => row.sk.S.endsWith('#' + keyOf(scope, queue)));
     requireProof(matching.length <= 1, 'duplicate_qa_cleanup_request');
     const row = matching[0];
     if (row) {
       const body = parse(row, queue.entity);
       assert.deepEqual(body.target, scope);
-      requireProof(body.version === 1 && row.sk.S === sortKeyOf(body), 'wrong_qa_cleanup_request_key');
+      requireProof(body.version === 1 && row.sk.S === sortKeyOf(body, queue), 'wrong_qa_cleanup_request_key');
       return { row, body };
     }
   }
   async function assertInvokeScope(scope, queue) {
     const horizon = new Date(Date.now() + 60_000).toISOString();
     const due = { ':start': { S: 'DUE#' }, ':end': { S: 'DUE#' + horizon + '#~' } };
-    const [scratch, ...outputs] = await Promise.all([scratchQueue, ...publicationQueues.map(queue => queue.partition)]
+    const [scratch, ...outputs] = await Promise.all(queuePartitions
       .map(partition => readRows(partition, ' AND sk BETWEEN :start AND :end', due)));
-    const unrelated = outputs.flat().filter(row => row.pk.S !== queue.partition || !row.sk.S.endsWith('#' + keyOf(scope)));
+    const unrelated = outputs.flat().filter(row => row.pk.S !== queue.partition || !row.sk.S.endsWith('#' + keyOf(scope, queue)));
     if (scratch.length || unrelated.length) {
       progress('qa-cleanup-scope-blocked', { scratchDue: scratch.length, unrelatedResultDue: unrelated.length });
       throw new Error('unrelated_qa_cleanup_due');
@@ -292,10 +305,10 @@ async function prove(client, options, recheck) {
     }
     throw new Error('qa_public_read_bound_exceeded');
   }
-  async function publishedView(owner, seasonId) {
+  async function publishedView(owner, seasonIds) {
     const scope = { leagueId, playerId: owner };
     const output = { publication: await store.getPublication(leagueId, owner), views: [] };
-    for (const season of [null, seasonId]) {
+    for (const season of [null, ...[].concat(seasonIds)]) {
       const readScope = { scope: season ? 'season' : 'career', seasonId: season };
       output.views.push({
         summary: await store.getSummary(leagueId, owner, readScope),
@@ -310,6 +323,8 @@ async function prove(client, options, recheck) {
   async function drain(scope, queue, partition, before, candidates) {
     const intended = new Set(candidates.map(row => row.sk.S));
     const baseline = new Map(before.map(row => [row.sk.S, row]));
+    const markerKey = queue.family === 'final-summary' ? prefix(scope.generation) + 'META' : null;
+    const former = markerKey && parse(baseline.get(markerKey), 'playerHistoryGeneration');
     let last = before.length;
     const batches = [];
     for (let attempt = 0; attempt < 12; attempt++) {
@@ -318,10 +333,22 @@ async function prove(client, options, recheck) {
       requireProof(result.enabled === true, 'qa_cleaner_disabled_during_proof');
       const remaining = await readRows(partition);
       const present = new Set(remaining.map(row => row.sk.S));
-      for (const row of remaining) assert.deepEqual(row, baseline.get(row.sk.S));
+      for (const row of remaining) {
+        if (row.sk.S !== markerKey) {
+          assert.deepEqual(row, baseline.get(row.sk.S));
+          continue;
+        }
+        assert.deepEqual({ ...row, data: baseline.get(markerKey).data }, baseline.get(markerKey));
+        const removed = [...intended].filter(key => !present.has(key));
+        const expectedMarker = removed.length
+          ? { ...former, retiredSummaryKeys: [...new Set([...(former.retiredSummaryKeys ?? []), ...removed])].sort() }
+          : former;
+        assert.deepEqual(parse(row, 'playerHistoryGeneration'), expectedMarker);
+      }
       requireProof([...baseline.keys()].every(key => present.has(key) || intended.has(key)), 'protected_qa_row_removed');
       const deleted = last - remaining.length;
-      requireProof(deleted >= 0 && deleted <= 25, 'qa_cleanup_batch_exceeded_limit');
+      requireProof(deleted >= 0 && deleted <= 25 && result.deleted === deleted && result.conflicted === 0 && result.held === 0,
+        'qa_cleanup_batch_or_worker_report_differs');
       batches.push(deleted);
       last = remaining.length;
       const request = await workFor(scope, queue);
@@ -354,19 +381,33 @@ async function prove(client, options, recheck) {
   const independentTarget = { leagueId, playerId: independent, generation: independentActive?.projectionGeneration };
   requireProof(independentActive?.generation === pipeline.incremental.players[1].generation &&
     independentActive.projectionGeneration === pipeline.before.unrelatedParticipant.generation &&
-    (await Promise.all(publicationQueues.map(queue => workFor(independentTarget, queue)))).every(work => !work),
+    (await Promise.all([...publicationQueues, orderedFactQueue].map(queue => workFor(independentTarget, queue)))).every(work => !work),
   'qa_append_enrolled_active_projection');
   const work = await Promise.all(publicationQueues.map(queue => workFor(target, queue)));
   const [automaticallyQueued, automaticallyQueuedAwards, automaticallyQueuedAppearances] = work;
-  for (const [index, queue] of publicationQueues.entries()) {
-    const request = work[index];
-    requireProof(request && Date.parse(request.body.dueAt) > Date.now() &&
-      Date.parse(request.body.dueAt) <= Date.now() + 60 * 60_000 &&
-      request.body.progress.family === queue.family && request.body.progress.after === null,
-    'qa_correction_did_not_schedule_retired_projection');
-  }
-  const seasonId = archive.seasons[0].seasonId;
-  const before = await publishedView(playerId, seasonId);
+  for (const [index, queue] of publicationQueues.entries()) expectAutomatic(work[index], queue);
+  const { newSeasonId: seasonId, inheritedSeasonId } = pipeline.incremental;
+  requireProof(archive.seasons.some(season => season.seasonId === seasonId) && seasonId !== inheritedSeasonId &&
+    archive.seasons.some(season => season.seasonId === inheritedSeasonId), 'qa_fixture_did_not_publish_both_seasons');
+  const seasons = [seasonId, inheritedSeasonId];
+  const before = await publishedView(playerId, seasons);
+  const independentPk = historyPartition(leagueId, independent);
+  const independentRows = await readRows(independentPk);
+  const inheritedKey = pipeline.incremental.players[1].inheritedSummaryKey;
+  const inheritedBefore = await get(independentPk, inheritedKey);
+  const independentBefore = await publishedView(independent, seasons);
+  const independentSummaries = pipeline.incremental.players[1].supersededSummaryKeys;
+  const independentWork = await workFor(independentTarget, finalSummaryQueue);
+  expectAutomatic(independentWork, finalSummaryQueue, independentSummaries);
+  assert.deepEqual(independentBefore.views[2].summary, parse(inheritedBefore, 'playerHistorySummary'));
+  requireProof(!independentSummaries.includes(inheritedKey), 'qa_append_enrolled_inherited_summary');
+  const independentCandidates = independentRows.filter(row => independentSummaries.includes(row.sk.S));
+  assert.equal(independentCandidates.length, independentSummaries.length);
+  await makeDue(independentWork, independentTarget, finalSummaryQueue);
+  const independentClean = await drain(independentTarget, finalSummaryQueue, independentPk, independentRows, independentCandidates);
+  assert.deepEqual(await publishedView(independent, seasons), independentBefore);
+  assert.deepEqual(await get(independentPk, inheritedKey), inheritedBefore);
+
   const awards = originalRows.filter(row => row.sk.S.startsWith(originalPrefix + 'AWARD#') && row.entityType.S === awardType);
   const archivedAwards = awards.map(row => parse(row, awardType));
   const appendedAwards = archivedAwards.filter(award => award.sourceRevision === priorAppend.sourceRevision);
@@ -382,24 +423,58 @@ async function prove(client, options, recheck) {
   const scopeSource = await get(league, 'HISTORY_SOURCE');
   const archivedMeta = parse(originalRows.find(row => row.sk.S === originalPrefix + 'META'), 'playerHistoryGeneration');
   const activeMeta = parse(originalRows.find(row => row.sk.S === prefix(correctedId) + 'META'), 'playerHistoryGeneration');
-  const keptStates = new Set([...Object.values(archivedMeta.summaryKeys), ...Object.values(activeMeta.summaryKeys)]);
-  const eligible = originalRows.filter(row => {
-    if (!row.sk.S.startsWith(originalPrefix)) return false;
-    if (row.entityType.S === 'playerHistorySummary') return !keptStates.has(row.sk.S);
-    if (row.entityType.S !== 'playerHistoryFactIdentity') return false;
-    const { facts } = parse(row, 'playerHistoryFactIdentity');
-    const twin = originalRows.find(item => item.sk.S === originalPrefix + 'FACT#' + matchOrderKey(facts));
-    return twin?.entityType?.S === 'playerHistoryFact' && twin.data.S === row.data.S;
-  });
-  requireProof(eligible.some(row => row.entityType.S === 'playerHistoryFactIdentity') &&
-    eligible.some(row => row.entityType.S === 'playerHistorySummary'), 'qa_fixture_missing_both_result_candidates');
+  const priorAppendMeta = parse(originalRows.find(row => row.sk.S === prefix(appendId) + 'META'), 'playerHistoryGeneration');
+  const appendTarget = { ...target, generation: appendId };
+  const orderedWork = await workFor(target, orderedFactQueue);
+  const appendSummaryWork = await workFor(target, finalSummaryQueue);
+  const correctionSummaryWork = await workFor(appendTarget, finalSummaryQueue);
+  const appendSummaryKeys = pipeline.incremental.players[0].supersededSummaryKeys;
+  const currentSummaryKeys = new Set(Object.values(activeMeta.summaryKeys));
+  const correctionSummaryKeys = Object.values(priorAppendMeta.summaryKeys).filter(key => !currentSummaryKeys.has(key)).sort();
+  expectAutomatic(orderedWork, orderedFactQueue);
+  expectAutomatic(appendSummaryWork, finalSummaryQueue, appendSummaryKeys);
+  expectAutomatic(correctionSummaryWork, finalSummaryQueue, correctionSummaryKeys);
+  requireProof(correctionSummaryKeys.includes(pipeline.incremental.players[0].inheritedSummaryKey),
+    'qa_full_replacement_did_not_retire_detached_inherited_summary');
+  const orderedFacts = originalRows.filter(row => row.sk.S.startsWith(originalPrefix + 'FACT#'));
+  const eligible = originalRows.filter(row => row.sk.S.startsWith(originalPrefix + 'GAME#'));
+  requireProof(archivedMeta.storageVersion === 2 && orderedFacts.length > 0 && orderedFacts.length === eligible.length,
+    'qa_fixture_missing_compact_result_candidates');
+  for (const row of eligible) {
+    const guard = parse(row, 'playerHistoryFactIdentity');
+    const twin = orderedFacts.find(item => item.sk.S === originalPrefix + 'FACT#' + guard.orderKey);
+    requireProof(guard.version === 2 && twin && guard.factDigest === historyHash(twin.data.S), 'qa_compact_game_guard_does_not_match_fact');
+  }
   progress('qa-correction-enrollment-verified', { resultRows: eligible.length, awardRows: awards.length, appendedAwards: appendedAwards.length });
+  await makeDue(orderedWork, target, orderedFactQueue);
+  await assertInvokeScope(target, orderedFactQueue);
+  const guarded = await invoke(cleanupArn, {});
+  requireProof(guarded.enabled && guarded.held === 1 && guarded.deleted === 0, 'qa_ordered_fact_cleanup_did_not_wait_for_game_guard');
+  assert.deepEqual(await readRows(pk), originalRows);
+  const heldFacts = await workFor(target, orderedFactQueue);
+  requireProof(heldFacts && Date.parse(heldFacts.body.dueAt) > Date.now() + 23 * 60 * 60_000,
+    'qa_ordered_fact_guard_did_not_defer_request');
   await makeDue(automaticallyQueued, target, resultQueue);
   const real = await drain(target, resultQueue, pk, originalRows, eligible);
-  assert.deepEqual(await publishedView(playerId, seasonId), before);
+  assert.deepEqual(await publishedView(playerId, seasons), before);
+  await makeDue(heldFacts, target, orderedFactQueue);
+  const realFacts = await drain(target, orderedFactQueue, pk, real.remaining, orderedFacts);
+  assert.deepEqual(await publishedView(playerId, seasons), before);
+  const selectedSummaries = (rows, keys) => {
+    const selected = rows.filter(row => keys.includes(row.sk.S));
+    assert.equal(selected.length, keys.length);
+    return selected;
+  };
+  await makeDue(appendSummaryWork, target, finalSummaryQueue);
+  const realAppendSummaries = await drain(target, finalSummaryQueue, pk, realFacts.remaining,
+    selectedSummaries(realFacts.remaining, appendSummaryKeys));
+  await makeDue(correctionSummaryWork, appendTarget, finalSummaryQueue);
+  const realCorrectionSummaries = await drain(appendTarget, finalSummaryQueue, pk, realAppendSummaries.remaining,
+    selectedSummaries(realAppendSummaries.remaining, correctionSummaryKeys));
+  assert.deepEqual(await publishedView(playerId, seasons), before);
   await makeDue(automaticallyQueuedAwards, target, awardQueue);
-  const realAwards = await drain(target, awardQueue, pk, real.remaining, awards);
-  assert.deepEqual(await publishedView(playerId, seasonId), before);
+  const realAwards = await drain(target, awardQueue, pk, realCorrectionSummaries.remaining, awards);
+  assert.deepEqual(await publishedView(playerId, seasons), before);
   assert.deepEqual(await get(league, 'HISTORY_SOURCE'), scopeSource);
   requireProof(realAwards.remaining.filter(row => row.entityType.S === 'playerHistoryPublicationAudit').length >= 3,
     'qa_correction_publication_audits_unexercised');
@@ -419,7 +494,7 @@ async function prove(client, options, recheck) {
   await makeDue(automaticallyQueuedAppearances, target, appearanceQueue);
   const realAppearances = await drain(target, appearanceQueue, pk, realAwards.remaining, eligibleAppearances);
   assert.deepEqual(realAppearances.remaining.find(row => row.sk.S === seasonalLink.sk.S), seasonalLink);
-  assert.deepEqual(await publishedView(playerId, seasonId), before);
+  assert.deepEqual(await publishedView(playerId, seasons), before);
 
   const beforeDue = () => new Date(Date.now() - 5000).toISOString();
   const abandoned = createSealedUnpublished(originalRows, target);
@@ -434,9 +509,9 @@ async function prove(client, options, recheck) {
   assert.deepEqual(await get(pk, abandoned.metadata.sk.S), abandoned.metadata);
   assert.deepEqual(await get(pk, abandoned.seal.sk.S), abandoned.seal);
   requireProof(!await get(pk, auditKey(abandoned.retired.generation)), 'qa_unpublished_audit_changed');
-  assert.deepEqual(await publishedView(playerId, seasonId), before);
+  assert.deepEqual(await publishedView(playerId, seasons), before);
 
-  const synthetic = createSynthetic({ originalRows, target, activeRow, archive });
+  const synthetic = createSynthetic({ originalRows, target, activeRow, archive, seasonId });
   const seeded = requestRow(awardQueue, request(awardQueue, synthetic.target, beforeDue()));
   await assertInvokeScope(synthetic.target, awardQueue);
   const seed = [...synthetic.rows, seeded];
@@ -474,22 +549,56 @@ async function prove(client, options, recheck) {
   requireProof(large.batches.filter(value => value > 0).length >= 2, 'qa_cleanup_continuation_unexercised');
   assert.deepEqual(await publishedView(synthetic.target.playerId, synthetic.seasonId), detachedView);
 
-  await assertInvokeScope(synthetic.target, awardQueue);
-  requireProof((await invoke(cleanupArn, {})).enabled === true, 'qa_cleaner_disabled_during_retry');
+  const sample = orderedFacts.map(row => parse(row, 'playerHistoryFact')).find(({ facts }) => !facts.goals.length);
+  requireProof(sample, 'qa_archive_continuation_fact_fixture_missing');
+  const manyFacts = Array.from({ length: 30 }, (_, index) => {
+    const facts = { ...sample.facts, gameId: `archive-fact-${fixture}-${index}`,
+      kickoffAt: new Date(Date.parse(sample.facts.kickoffAt) + index * 1000).toISOString(),
+      roster: sample.facts.roster.map(member => member.playerId === playerId ? { ...member, playerId: synthetic.target.playerId } : member) };
+    return historyRow(synthetic.pk, prefix(synthetic.target.generation) + 'FACT#' + matchOrderKey(facts),
+      'playerHistoryFact', { ...sample, facts });
+  });
+  const manyFactTicket = requestRow(orderedFactQueue, request(orderedFactQueue, synthetic.target, beforeDue()));
+  await assertInvokeScope(synthetic.target, orderedFactQueue);
+  const seedFacts = [...manyFacts, manyFactTicket];
+  seedFacts.forEach(allow);
+  await write(seedFacts.map(insert));
+  const beforeManyFacts = await readRows(synthetic.pk);
+  requireProof(beforeManyFacts.length === large.remaining.length + manyFacts.length, 'qa_archive_continuation_seed_did_not_match');
+  const largeFacts = await drain(synthetic.target, orderedFactQueue, synthetic.pk, beforeManyFacts, manyFacts);
+  assert.deepEqual(largeFacts.batches.filter(value => value > 0), [25, 5]);
+  assert.deepEqual(largeFacts.remaining, large.remaining);
+  assert.deepEqual(await publishedView(synthetic.target.playerId, synthetic.seasonId), detachedView);
+
+  await assertInvokeScope(synthetic.target, orderedFactQueue);
+  const repeated = await invoke(cleanupArn, {});
+  requireProof(repeated.enabled && repeated.deleted === 0 && repeated.completed === 0 && repeated.inspected === 0,
+    'qa_repeated_cleanup_changed_scope');
   const references = ['HISTORY_WORK#' + live.sourceRevision, 'HISTORY_JOB#' + historyHash(playerId)];
   const replay = await invoke(workerArn, { Records: references.map((key, index) => ({
     eventSource: 'aws:sqs', messageId: randomUUID(), body: JSON.stringify({ version: 1, kind: index ? 'player' : 'work', leagueId, key })
   })) });
   assert.deepEqual(replay, { batchItemFailures: [] });
   assert.deepEqual(await readRows(pk), clearRetired.remaining);
-  assert.deepEqual(await readRows(synthetic.pk), large.remaining);
+  assert.deepEqual(await readRows(synthetic.pk), largeFacts.remaining);
+  assert.deepEqual(await readRows(independentPk), independentClean.remaining);
   assert.deepEqual(await get(league, 'HISTORY_SOURCE'), scopeSource);
   requireProof((await Promise.all(publicationQueues.map(queue => workFor(target, queue)))).every(work => !work) &&
     !await workFor(abandoned.retired, retiredOutputQueue) &&
-    !await workFor(synthetic.target, resultQueue) && !await workFor(synthetic.target, awardQueue), 'qa_cleanup_request_reappeared_after_retry');
+    !await workFor(synthetic.target, resultQueue) && !await workFor(synthetic.target, awardQueue) &&
+    !await workFor(target, orderedFactQueue) && !await workFor(synthetic.target, orderedFactQueue) &&
+    !await workFor(target, finalSummaryQueue) && !await workFor(appendTarget, finalSummaryQueue) &&
+    !await workFor(independentTarget, finalSummaryQueue), 'qa_cleanup_request_reappeared_after_retry');
   recheck();
   return { environment: 'qa', table, head: options.head, runId: options.runId, fixture,
     incrementalDidNotScheduleSharedProjection: true,
+    compactRebuild: pipeline.afterCorrection.participant.compactRebuild,
+    appendSummaryRetirement: { rows: independentCandidates.length, batches: independentClean.batches,
+      inheritedSeasonUnchanged: true, liveResultsAndAuditsUnchanged: true },
+    displacedSummaryRetirement: { rows: appendSummaryKeys.length + correctionSummaryKeys.length,
+      batches: [...realAppendSummaries.batches, ...realCorrectionSummaries.batches], retiredKeysRecorded: true },
+    orderedFactRetirement: { rows: orderedFacts.length, batches: realFacts.batches, deferredWhileGameGuardsExisted: true,
+      continuationRows: manyFacts.length, continuationBatches: largeFacts.batches, liveResultsAndAuditsUnchanged: true },
     scheduledAfterCorrection: { resultRows: eligible.length, batches: real.batches, awardRows: awards.length, awardBatches: realAwards.batches,
       appendedAwards: appendedAwards.length, stableAwardIdentityAndEarnedDate: true, sourceAndPublicResultsUnchanged: true },
     detachedAppearances: { rows: eligibleAppearances.length, batches: realAppearances.batches, differentSeasonalLinkPreserved: true },

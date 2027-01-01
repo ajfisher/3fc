@@ -43,12 +43,19 @@ identity. Reinstating the same facts restores the same milestone and earned date
 A complete replacement can retire intermediate summary states and redundant
 duplicate-game facts from the displaced projection. It can also retire awards
 after the grace period once the award range serves no live publication and no
-job or comparison holds the generation. Keep every final career and season
-summary and ordered match fact from published generations, generation metadata,
-and append-only publication audits. Intermediate states never enter the final
-summary map inherited by subsequent appends. The cleanup worker checks the
-archived and active publications' saved summary keys. It keeps duplicate-game
-facts whenever their exact ordered facts are unavailable or differ.
+job or comparison holds the generation. Keep generation metadata and
+append-only publication audits. The cleanup worker checks archived and active
+summary maps, including inherited keys, before retiring a displaced final
+summary. A detached ordered match fact can retire after its duplicate-game
+guard is gone. The guard can retire only while its exact ordered fact remains
+available. Replay uses the authoritative game records and the current rules.
+
+A compact rebuild stores the ordered fact body once. Its duplicate-game check
+stores the game and order keys, collection checkpoint and a digest of the exact
+fact. Evaluation saves a single working accumulator per scope in the same
+transaction as the evaluation cursor. After evaluation the final keys are
+published without copying the states. Running legacy rebuilds keep their
+original write format so an update can resume them safely.
 
 A detached projection's full match appearance can be removed when an appearance
 at the same career or season key in the live projection has the identical

@@ -2,14 +2,17 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { GetItemCommand, QueryCommand, TransactGetItemsCommand, TransactWriteItemsCommand,
   type TransactWriteItem } from '@aws-sdk/client-dynamodb';
+import { ACHIEVEMENT_RULE_VERSION } from '@3fc/contracts';
 import { matchOrderKey, type MatchFacts } from '../achievements/facts.js';
+import { createHistoryCoverage, extendHistoryCoverage, HISTORY_COVERAGE_SK, HISTORY_COVERAGE_TYPE } from '../data/player-history-coverage.js';
 import { historyHash, historyKey, historyRow, PlayerHistoryError, type HistoryGeneration, type HistoryItem } from '../data/player-history-model.js';
 import { historyRetirementKeys, historyStagingPrefix, reviewHistoryRetirement,
   type HistoryRetirementEvidence, type HistoryRetirementReason } from '../data/player-history-retirement-policy.js';
 import {
-  HistoryRetirementWorker, historyAwardRetirementPartition, historyResultRetirementPartition,
+  HistoryRetirementWorker, historyArchiveRetirementPartition, historyAwardRetirementPartition, historyResultRetirementPartition,
   historyRetiredOutputRetirementPartition, historyRetirementPartition, requestHistoryAwardRetirement,
-  requestHistoryResultRetirement, requestHistoryRetiredOutputRetirement, requestHistoryRetirement
+  requestHistoryArchivedFactRetirement, requestHistoryArchivedSummaryRetirement, requestHistoryResultRetirement,
+  requestHistoryRetiredOutputRetirement, requestHistoryRetirement
 } from '../data/player-history-retirement.js';
 import { historyStagingOpen } from '../data/player-history-staging.js';
 import { PlayerHistoryStore } from '../data/player-history-store.js';
@@ -343,6 +346,7 @@ function resultFixture() {
   const queued = () => [...client.items.values()].filter(row => row.pk!.S === historyResultRetirementPartition);
   const queuedAwards = () => [...client.items.values()].filter(row => row.pk!.S === historyAwardRetirementPartition);
   const queuedRetiredOutputs = () => [...client.items.values()].filter(row => row.pk!.S === historyRetiredOutputRetirementPartition);
+  const queuedArchive = () => [...client.items.values()].filter(row => row.pk!.S === historyArchiveRetirementPartition);
   const partition = () => [...client.items.values()].filter(row => row.pk!.S === outputPk)
     .sort((a,b) => Buffer.compare(Buffer.from(a.sk!.S!), Buffer.from(b.sk!.S!)));
   async function prepare(rebuild: HistoryGeneration, matches: MatchFacts[]) {
@@ -362,15 +366,18 @@ function resultFixture() {
     return worker.run();
   }
   return {
-    client, store, partition, queued, queuedAwards, queuedRetiredOutputs, prepare,
+    client, store, partition, queued, queuedAwards, queuedRetiredOutputs, queuedArchive, prepare,
+    clearOutputQueues() {
+      for (const ticket of [...queued(), ...queuedAwards(), ...queuedRetiredOutputs(), ...queuedArchive()]) client.items.delete(itemId(ticket));
+    },
     resultWorkOnly() {
-      for (const ticket of [...queuedAwards(), ...queuedRetiredOutputs()]) client.items.delete(itemId(ticket));
+      for (const ticket of [...queuedAwards(), ...queuedRetiredOutputs(), ...queuedArchive()]) client.items.delete(itemId(ticket));
     },
     awardWorkOnly() {
-      for (const ticket of [...queued(), ...queuedRetiredOutputs()]) client.items.delete(itemId(ticket));
+      for (const ticket of [...queued(), ...queuedRetiredOutputs(), ...queuedArchive()]) client.items.delete(itemId(ticket));
     },
     retiredOutputWorkOnly() {
-      for (const ticket of [...queued(), ...queuedAwards()]) client.items.delete(itemId(ticket));
+      for (const ticket of [...queued(), ...queuedAwards(), ...queuedArchive()]) client.items.delete(itemId(ticket));
     },
     async publish(rebuild: HistoryGeneration, matches: MatchFacts[]) {
       await prepare(rebuild, matches);
@@ -390,7 +397,15 @@ function resultFixture() {
         TransactItems: [requestHistoryRetiredOutputRetirement(table, target, family, at)]
       }));
     },
-    runRetiredOutputDue: () => runQueueDue(queuedRetiredOutputs())
+    runRetiredOutputDue: () => runQueueDue(queuedRetiredOutputs()),
+    runArchiveDue: () => runQueueDue(queuedArchive()),
+    async enqueueArchivedFacts() {
+      await client.send(new TransactWriteItemsCommand({ TransactItems: [requestHistoryArchivedFactRetirement(table, target, at)] }));
+    },
+    async enqueueArchivedSummaries(publishedGeneration: string, summaryKeys: readonly string[]) {
+      await client.send(new TransactWriteItemsCommand({ TransactItems: [requestHistoryArchivedSummaryRetirement(table,
+        { ...target, generation: publishedGeneration }, summaryKeys, at)] }));
+    }
   };
 }
 
@@ -475,6 +490,7 @@ test('a superseded identifier stays held while its projection and untouched-seas
   assert(winter.startsWith(targetOutputPrefix));
   const before = f.partition(), published = await liveResult(f.store);
 
+  f.clearOutputQueues();
   await f.enqueue();
   assert.equal((await f.runDue()).held, 1);
   assert.deepEqual(f.partition(), before);
@@ -591,6 +607,7 @@ test('a live shared award projection stays held and an award can be reinstated a
   assert(await f.store.appendFinishedGame({ context: resultSpec(newer, 'append').context, predecessor: old,
     calculatedAt: at, facts: resultFacts(2, 'append'), actions: [] }));
   const shared = f.partition();
+  f.clearOutputQueues();
   await f.enqueueAward();
   assert.equal((await f.runAwardDue()).held, 1);
   assert.deepEqual(f.partition(), shared);
@@ -677,6 +694,7 @@ test('appearance cleanup holds a still-shared live projection after an increment
     calculatedAt: at, facts: resultFacts(2, 'append'), actions: [] }));
   assert.deepEqual(f.queuedRetiredOutputs(), []);
 
+  f.clearOutputQueues();
   await f.enqueueRetiredOutput('career-appearance');
   const before = f.partition(), published = await liveResult(f.store);
   const result = await f.runRetiredOutputDue();
@@ -750,4 +768,130 @@ test('retired output cleanup holds the whole page for references, remaining scra
     assert.deepEqual(f.partition(), before, reason);
     assert.deepEqual(f.client.get(item), item, reason);
   }
+});
+
+test('archived ordered facts wait for verified duplicate guard retirement and compare guard absence at deletion', async () => {
+  const f = resultFixture();
+  const match = resultFacts(1, 'old');
+  await f.publish(spec, [match]);
+  await f.publish(resultSpec(newer, 'new'), [resultFacts(1, 'new')]);
+  f.clearOutputQueues();
+  const fact = f.client.get(historyKey(outputPk, `${targetOutputPrefix}FACT#${matchOrderKey(match)}`))!;
+  const guardKey = historyKey(outputPk, `${targetOutputPrefix}GAME#${historyHash(match.gameId)}`);
+  const identity = { version: 2, gameId: match.gameId, orderKey: matchOrderKey(match),
+    factDigest: historyHash(fact.data!.S!), collectionVersion: value(fact).collectionVersion };
+  const guard = fromKey(guardKey, 'playerHistoryFactIdentity', identity);
+  f.client.put(guard);
+  const published = await liveResult(f.store);
+  await f.enqueueArchivedFacts();
+  const held = await f.runArchiveDue();
+  assert.equal(held.held, 1);
+  assert.deepEqual(f.client.get(fact), fact);
+
+  await f.enqueue();
+  await f.runDue();
+  f.client.put(fromKey(guardKey, 'playerHistoryFactIdentity', { ...identity, factDigest: 'f'.repeat(64) }));
+  assert.equal((await f.runDue()).held, 1, 'a compact guard without an exact digest match is kept');
+  assert(f.client.get(guard));
+  f.client.put(guard);
+  assert.equal((await f.runDue()).deleted, 1, 'the older result cleanup accepts a verified versioned guard');
+  assert.equal(f.client.get(guard), undefined);
+  assert.deepEqual(f.client.get(fact), fact);
+
+  f.client.beforeNextWrite = () => f.client.put(guard);
+  assert.equal((await f.runArchiveDue()).conflicted, 1);
+  assert.deepEqual(f.client.get(fact), fact);
+  f.client.items.delete(itemId(guard));
+  f.client.loseNextAck = true;
+  await assert.rejects(f.runArchiveDue(), /lost acknowledgement/);
+  assert.equal(f.client.get(fact), undefined);
+  assert.deepEqual(f.queuedArchive(), []);
+  assert(f.client.get(keys.metadata));
+  assert(f.client.get(keys.generationAudit));
+  assert.deepEqual(await liveResult(f.store), published);
+});
+
+test('archived summary cleanup only deletes displaced keys even while the former generation serves the live projection', async () => {
+  const f = resultFixture();
+  const prior = await f.publish(spec, [resultFacts(1, 'old'), resultFacts(2, 'old')]);
+  f.client.put(currentSource('append'));
+  assert(await f.store.appendFinishedGame({ context: resultSpec(newer, 'append').context, predecessor: prior,
+    calculatedAt: at, facts: resultFacts(4, 'append'), actions: [] }));
+  f.clearOutputQueues();
+  const formerMeta = value(f.client.get(keys.metadata)!);
+  const former = formerMeta.summaryKeys as Record<string, string>;
+  const winter = former[`SEASON#${historyHash('winter')}`]!, spring = former[`SEASON#${historyHash('spring')}`]!;
+  const stale = [former.CAREER!, spring].sort();
+  const published = await liveResult(f.store);
+
+  await f.enqueueArchivedFacts();
+  assert.equal((await f.runArchiveDue()).held, 1, 'ordered input stays live while its projection is shared');
+  f.clearOutputQueues();
+  await f.enqueueArchivedSummaries(target.generation, Object.values(former));
+  assert.equal((await f.runArchiveDue()).deleted, 2);
+  assert.deepEqual(f.queuedArchive(), []);
+  for (const sk of stale) assert.equal(f.client.get(historyKey(outputPk, sk)), undefined);
+  assert(f.client.get(historyKey(outputPk, winter)));
+  assert.deepEqual(value(f.client.get(keys.metadata)!), { ...formerMeta, retiredSummaryKeys: stale });
+  assert(f.client.get(keys.generationAudit));
+  assert.deepEqual(await liveResult(f.store), published);
+});
+
+test('archived summary retirement pins the metadata and references of the physical owner of an inherited state', async () => {
+  const f = resultFixture();
+  const prior = await f.publish(spec, [resultFacts(1, 'old'), resultFacts(2, 'old')]);
+  f.client.put(currentSource('append'));
+  assert(await f.store.appendFinishedGame({ context: resultSpec(newer, 'append').context, predecessor: prior,
+    calculatedAt: at, facts: resultFacts(4, 'append'), actions: [] }));
+  const previous = (await f.store.getPublication(target.leagueId, target.playerId))!;
+  const previousMetaKey = historyRetirementKeys({ ...target, generation: previous.generation }).metadata;
+  const inherited = value(f.client.get(previousMetaKey)!).summaryKeys[`SEASON#${historyHash('winter')}`];
+  assert(inherited.startsWith(targetOutputPrefix));
+  await f.publish(resultSpec(replacement, 'new'), [resultFacts(1, 'new'), resultFacts(2, 'new'), resultFacts(4, 'new')]);
+  f.clearOutputQueues();
+  const summary = f.client.get(historyKey(outputPk, inherited))!;
+  const published = await liveResult(f.store);
+  await f.enqueueArchivedSummaries(previous.generation, [inherited]);
+
+  f.client.beforeNextWrite = () => f.client.put(compare(null));
+  assert.equal((await f.runArchiveDue()).conflicted, 1);
+  assert.deepEqual(f.client.get(summary), summary);
+  assert.equal((await f.runArchiveDue()).held, 1);
+  assert.deepEqual(f.client.get(summary), summary);
+  f.client.items.delete(itemId(keys.comparison));
+  assert.equal((await f.runArchiveDue()).deleted, 1);
+  assert.equal(f.client.get(summary), undefined);
+  assert.deepEqual(value(f.client.get(previousMetaKey)!).retiredSummaryKeys, [inherited]);
+  assert(f.client.get(keys.metadata));
+  assert(f.client.get(keys.generationAudit));
+  assert.deepEqual(await liveResult(f.store), published);
+});
+
+test('archive cleanup requires current coverage when the published source revision is older', async () => {
+  const f = resultFixture();
+  await f.publish(spec, [resultFacts(1, 'old')]);
+  const current = resultSpec(newer, 'new');
+  const readinessRevision = 'readiness';
+  await f.publish({ ...current, context: { ...current.context, readinessRevision, ruleVersion: ACHIEVEMENT_RULE_VERSION } },
+    [resultFacts(1, 'new')]);
+  f.clearOutputQueues();
+  const careerKey = value(f.client.get(keys.metadata)!).summaryKeys.CAREER;
+  const career = f.client.get(historyKey(outputPk, careerKey))!;
+  f.client.put(currentSource('later'));
+  await f.enqueueArchivedSummaries(target.generation, [careerKey]);
+  assert.equal((await f.runArchiveDue()).held, 1);
+  assert.deepEqual(f.client.get(career), career);
+
+  const coverageKey = historyKey(keys.source.pk!.S!, HISTORY_COVERAGE_SK);
+  const base = createHistoryCoverage(target.leagueId, 'new', readinessRevision);
+  const unaffected = fromKey(coverageKey, HISTORY_COVERAGE_TYPE, extendHistoryCoverage(base, 'later', ['other'], 'another-game'));
+  const affected = fromKey(coverageKey, HISTORY_COVERAGE_TYPE, extendHistoryCoverage(base, 'later', [target.playerId], 'another-game'));
+  f.client.put(unaffected);
+  f.client.beforeNextWrite = () => f.client.put(affected);
+  assert.equal((await f.runArchiveDue()).conflicted, 1);
+  assert.equal((await f.runArchiveDue()).held, 1);
+  assert.deepEqual(f.client.get(career), career);
+  f.client.put(unaffected);
+  assert.equal((await f.runArchiveDue()).deleted, 1);
+  assert.equal(f.client.get(career), undefined);
 });
