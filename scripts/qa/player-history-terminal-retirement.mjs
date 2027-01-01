@@ -379,7 +379,8 @@ async function prove(client, { head, runId, fixture, pipeline, recheck }) {
   assert.deepEqual(await rows(partition), before);
   assert.deepEqual(await store.getSummary(leagueId, playerId, career), liveBefore);
   assert.deepEqual(await rows(league, 'HISTORY_GAME_FACT#'), cachedBefore);
-  assert.equal(invokeCleaner(null).deleted, 0, 'qa_terminal_retry_removed_extra_rows');
+  const repeatedCleanup = await invokeCleaner(null);
+  assert.equal(repeatedCleanup.deleted, 0, 'qa_terminal_retry_removed_extra_rows');
   const ref = { version: 1, kind: 'player', leagueId, key: `HISTORY_JOB#${historyHash(playerId)}` };
   assert.deepEqual(invoke(worker, { Records: [{ eventSource: 'aws:sqs', messageId: randomUUID(), body: JSON.stringify(ref) }] }),
     { batchItemFailures: [] });
