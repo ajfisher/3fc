@@ -6,7 +6,7 @@ import { ACHIEVEMENT_RULE_VERSION, TEAM_IDS } from '@3fc/contracts';
 import { publicUnlock, type AchievementAccumulator } from '../achievements/evaluate.js';
 import { historyQueueReferenceSchema, type HistoryQueueReference } from '../history-transport.js';
 import { PlayerIdentityPlanner, PlayerIdentityError, identityCondition, identityDirectorySk, identityGameSk, identityTombstoneSk,
-  type IdentitySnapshot } from './player-identity.js';
+  validateRetiredPlayer, type IdentitySnapshot } from './player-identity.js';
 import { HistorySource } from './player-history-source.js';
 import { HistoryGameFacts } from './player-history-game-facts.js';
 import { ResumableHistoryCollector } from './player-history-collector.js';
@@ -58,6 +58,7 @@ const directorySchema = z.object({ playerId: text, active: z.boolean() });
 const directoryReceiptSchema = (leagueId: string) => z.object({ version: z.literal(1), leagueId: z.literal(leagueId), directoryData: text,
   readinessRevision: text, workKey: z.string().regex(/^HISTORY_WORK#[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i) }).strict();
 export const historyJobKey = (playerId: string) => `HISTORY_JOB#${historyHash(playerId)}`;
+export const historyComparisonRevisionKey = (playerId: string) => `HISTORY_COMPARE_REVISION#${historyHash(playerId)}`;
 const semanticAchievements = (state: AchievementAccumulator | null) => state ? {
   counts: state.counts, uncertain: [...state.uncertain].sort(), runs: state.runs,
   first: state.first === undefined ? null : Object.entries(state.first).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([id, award]) => [id, publicUnlock(award!)]),
@@ -191,6 +192,10 @@ export class HistoryCoordinator {
       // Contending duplicate delivery never starts a speculative second checkpoint.
       // The next delivery rereads the durable state. Other failures retain SQS retry/DLQ.
       if (conditional(error) || (error instanceof PlayerHistoryError && error.code === 'history_changed')) return { done: false };
+      if (error instanceof PlayerIdentityError && error.code === 'player_deleted') {
+        if (ref.kind !== 'player') return { done: false }; // Reread the directory and restart a stale sweep.
+        if (await this.retiredPlayerJob(ref.leagueId, ref.key)) return { done: true };
+      }
       throw error;
     }
   }
@@ -200,9 +205,19 @@ export class HistoryCoordinator {
       .parse(historyBody(item, 'PLAYER_IDENTITY_TOMBSTONE', sk, 'playerIdentityTombstone'));
     return item;
   }
+  private async retiredPlayerJob(leagueId: string, jobKey: string): Promise<boolean> {
+    const playerHash = jobKey.slice('HISTORY_JOB#'.length);
+    const pk = 'PLAYER_IDENTITY_TOMBSTONE', sk = `PLAYER#${playerHash}`, item = await this.get(pk, sk);
+    if (!item) return false;
+    const marker = validateRetiredPlayer(historyBody(item, pk, sk, 'playerIdentityTombstone'), playerHash);
+    return marker.leagueId === leagueId && marker.historyJobKey === jobKey;
+  }
   private async processPlayer(ref: HistoryQueueReference): Promise<{ done: boolean }> {
     const pk = `LEAGUE#${ref.leagueId}`, item = await this.get(pk, ref.key);
-    if (!item) failure('Durable player job is missing.');
+    if (!item) {
+      if (await this.retiredPlayerJob(ref.leagueId, ref.key)) return { done: true };
+      return failure('Durable player job is missing.');
+    }
     const job = this.job(item!, ref.leagueId, ref.key);
     const deleted = await this.deletedLeague(ref.leagueId);
     if (deleted) {
@@ -529,8 +544,18 @@ export class HistoryCoordinator {
   async startComparison(leagueId: string, playerId: string): Promise<string> {
     const context = await this.source.captureContext(leagueId, playerId), comparisonId = randomUUID();
     const spec: HistoryGeneration = { generation: comparisonId, context, calculatedAt: this.now() };
-    await this.transact([...context.checks, this.put(null, `LEAGUE#${leagueId}`, `HISTORY_COMPARE#${comparisonId}`,
-      'playerHistoryComparison', { version: 1, leagueId, playerId: context.playerId, spec, result: null })]);
+    const pk = `LEAGUE#${leagueId}`, revisionKey = historyComparisonRevisionKey(context.playerId);
+    const previous = await this.get(pk, revisionKey);
+    if (previous) {
+      z.object({ leagueId: z.literal(leagueId), playerId: z.literal(context.playerId), revision: z.uuid() }).strict()
+        .parse(historyBody(previous, pk, revisionKey, 'playerHistoryComparisonRevision'));
+    }
+    await this.transact([
+      ...context.checks,
+      this.put(previous, pk, revisionKey, 'playerHistoryComparisonRevision', { leagueId, playerId: context.playerId, revision: comparisonId }),
+      this.put(null, pk, `HISTORY_COMPARE#${comparisonId}`, 'playerHistoryComparison',
+        { version: 1, leagueId, playerId: context.playerId, spec, result: null }),
+    ]);
     return comparisonId;
   }
   async stepComparison(leagueId: string, comparisonId: string): Promise<{ done: boolean; result: unknown }> {

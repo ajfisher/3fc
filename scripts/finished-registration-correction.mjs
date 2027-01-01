@@ -2,8 +2,10 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
-  DescribeTableCommand, DynamoDBClient, GetItemCommand, QueryCommand, TransactWriteItemsCommand,
+  DescribeTableCommand, DynamoDBClient, GetItemCommand, QueryCommand, ScanCommand, TransactWriteItemsCommand,
 } from '@aws-sdk/client-dynamodb';
 
 const accountId = '301691475109';
@@ -34,7 +36,7 @@ async function readManifest(path) {
   return manifest;
 }
 
-function awsEnvironment() {
+export function awsEnvironment() {
   if (Object.entries(process.env).some(([name, value]) => name.startsWith('AWS_ENDPOINT_URL') && value)) {
     fail('Remove custom AWS endpoint settings before running the correction.');
   }
@@ -55,7 +57,7 @@ function awsEnvironment() {
   return env;
 }
 
-function awsJson(args, env, failureMessage) {
+export function awsJson(args, env, failureMessage) {
   try {
     return JSON.parse(execFileSync('aws', [...args, '--region', region, '--output', 'json'], {
       env, encoding: 'utf8', timeout: 20_000, stdio: ['ignore', 'pipe', 'pipe'],
@@ -65,7 +67,7 @@ function awsJson(args, env, failureMessage) {
   }
 }
 
-function authenticate(profile) {
+export function authenticate(profile) {
   const env = awsEnvironment();
   const exported = awsJson(['configure', 'export-credentials', `--profile=${profile}`, '--format', 'process'], env,
     'Could not load AWS credentials for the selected profile. Check that its SSO session is active.');
@@ -89,7 +91,7 @@ function authenticate(profile) {
   };
 }
 
-async function verifyTable(client, stage, tableId) {
+export async function verifyTable(client, stage, tableId) {
   const tableName = `3fc-${stage}-app`;
   const tableArn = `arn:aws:dynamodb:${region}:${accountId}:table/${tableName}`;
   let table;
@@ -106,10 +108,11 @@ async function verifyTable(client, stage, tableId) {
   return tableArn;
 }
 
-function scopedClient(client, tableArn, operation) {
+export function scopedClient(client, tableArn, operation, allowScan = false) {
   return {
     send(command) {
-      const read = (command instanceof GetItemCommand || command instanceof QueryCommand) && command.input.TableName === tableArn;
+      const read = (command instanceof GetItemCommand || command instanceof QueryCommand ||
+        (allowScan && command instanceof ScanCommand)) && command.input.TableName === tableArn;
       const write = operation === 'apply' && command instanceof TransactWriteItemsCommand && command.input.TransactItems?.length &&
         command.input.TransactItems.every(item => (item.ConditionCheck ?? item.Delete ?? item.Put ?? item.Update)?.TableName === tableArn);
       if (!read && !write) fail('The command exceeded the reviewed DynamoDB scope.');
@@ -150,7 +153,9 @@ async function main(args) {
   }
 }
 
-main(process.argv.slice(2)).catch(error => {
-  process.stderr.write(`${error instanceof OperatorError ? error.message : 'The correction command could not finish.'}\n`);
-  process.exitCode = 1;
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main(process.argv.slice(2)).catch(error => {
+    process.stderr.write(`${error instanceof OperatorError ? error.message : 'The correction command could not finish.'}\n`);
+    process.exitCode = 1;
+  });
+}
