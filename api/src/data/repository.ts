@@ -28,7 +28,7 @@ import { OwnedPlayerJoinService } from "./owned-player-join.js";
 import { historyGameMutationItems, historyMutationItems, sendHistoryTransaction } from "./player-history-work.js";
 import { IdentityReadCache } from "./identity-read-cache.js";
 import { PlayerIdentityPlanner, PlayerIdentityError, boundedIdentityTransaction,
-  identityCondition, identityDirectorySk, validateIdentity, validPlayerIdentityId,
+  identityCondition, identityDirectorySk, retiredPlayerSk, validateIdentity, validPlayerIdentityId,
   type IdentityControl, type IdentitySnapshot, type ResolvedPlayerIdentity } from "./player-identity.js";
 import { directoryGameSamples, type DirectoryGameSample } from "./player-directory-games.js";
 import {
@@ -3604,12 +3604,15 @@ export class ThreeFcRepository {
         const chunk = ids.slice(start, start + 20);
         await cache.prefetch(chunk.flatMap(id => ["PROFILE", "IDENTITY"].map(sk => ({ pk: playerPk(id), sk }))));
         const roots = new Set<string>();
+        const legacyMarkerKeys: Array<{ pk: string; sk: string }> = [];
         for (const id of chunk) {
           if (!await profile(playerPk(id), profileSk())) continue;
           const value = await identity(id);
           if (value) roots.add(value.rootId);
+          else legacyMarkerKeys.push({ pk: "PLAYER_IDENTITY_TOMBSTONE", sk: retiredPlayerSk(id) });
         }
-        await cache.prefetch([...roots].flatMap(id => ["PROFILE", "IDENTITY"].map(sk => ({ pk: playerPk(id), sk }))));
+        await cache.prefetch([...legacyMarkerKeys, ...[...roots].flatMap(id =>
+          ["PROFILE", "IDENTITY"].map(sk => ({ pk: playerPk(id), sk })))]);
         const memberKeys: Array<{ pk: string; sk: string }> = [];
         for (const id of roots) {
           const root = await identity(id);

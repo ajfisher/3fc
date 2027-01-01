@@ -2,6 +2,7 @@ import { GetItemCommand, QueryCommand, type AttributeValue, type GetItemCommandO
 import { createHash, randomUUID } from "node:crypto";
 import { IdentityReadCache, type IdentityReadKey } from "./identity-read-cache.js";
 import { PlayerIdentityError } from "./player-identity-error.js";
+import { historyHash } from "./player-history-model.js";
 export { PlayerIdentityError } from "./player-identity-error.js";
 
 // Transaction planning only. The repository owns the single commit containing
@@ -24,6 +25,15 @@ export interface PlayerIdentity {
   displayName: string;
   formerNames: string[];
 }
+export interface RetiredPlayer {
+  kind: "player";
+  ids: [string];
+  leagueId: string;
+  retiredAt: string;
+  scopeHash: string;
+  fingerprint: string;
+  historyJobKey: string;
+}
 export interface ResolvedPlayerIdentity {
   original: IdentitySnapshot<PlayerIdentity>;
   root: IdentitySnapshot<PlayerIdentity>;
@@ -43,6 +53,7 @@ export const identityDirectorySk = (playerId: string): string => projectionKey("
 export const identityGameSk = (gameId: string): string => projectionKey("GAME", gameId);
 export const identityLeagueSk = (leagueId: string): string => projectionKey("LEAGUE", leagueId);
 export const identityTombstoneSk = (kind: "game" | "season" | "league", ids: string[]): string => projectionKey(kind, ...ids);
+export const retiredPlayerSk = (playerId: string): string => `PLAYER#${historyHash(playerId)}`;
 export const IDENTITY_CONTROL_KEY = { pk: "PLAYER_IDENTITY", sk: "CONTROL" } as const;
 export const IDENTITY_MAX_MEMBERS = 20;
 
@@ -86,6 +97,17 @@ export function validateIdentity(value: unknown, playerId: string): PlayerIdenti
       !v.members.every(validPlayerIdentityId)) return invalid();
   if (v.rootId === playerId ? !v.members.includes(playerId) : v.members.length !== 0) return invalid();
   return v as PlayerIdentity;
+}
+export function validateRetiredPlayer(value: unknown, playerHash: string): RetiredPlayer {
+  const marker = value as Partial<RetiredPlayer> | null;
+  const digest = /^[a-f0-9]{64}$/;
+  if (!marker || marker.kind !== "player" || !Array.isArray(marker.ids) || marker.ids.length !== 1 ||
+      !validPlayerIdentityId(marker.ids[0]) || historyHash(marker.ids[0]) !== playerHash ||
+      !text(marker.leagueId) || !date(marker.retiredAt) ||
+      !text(marker.scopeHash) || !digest.test(marker.scopeHash) ||
+      !text(marker.fingerprint) || !digest.test(marker.fingerprint) ||
+      marker.historyJobKey !== `HISTORY_JOB#${playerHash}`) return invalid();
+  return marker as RetiredPlayer;
 }
 export function validateControl(value: unknown): IdentityControl {
   const v = value as Partial<IdentityControl> | null;
@@ -459,6 +481,12 @@ export class PlayerIdentityPlanner {
     const pk = `PLAYER#${playerId}`, sk = "IDENTITY";
     const item = await this.get(pk, sk);
     if (!item) {
+      const retiredPk = "PLAYER_IDENTITY_TOMBSTONE", retiredSk = retiredPlayerSk(playerId);
+      const retired = await this.get(retiredPk, retiredSk);
+      if (retired) {
+        validateRetiredPlayer(parse(retired, retiredPk, retiredSk, "playerIdentityTombstone"), retiredSk.slice("PLAYER#".length));
+        throw new PlayerIdentityError("player_deleted", 410, "This player profile is no longer available.");
+      }
       if (!text(fallbackName)) return invalid();
       const root = { pk, sk, item: null, value: { playerId, rootId: playerId, members: [playerId],
         identityVersion: 0, writeVersion: "legacy", displayName: fallbackName, formerNames: [] } };
@@ -491,8 +519,16 @@ export class PlayerIdentityPlanner {
   planRevision(identity: ResolvedPlayerIdentity, now: string, ownershipChanged = false): TransactWriteItem[] {
     const version = identity.root.value.identityVersion + (ownershipChanged ? 1 : 0);
     if (!Number.isSafeInteger(version)) return invalid();
+    const checks: TransactWriteItem[] = [];
+    if (!identity.root.item) {
+      // A writer can observe an absent identity on either side of retirement.
+      // Require the retirement marker to still be absent when creating a root.
+      checks.push(identityCondition(this.tableName, { pk: "PLAYER_IDENTITY_TOMBSTONE",
+        sk: retiredPlayerSk(identity.root.value.playerId), item: null, value: null }));
+    }
+    if (identity.original.pk !== identity.root.pk) checks.push(identityCondition(this.tableName, identity.original));
     return [
-      ...(identity.original.pk !== identity.root.pk ? [identityCondition(this.tableName, identity.original)] : []),
+      ...checks,
       identityPut(this.tableName, identity.root, "playerIdentity", {
         ...identity.root.value, identityVersion: version, writeVersion: randomUUID(),
       }, now),

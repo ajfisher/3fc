@@ -5,7 +5,7 @@ import { PLAYER_PRESENTATION_SK, playerPresentationSchema } from './player-profi
 import { IdentityReadCache } from './identity-read-cache.js';
 import { readPlayerClaimsRevision } from './player-claims-revision.js';
 import { PlayerIdentityPlanner, PlayerIdentityError, identityCondition, identityDirectorySk, identityLeagueSk,
-  identityTombstoneSk, validPlayerIdentityId, boundedIdentityTransaction, type IdentityClient, type IdentitySnapshot } from './player-identity.js';
+  identityTombstoneSk, retiredPlayerSk, validateRetiredPlayer, validPlayerIdentityId, boundedIdentityTransaction, type IdentityClient, type IdentitySnapshot } from './player-identity.js';
 import { historyBody, historyHash, historyKey, type HistoryItem } from './player-history-model.js';
 
 type Data = Record<string, unknown>;
@@ -88,7 +88,14 @@ export class PlayerProfileAccess {
     const roots = new Set<string>();
     for (const id of originals) {
       const hint = await this.read(scope.cache, `PLAYER#${id}`, 'IDENTITY', 'playerIdentity');
-      if (!hint.item || !validPlayerIdentityId(hint.value.rootId)) return unavailable();
+      if (!hint.item) {
+        const pk = 'PLAYER_IDENTITY_TOMBSTONE', sk = retiredPlayerSk(id);
+        await scope.cache.prefetch([{ pk, sk }]);
+        const retired = await this.read(scope.cache, pk, sk, 'playerIdentityTombstone');
+        if (retired.item && validateRetiredPlayer(retired.value, historyHash(id)).leagueId === leagueId) return denied();
+        return unavailable();
+      }
+      if (!validPlayerIdentityId(hint.value.rootId)) return unavailable();
       roots.add(hint.value.rootId);
     }
     await scope.cache.prefetch([...roots].map(id => ({ pk: `PLAYER#${id}`, sk: 'IDENTITY' })));
