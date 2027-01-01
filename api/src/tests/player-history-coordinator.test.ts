@@ -4,7 +4,7 @@ import test from 'node:test';
 import { BatchGetItemCommand, GetItemCommand, QueryCommand, TransactWriteItemsCommand, type TransactWriteItem } from '@aws-sdk/client-dynamodb';
 import { ACHIEVEMENT_RULE_VERSION } from '@3fc/contracts';
 import { ResumableHistoryCollector } from '../data/player-history-collector.js';
-import { HistoryCoordinator, historyJobKey, publicationCurrent } from '../data/player-history-coordinator.js';
+import { HistoryCoordinator, historyComparisonRevisionKey, historyJobKey, publicationCurrent } from '../data/player-history-coordinator.js';
 import { activateHistory, disableHistoryReadiness, readHistoryReadiness, type HistoryActivationManifest } from '../data/player-history-readiness.js';
 import { historyKey, historyRow, type HistoryItem } from '../data/player-history-model.js';
 import { HistorySource } from '../data/player-history-source.js';
@@ -547,6 +547,12 @@ test('dry-run comparison resumes after lost acknowledgement without moving publi
   const before = await store.getPublication('league', 'player'); assert(before);
   const auditCount = [...client.items.values()].filter(item => item.entityType.S === 'playerHistoryPublicationAudit').length;
   const id = await coordinator.startComparison('league', 'player');
+  const revisionKey = historyComparisonRevisionKey('player');
+  assert.deepEqual(body(client.read('LEAGUE#league', revisionKey)!), {
+    leagueId: 'league', playerId: 'player', revision: id,
+  });
+  assert(client.transactions.at(-1)?.some(action => action.Put?.Item?.sk?.S === revisionKey));
+  assert(client.transactions.at(-1)?.some(action => action.Put?.Item?.sk?.S === 'HISTORY_COMPARE#' + id));
   loseOnce(client, 'playerHistoryGeneration');
   await assert.rejects(coordinator.stepComparison('league', id), /lost acknowledgement/);
   let complete: { done: boolean; result: unknown } = { done: false, result: null };
