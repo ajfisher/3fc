@@ -20,6 +20,8 @@ function verifyIntent(intent, env, head) {
   assert.equal(intent.tableName, `3fc-${env}-app`);
   assert.equal(intent.role, roleArn(env, intent.accountId));
   assert(['true', 'false'].includes(intent.enabled), 'Invalid cleanup switch');
+  if (intent.controlRetirementMode !== undefined)
+    assert(['off', 'metadata', 'all'].includes(intent.controlRetirementMode), 'Invalid control retirement mode');
   assert(/^[A-Za-z0-9+/]{43}=$/.test(intent.codeSha256), 'Missing cleanup package fingerprint');
 }
 
@@ -42,6 +44,7 @@ export function verifyCleanupSnapshot(intent, snapshot, env = intent.env, head =
   assert.equal(fn.memorySize, 256);
   assert.equal(fn.timeout, 30);
   assert.equal(fn.enabled, intent.enabled);
+  if (intent.controlRetirementMode !== undefined) assert.equal(fn.controlRetirementMode, intent.controlRetirementMode);
   assert.equal(fn.tableName, intent.tableName);
   const rule = snapshot.rule;
   assert.equal(rule.Arn, ruleArn(intent));
@@ -68,10 +71,12 @@ export function readCleanupSnapshot(intent) {
   };
   assert.equal(read('sts', 'get-caller-identity', '--query', 'Account'), intent.accountId, 'Unexpected cleanup account');
   const functionName = name(intent.env);
+  const control = intent.controlRetirementMode === undefined ? '' :
+    ',controlRetirementMode:Environment.Variables.HISTORY_CONTROL_RETIREMENT_MODE';
   const scope = '{name:FunctionName,arn:FunctionArn,role:Role,codeSha256:CodeSha256,revisionId:RevisionId,' +
     'lastUpdateStatus:LastUpdateStatus,state:State,handler:Handler,runtime:Runtime,architectures:Architectures,' +
     'memorySize:MemorySize,timeout:Timeout,enabled:Environment.Variables.HISTORY_CLEANUP_ENABLED,' +
-    'tableName:Environment.Variables.DYNAMODB_TABLE}';
+    `tableName:Environment.Variables.DYNAMODB_TABLE${control}}`;
   return {
     table: read('dynamodb', 'describe-table', '--table-name', intent.tableName,
       '--query', 'Table.{arn:TableArn,id:TableId,status:TableStatus}'),
@@ -91,6 +96,7 @@ function main([env, head, mode, ...extra]) {
     env, service, gitCommit: head, deployedAtUtc: new Date().toISOString(), region: process.env.AWS_REGION,
     accountId: process.env.HISTORY_ACCOUNT_ID, tableName: process.env.DYNAMODB_TABLE,
     enabled: process.env.HISTORY_CLEANUP_ENABLED, role: process.env.HISTORY_CLEANUP_ROLE_ARN,
+    controlRetirementMode: process.env.HISTORY_CONTROL_RETIREMENT_MODE ?? 'off',
     codeSha256: createHash('sha256').update(readFileSync('.serverless/cleanup.zip')).digest('base64'),
   } : JSON.parse(readFileSync(file, 'utf8'));
   verifyIntent(intent, env, head);

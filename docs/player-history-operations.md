@@ -392,7 +392,8 @@ snapshots before explicitly enrolling a generation. Start with a single small
 generation. Check each page's committed changes and the live results and audit
 records before advancing to the next one. For award cleanup, compare live
 paginated career and season unlocks, earned dates and qualifying games. Keep
-every publication audit. A scope or evidence change requires a new review.
+the current publication audit and any audit used by pending cleanup. A scope
+or evidence change requires a new review.
 
 Use `scripts/qa/player-history-result-retirement.mjs` with the same deployment
 and pipeline proof to verify the scheduled rule, shared historical ranges and
@@ -403,8 +404,8 @@ bounded deletion across multiple invocations in QA.
 The hourly cleaner handles newly displaced facts and summaries through
 `PLAYER_HISTORY#ARCHIVE_RETIREMENT`. Check the matching duplicate-game guard
 for ordered facts and the live summary map for final summaries. Inherited
-summary keys also need evidence from their owner. Retain canonical game data,
-publication audits and records consulted by current publications and open work.
+summary keys also need evidence from their owner. Retain canonical game data
+and the records consulted by current publications and open work.
 Use a separate supervised dry run and explicit enrollment for historical rows.
 Keep any player-specific reconciliation holds out of that enrollment.
 
@@ -414,3 +415,27 @@ the release environment variable of the same name after compatibility checks.
 To pause compact writes, deploy the compatible worker with the setting off.
 Let any compact generations finish or use the existing job replacement flow
 before rolling back to a worker from before the compact format.
+
+### Final cleanup of rebuild records
+
+`HISTORY_CONTROL_RETIREMENT_MODE` controls the last step of the existing
+scheduled cleanup. `off` is the default. `metadata` permits retiring
+detached rebuild metadata and any archived publication audit once all
+outputs and work have drained. `all` additionally permits closure marker
+retirement. Both modes require verified worker and API deployments from the
+same release and a full worker timeout for older invocations to drain. Use
+compatible builds for any operator comparison or rebuild commands. Keep the
+current publication audit, active dependencies, saved comparisons and
+investigation holds.
+
+QA enables `all` after deploying compatible writers and readers. Before
+production activation, prove that old deliveries fail the ownership check,
+that an in-flight live reader can retry on publication movement, and that
+cleanup keeps active and inherited data. To pause final cleanup, set the
+mode to `off` on the compatible cleaner. After markers have been removed,
+roll back only to workers and operator builds that enforce the ownership
+checks.
+
+The scheduled rule follows new cleanup work. Use a fresh dry run and
+separate supervised enrollment for old rebuilds. Review exact row keys, live
+and work dependencies, and closure evidence before approving each batch.

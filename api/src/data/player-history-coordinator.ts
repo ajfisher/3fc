@@ -228,17 +228,19 @@ export class HistoryCoordinator {
         ...this.retire(job.spec, publication && job.spec?.generation === publication.generation ? 'published' : 'job-replaced')]);
       return { done: true };
     }
-    if (!job.spec || !contextSame(job.spec.context, context)) { await this.ensurePlayer(ref.leagueId, job.playerId); return { done: false }; }
+    if (!job.spec || job.status === 'done' || !contextSame(job.spec.context, context)) {
+      await this.ensurePlayer(ref.leagueId, job.playerId); return { done: false };
+    }
     if (job.status === 'failed') failure('History job needs source repair or explicit recovery.');
     try {
       if (this.incrementalFinishEnabled && job.status === 'pending' && publication &&
           await this.appendFinishedGame(job.spec, job, item!, ref.key, publication, coverage)) return { done: true };
-      const step = await this.store.beginGeneration(job.spec, [this.check(item!, pk, ref.key)]);
-      if (step.phase === 'collecting') await this.store.collectNext(job.spec,
+      const step = await this.store.beginGeneration(job.spec, item!);
+      if (step.phase === 'collecting') await this.store.collectNext(job.spec, item!,
         new ResumableHistoryCollector(this.client, this.tableName, job.spec.generation).readPage);
       else if (step.phase === 'evaluating') {
-        if (step.evaluationDone) await this.store.markComplete(job.spec); else await this.store.evaluateNext(job.spec);
-      } else await this.store.publish(job.spec, this.now());
+        if (step.evaluationDone) await this.store.markComplete(job.spec, item!); else await this.store.evaluateNext(job.spec, item!);
+      } else await this.store.publish(job.spec, item!, this.now());
       return { done: false }; // A following delivery confirms the published pointer before marking this job done.
     } catch (error) {
       if ((error instanceof PlayerHistoryError && error.code === 'history_unavailable') || error instanceof z.ZodError
@@ -543,10 +545,10 @@ export class HistoryCoordinator {
     if (value.result !== null) return { done: true, result: value.result };
     const context = await this.source.captureContext(leagueId, value.playerId);
     if (!contextSame(context, spec.context)) throw new PlayerHistoryError('history_changed', 'Source changed; start a new comparison.');
-    const step = await this.store.beginGeneration(spec);
-    if (step.phase === 'collecting') await this.store.collectNext(spec, new ResumableHistoryCollector(this.client, this.tableName, comparisonId).readPage);
+    const step = await this.store.beginGeneration(spec, row!);
+    if (step.phase === 'collecting') await this.store.collectNext(spec, row!, new ResumableHistoryCollector(this.client, this.tableName, comparisonId).readPage);
     else if (step.phase === 'evaluating') {
-      if (step.evaluationDone) await this.store.markComplete(spec); else await this.store.evaluateNext(spec);
+      if (step.evaluationDone) await this.store.markComplete(spec, row!); else await this.store.evaluateNext(spec, row!);
     } else if (step.phase === 'complete') {
       const publicationPk = historyPartition(leagueId, value.playerId);
       const publicationRow = await this.get(publicationPk, 'PUBLISHED');

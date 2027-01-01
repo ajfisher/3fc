@@ -102,6 +102,8 @@ fi
 if [[ "$SERVICE" == "player-history-cleanup" ]]; then
   HISTORY_CLEANUP_ENABLED="${HISTORY_CLEANUP_ENABLED:-false}"
   case "$HISTORY_CLEANUP_ENABLED" in true|false) ;; *) echo "HISTORY_CLEANUP_ENABLED must be true or false" >&2; exit 1 ;; esac
+  HISTORY_CONTROL_RETIREMENT_MODE="${HISTORY_CONTROL_RETIREMENT_MODE:-off}"
+  case "$HISTORY_CONTROL_RETIREMENT_MODE" in off|metadata|all) ;; *) echo "HISTORY_CONTROL_RETIREMENT_MODE must be off, metadata or all." >&2; exit 1 ;; esac
   DYNAMODB_TABLE="${DYNAMODB_TABLE:-3fc-${ENV}-app}"
   [[ "$DYNAMODB_TABLE" == "3fc-${ENV}-app" ]] || { echo "Cleanup must target the selected environment's application table." >&2; exit 1; }
   HISTORY_ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
@@ -112,7 +114,7 @@ if [[ "$SERVICE" == "player-history-cleanup" ]]; then
     echo "Missing the environment's history cleanup role. Apply the reviewed cleanup IAM plan before deployment." >&2
     exit 1
   }
-  export AWS_REGION DYNAMODB_TABLE HISTORY_ACCOUNT_ID HISTORY_CLEANUP_ROLE_ARN HISTORY_CLEANUP_ENABLED
+  export AWS_REGION DYNAMODB_TABLE HISTORY_ACCOUNT_ID HISTORY_CLEANUP_ROLE_ARN HISTORY_CLEANUP_ENABLED HISTORY_CONTROL_RETIREMENT_MODE
 fi
 
 echo "[deploy] Building workspaces"
@@ -124,6 +126,19 @@ if [[ "$SERVICE" == "api-core" ]]; then
 fi
 
 if [[ "$SERVICE" == "player-history-cleanup" ]]; then
+  if [[ "$HISTORY_CONTROL_RETIREMENT_MODE" != "off" ]]; then
+    COMMIT_SHA="$(git rev-parse HEAD)"
+    HISTORY_MANIFEST="out/deploy/$ENV/player-history-deploy-manifest.json"
+    CORE_MANIFEST="out/deploy/$ENV/api-core-deploy-manifest.json"
+    jq -e --arg head "$COMMIT_SHA" --arg account "$HISTORY_ACCOUNT_ID" --arg region "$AWS_REGION" \
+      '.gitCommit == $head and .accountId == $account and .region == $region' "$HISTORY_MANIFEST" >/dev/null
+    jq -e --arg head "$COMMIT_SHA" --arg region "$AWS_REGION" \
+      '.gitCommit == $head and .region == $region' "$CORE_MANIFEST" >/dev/null
+    # Let invocations from before these verified deployments finish before retiring their guards.
+    sleep 60
+    node scripts/deploy/verify-player-history.mjs "$ENV" "$COMMIT_SHA"
+    bash scripts/deploy/verify-api-core.sh "$ENV" "$COMMIT_SHA"
+  fi
   echo "[deploy] Deploying history cleanup; enabled=${HISTORY_CLEANUP_ENABLED}"
   npx serverless deploy --config "$CONFIG_FILE" --stage "$ENV" --region "$AWS_REGION"
   node scripts/deploy/verify-player-history-cleanup.mjs "$ENV" "$(git rev-parse HEAD)" --capture

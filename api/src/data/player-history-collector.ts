@@ -1,11 +1,13 @@
 import { GetItemCommand, QueryCommand, TransactWriteItemsCommand,
   type GetItemCommandOutput, type QueryCommandOutput, type TransactWriteItem } from '@aws-sdk/client-dynamodb';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
-import { PlayerIdentityPlanner } from './player-identity.js';
+import { identityCondition, PlayerIdentityPlanner } from './player-identity.js';
 import { HistoryGameFacts, historyCreditIds } from './player-history-game-facts.js';
 import { HistorySource, assembleMatchFacts, type HistoryGamePart } from './player-history-source.js';
 import { historyBody, historyHash, historyKey, historyPartition, historyRow, PlayerHistoryError,
-  type HistoryClient, type HistoryContext, type HistoryItem } from './player-history-model.js';
+  type HistoryClient, type HistoryContext, type HistoryGeneration, type HistoryItem } from './player-history-model.js';
+import { historyGenerationOwnerCheck } from './player-history-ownership.js';
 import { historyStagingOpen } from './player-history-staging.js';
 import type { HistoryCollector } from './player-history-store.js';
 
@@ -74,7 +76,7 @@ export class ResumableHistoryCollector {
     return Buffer.from(JSON.stringify({ version: 1, binding, step })).toString('base64url');
   }
 
-  readonly readPage: HistoryCollector = async ({ context, memberId, cursor, limit }) => {
+  readonly readPage: HistoryCollector = async ({ context, owner, checkpoint, memberId, cursor, limit }) => {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 5 || !context.members.includes(memberId)
       || !context.checks.length || context.checks.length > 40 || context.checks.some(check =>
         !check.ConditionCheck || check.ConditionCheck.TableName !== this.tableName || check.Put || check.Update || check.Delete))
@@ -82,7 +84,13 @@ export class ResumableHistoryCollector {
     const binding = historyHash(this.generation, context.leagueId, context.playerId, memberId, context.sourceRevision,
       context.identityWriteVersion, context.identityEpoch, context.readinessRevision ?? '', String(context.ruleVersion ?? ''), JSON.stringify(context.members));
     const pk = historyPartition(context.leagueId, context.playerId);
-    const base = `GEN#${historyHash(this.generation)}#COLLECT#${historyHash(memberId, binding)}#`;
+    const generationPrefix = `GEN#${historyHash(this.generation)}#`, checkpointSk = `${generationPrefix}META`;
+    if (!checkpoint) changed();
+    const active = historyBody<{ phase: string; spec: HistoryGeneration }>(checkpoint, pk, checkpointSk, 'playerHistoryGeneration');
+    if (active?.phase !== 'collecting' || active.spec?.generation !== this.generation || !isDeepStrictEqual(active.spec.context, context)) changed();
+    const ownership = historyGenerationOwnerCheck(this.tableName, active.spec, owner);
+    const open = identityCondition(this.tableName, { pk, sk: checkpointSk, item: checkpoint, value: active });
+    const base = `${generationPrefix}COLLECT#${historyHash(memberId, binding)}#`;
     let step = 0;
     if (cursor !== null) {
       if (typeof cursor !== 'string' || cursor.length > 8192 || !/^[A-Za-z0-9_-]+$/.test(cursor)) invalidCursor();
@@ -206,11 +214,11 @@ export class ResumableHistoryCollector {
     const result: Result = { matches, cursor: next ? this.cursor(binding, step + 1) : null };
     const receipt: Receipt = { binding, step, result, next };
     rows.push(historyRow(pk, receiptSk, 'playerHistoryCollectionReceipt', receipt));
-    const actions: TransactWriteItem[] = [...context.checks, historyStagingOpen(this.tableName, pk, this.generation),
+    const actions: TransactWriteItem[] = [...context.checks, ownership, open, historyStagingOpen(this.tableName, pk, this.generation),
       ...(cacheAction ? [cacheAction] : []), ...rows.map(Item => ({ Put: {
       TableName: this.tableName, Item, ConditionExpression: 'attribute_not_exists(pk)',
     } }))];
-    // Resolve commits at most 41 fences + 25 rows + 4 cache entries + 1 receipt.
+    // Resolve commits at most 43 fences + 25 rows + 4 cache entries + 1 receipt.
     if (actions.length > 100 || Buffer.byteLength(JSON.stringify(actions)) > 3_500_000)
       unavailable('Collection checkpoint exceeds transaction budget.');
     try { await this.client.send(new TransactWriteItemsCommand({ TransactItems: actions })); }

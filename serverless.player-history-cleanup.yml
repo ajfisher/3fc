@@ -20,6 +20,7 @@ provider:
   environment:
     DYNAMODB_TABLE: ${env:DYNAMODB_TABLE}
     HISTORY_CLEANUP_ENABLED: ${env:HISTORY_CLEANUP_ENABLED, 'false'}
+    HISTORY_CONTROL_RETIREMENT_MODE: ${env:HISTORY_CONTROL_RETIREMENT_MODE, 'off'}
   tags:
     Project: 3FC
     Environment: ${sls:stage}

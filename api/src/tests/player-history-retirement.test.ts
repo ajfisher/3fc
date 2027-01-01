@@ -9,9 +9,10 @@ import { historyHash, historyKey, historyRow, PlayerHistoryError, type HistoryGe
 import { historyRetirementKeys, historyStagingPrefix, reviewHistoryRetirement,
   type HistoryRetirementEvidence, type HistoryRetirementReason } from '../data/player-history-retirement-policy.js';
 import {
-  HistoryRetirementWorker, historyArchiveRetirementPartition, historyAwardRetirementPartition, historyResultRetirementPartition,
+  HistoryRetirementWorker, historyArchiveRetirementPartition, historyAwardRetirementPartition, historyControlRetirementPartition,
+  historyResultRetirementPartition,
   historyRetiredOutputRetirementPartition, historyRetirementPartition, requestHistoryAwardRetirement,
-  requestHistoryArchivedFactRetirement, requestHistoryArchivedSummaryRetirement, requestHistoryResultRetirement,
+  requestHistoryArchivedFactRetirement, requestHistoryArchivedSummaryRetirement, requestHistoryControlRetirement, requestHistoryResultRetirement,
   requestHistoryRetiredOutputRetirement, requestHistoryRetirement
 } from '../data/player-history-retirement.js';
 import { historyStagingOpen } from '../data/player-history-staging.js';
@@ -131,6 +132,10 @@ const generation = (phase = 'collecting') => fromKey(keys.metadata, 'playerHisto
 const job = (status: 'pending' | 'failed') => fromKey(keys.job, 'playerHistoryJob', {
   ...target, status, requestedRevision: 'old', spec
 });
+const pendingOwner = (rebuild: HistoryGeneration) => fromKey(keys.job, 'playerHistoryJob', {
+  version: 1, leagueId: rebuild.context.leagueId, playerId: rebuild.context.playerId, status: 'pending',
+  requestedRevision: rebuild.context.sourceRevision, spec: rebuild
+});
 const compare = (result: unknown) => fromKey(keys.comparison, 'playerHistoryComparison', {
   ...target, spec, result
 });
@@ -191,15 +196,18 @@ test('legacy retirement requires an unpublished older revision with exact owners
 
 test('retirement waits for the grace period, fences writes and resumes small batches after a lost acknowledgement', async () => {
   const f = fixture(), store = new PlayerHistoryStore(f.client, table);
+  const owner = pendingOwner(spec);
   for (let i = 0; i < 56; i++) f.client.put(staging(i));
-  assert.equal((await store.beginGeneration(spec)).phase, 'collecting');
+  f.client.put(owner);
+  assert.equal((await store.beginGeneration(spec, owner)).phase, 'collecting');
+  f.client.items.delete(itemId(owner));
   await f.request();
   assert.equal((await f.run(3_599_999)).inspected, 0);
   assert.equal(f.client.get(keys.seal), undefined);
   assert.equal((await f.run(1)).sealed, 1);
   assert.equal(value(f.client.get(keys.metadata)!).phase, 'retired');
   assert.equal(f.remaining(), 56, 'closing the generation does not delete its staging');
-  await assert.rejects(store.beginGeneration(spec), error => error instanceof PlayerHistoryError && error.code === 'history_changed');
+  await assert.rejects(store.beginGeneration(spec, owner), error => error instanceof PlayerHistoryError && error.code === 'history_changed');
   f.client.loseNextAck = true;
   await assert.rejects(f.run(1000), /lost acknowledgement/);
   assert.equal(f.remaining(), 31, 'the deletion and queue checkpoint committed together');
@@ -230,7 +238,7 @@ test('a replaced job that never created metadata cannot begin after retirement',
   assert.equal(f.client.get(keys.metadata), undefined);
   assert(f.client.get(keys.seal));
   const store = new PlayerHistoryStore(f.client, table);
-  await assert.rejects(store.beginGeneration(spec), error => error instanceof PlayerHistoryError && error.code === 'history_changed');
+  await assert.rejects(store.beginGeneration(spec, pendingOwner(spec)), error => error instanceof PlayerHistoryError && error.code === 'history_changed');
   assert.equal((await f.run(1000)).completed, 1);
   assert.equal(f.client.get(keys.metadata), undefined);
 });
@@ -339,26 +347,30 @@ function resultFacts(index: number, sourceRevision: string, goals = 0): MatchFac
     })) };
 }
 
-function resultFixture() {
+function resultFixture(options: ConstructorParameters<typeof HistoryRetirementWorker>[3] = {}) {
   const client = new MemoryClient(), store = new PlayerHistoryStore(client, table);
   let time = new Date(at);
-  const worker = new HistoryRetirementWorker(client, table, { now: () => time });
+  const worker = new HistoryRetirementWorker(client, table, { now: () => time }, options);
   const queued = () => [...client.items.values()].filter(row => row.pk!.S === historyResultRetirementPartition);
   const queuedAwards = () => [...client.items.values()].filter(row => row.pk!.S === historyAwardRetirementPartition);
   const queuedRetiredOutputs = () => [...client.items.values()].filter(row => row.pk!.S === historyRetiredOutputRetirementPartition);
   const queuedArchive = () => [...client.items.values()].filter(row => row.pk!.S === historyArchiveRetirementPartition);
+  const queuedControls = () => [...client.items.values()].filter(row => row.pk!.S === historyControlRetirementPartition);
   const partition = () => [...client.items.values()].filter(row => row.pk!.S === outputPk)
     .sort((a,b) => Buffer.compare(Buffer.from(a.sk!.S!), Buffer.from(b.sk!.S!)));
   async function prepare(rebuild: HistoryGeneration, matches: MatchFacts[]) {
     client.put(currentSource(rebuild.context.sourceRevision));
-    let step = await store.beginGeneration(rebuild);
-    while (step.phase === 'collecting') step = await store.collectNext(rebuild, async ({ cursor, limit }) => {
+    const owner = pendingOwner(rebuild);
+    client.put(owner);
+    let step = await store.beginGeneration(rebuild, owner);
+    while (step.phase === 'collecting') step = await store.collectNext(rebuild, owner, async ({ cursor, limit }) => {
       const offset = cursor ? Number(cursor) : 0;
       return { matches: matches.slice(offset, offset + limit),
         cursor: offset + limit < matches.length ? String(offset + limit) : null };
     });
-    for (let index = 0; index <= matches.length; index++) await store.evaluateNext(rebuild);
-    await store.markComplete(rebuild);
+    for (let index = 0; index <= matches.length; index++) await store.evaluateNext(rebuild, owner);
+    await store.markComplete(rebuild, owner);
+    client.items.delete(itemId(owner));
   }
   async function runQueueDue(tickets: HistoryItem[]) {
     assert.equal(tickets.length, 1);
@@ -366,7 +378,7 @@ function resultFixture() {
     return worker.run();
   }
   return {
-    client, store, partition, queued, queuedAwards, queuedRetiredOutputs, queuedArchive, prepare,
+    client, store, partition, queued, queuedAwards, queuedRetiredOutputs, queuedArchive, queuedControls, prepare,
     clearOutputQueues() {
       for (const ticket of [...queued(), ...queuedAwards(), ...queuedRetiredOutputs(), ...queuedArchive()]) client.items.delete(itemId(ticket));
     },
@@ -381,7 +393,10 @@ function resultFixture() {
     },
     async publish(rebuild: HistoryGeneration, matches: MatchFacts[]) {
       await prepare(rebuild, matches);
-      return store.publish(rebuild, at);
+      const owner = pendingOwner(rebuild);
+      client.put(owner);
+      try { return await store.publish(rebuild, owner, at); }
+      finally { client.items.delete(itemId(owner)); }
     },
     run: (date: string) => { time = new Date(date); return worker.run(); },
     runDue: () => runQueueDue(queued()),
@@ -399,6 +414,10 @@ function resultFixture() {
     },
     runRetiredOutputDue: () => runQueueDue(queuedRetiredOutputs()),
     runArchiveDue: () => runQueueDue(queuedArchive()),
+    runControlDue: () => runQueueDue(queuedControls()),
+    async enqueueControls(scope = target) {
+      await client.send(new TransactWriteItemsCommand({ TransactItems: [requestHistoryControlRetirement(table, scope, at)] }));
+    },
     async enqueueArchivedFacts() {
       await client.send(new TransactWriteItemsCommand({ TransactItems: [requestHistoryArchivedFactRetirement(table, target, at)] }));
     },
@@ -439,7 +458,7 @@ test('replacing a shared projection schedules bounded result cleanup and preserv
 
   const corrected = resultSpec(replacement, 'new');
   await f.publish(corrected, [...olderMatches.map(match => ({ ...match, sourceRevision: 'new' })), resultFacts(16, 'new')]);
-  await f.store.publish(corrected);
+  await f.store.publish(corrected, pendingOwner(corrected));
   assert.equal(f.queued().length, 1, 'a retry does not create a second cleanup request');
   assert.deepEqual(value(f.queued()[0]!).target, target, 'the old projection root is the cleanup target');
   f.resultWorkOnly();
@@ -562,7 +581,7 @@ test('award retirement follows the detached full projection and preserves every 
   assert.deepEqual(f.queuedAwards(), []);
   const corrected = resultSpec(replacement, 'new');
   await f.publish(corrected, [...previousMatches.map(match => ({ ...match, sourceRevision: 'new' })), resultFacts(16, 'new', 16)]);
-  await f.store.publish(corrected);
+  await f.store.publish(corrected, pendingOwner(corrected));
   assert.equal(f.queued().length, 1);
   assert.equal(f.queuedAwards().length, 1);
   assert.deepEqual(value(f.queuedAwards()[0]!).target, target);
@@ -741,7 +760,7 @@ test('a displaced unpublished rebuild queues output cleanup after scratch comple
   assert(f.client.get(keys.seal));
   assert.equal(f.client.get(keys.generationAudit), undefined);
   assert.deepEqual(await liveResult(f.store), published);
-  await assert.rejects(f.store.beginGeneration(spec), error => error instanceof PlayerHistoryError && error.code === 'history_changed');
+  await assert.rejects(f.store.beginGeneration(spec, pendingOwner(spec)), error => error instanceof PlayerHistoryError && error.code === 'history_changed');
 });
 
 test('retired output cleanup holds the whole page for references, remaining scratch or malformed output', async () => {
@@ -838,7 +857,7 @@ test('archived summary cleanup only deletes displaced keys even while the former
 });
 
 test('archived summary retirement pins the metadata and references of the physical owner of an inherited state', async () => {
-  const f = resultFixture();
+  const f = resultFixture({ controlRetirement: true });
   const prior = await f.publish(spec, [resultFacts(1, 'old'), resultFacts(2, 'old')]);
   f.client.put(currentSource('append'));
   assert(await f.store.appendFinishedGame({ context: resultSpec(newer, 'append').context, predecessor: prior,
@@ -864,6 +883,8 @@ test('archived summary retirement pins the metadata and references of the physic
   assert.deepEqual(value(f.client.get(previousMetaKey)!).retiredSummaryKeys, [inherited]);
   assert(f.client.get(keys.metadata));
   assert(f.client.get(keys.generationAudit));
+  assert.deepEqual(new Set(f.queuedControls().map(ticket => value(ticket).target.generation)),
+    new Set([previous.generation, target.generation]), 'completion also revisits the earlier physical owner');
   assert.deepEqual(await liveResult(f.store), published);
 });
 
@@ -894,4 +915,103 @@ test('archive cleanup requires current coverage when the published source revisi
   f.client.put(unaffected);
   assert.equal((await f.runArchiveDue()).deleted, 1);
   assert.equal(f.client.get(career), undefined);
+});
+
+test('drained archive output schedules control retirement and gates closure deletion separately', async () => {
+  const f = resultFixture({ controlRetirement: true });
+  await f.publish(spec, []);
+  await f.publish(resultSpec(newer, 'new'), []);
+  f.clearOutputQueues();
+  const career = value(f.client.get(keys.metadata)!).summaryKeys.CAREER;
+  const marker = fromKey(keys.seal, 'playerHistoryStagingSeal', { ...target, version: 1, sealedAt: at });
+  f.client.put(marker);
+  const current = await liveResult(f.store);
+  await f.enqueueArchivedSummaries(target.generation, [career]);
+  assert.equal((await f.runArchiveDue()).deleted, 1);
+  assert.equal(f.queuedControls().length, 1);
+  assert.equal(value(f.queuedControls()[0]!).stage, 'controls');
+
+  f.client.loseNextAck = true;
+  await assert.rejects(f.runControlDue(), /lost acknowledgement/);
+  assert.equal(f.client.get(keys.metadata), undefined);
+  assert.equal(f.client.get(keys.generationAudit), undefined);
+  assert.deepEqual(f.client.get(keys.seal), marker);
+  assert.equal(f.queuedControls().length, 1);
+  assert.equal(value(f.queuedControls()[0]!).stage, 'closure');
+  assert.equal((await f.run('2026-12-16T02:00:00.000Z')).inspected, 0, 'closure work stays parked');
+
+  const worker = new HistoryRetirementWorker(f.client, table, { now: () => new Date('2026-12-16T02:00:00.000Z') },
+    { controlRetirement: true, closureRetirement: true });
+  assert.equal((await worker.run()).deleted, 1);
+  assert.equal(f.client.get(keys.seal), undefined);
+  assert.equal(f.queuedControls().length, 0);
+  assert.deepEqual(await liveResult(f.store), current);
+});
+
+test('final retirement holds outputs, inherited work tickets and a racing job', async () => {
+  const f = resultFixture({ controlRetirement: true, closureRetirement: true });
+  await f.publish(spec, []);
+  await f.publish(resultSpec(newer, 'new'), []);
+  f.clearOutputQueues();
+  const career = value(f.client.get(keys.metadata)!).summaryKeys.CAREER;
+  const marker = fromKey(keys.seal, 'playerHistoryStagingSeal', { ...target, version: 1, sealedAt: at });
+  f.client.put(marker);
+  await f.enqueueControls();
+  assert.equal((await f.runControlDue()).held, 1, 'generation output remains');
+  assert(f.client.get(keys.metadata));
+  f.client.items.delete(itemId(historyKey(outputPk, career)));
+
+  const future = requestHistoryArchivedSummaryRetirement(table, { ...target, generation: replacement }, [career],
+    '2026-12-30T00:00:00.000Z').Put!.Item!;
+  f.client.put(future);
+  assert.equal((await f.runControlDue()).held, 1, 'a later ticket refers to a summary physically owned here');
+  assert(f.client.get(keys.generationAudit));
+  f.client.items.delete(itemId(future));
+
+  f.client.beforeNextWrite = () => f.client.put(pendingOwner(spec));
+  assert.equal((await f.runControlDue()).conflicted, 1, 'ownership change is checked in the delete transaction');
+  assert(f.client.get(keys.metadata));
+  assert(f.client.get(keys.generationAudit));
+  assert.deepEqual(f.client.get(keys.seal), marker);
+  f.client.items.delete(itemId(keys.job));
+  assert.equal((await f.runControlDue()).deleted, 2);
+  assert.equal((await f.runControlDue()).deleted, 1);
+});
+
+test('final retirement resumes bounded sibling reads and restarts when its authority changes', async () => {
+  const f = resultFixture({ controlRetirement: true });
+  await f.publish(spec, []);
+  await f.publish(resultSpec(newer, 'new'), []);
+  f.clearOutputQueues();
+  f.client.items.delete(itemId(historyKey(outputPk, value(f.client.get(keys.metadata)!).summaryKeys.CAREER)));
+  f.client.put(fromKey(keys.seal, 'playerHistoryStagingSeal', { ...target, version: 1, sealedAt: at }));
+  const future = '2026-12-22T00:00:00.000Z';
+  for (let offset = 1; offset <= 320; offset++) {
+    const generation = `10000000-0000-4000-8000-${offset.toString(16).padStart(12, '0')}`;
+    f.client.put(requestHistoryResultRetirement(table, { ...target, generation }, future).Put!.Item!);
+  }
+  await f.enqueueControls();
+  const first = await f.runControlDue();
+  assert.equal(first.deleted, 0);
+  assert.equal(first.held, 0);
+  assert.equal(first.completed, 0);
+  const saved = value(f.queuedControls()[0]!);
+  assert.equal(saved.review.queue, 1);
+  assert(saved.review.after.startsWith('DUE#'));
+
+  const current = { ...value(f.client.get(keys.publication)!), evidenceVersion: 'new' };
+  f.client.put(fromKey(keys.publication, 'playerHistoryPublication', current));
+  f.client.put(fromKey(keys.publicationAudit!, 'playerHistoryPublicationAudit', current));
+  const newStaging = requestHistoryRetirement(table, target, 'published', future).Put!.Item!;
+  f.client.put(newStaging);
+  assert.equal((await f.runControlDue()).held, 1, 'changed authority must recheck the earlier staging queue');
+  assert.equal(value(f.queuedControls()[0]!).review, undefined);
+  assert(f.client.get(keys.metadata));
+  assert(f.client.get(keys.generationAudit));
+  f.client.items.delete(itemId(newStaging));
+
+  assert.equal((await f.runControlDue()).deleted, 0);
+  assert.equal((await f.runControlDue()).deleted, 2, 'more than 100 unrelated tickets do not block retirement');
+  assert.equal(f.queued().length, 320);
+  assert(f.client.get(keys.seal));
 });

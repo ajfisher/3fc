@@ -206,12 +206,22 @@ test('history deployment stays in serialized jobs and requires separately provis
   const workerBranch = deploy.slice(deploy.indexOf('if [[ "$SERVICE" == "player-history" ]]'), deploy.indexOf('HTTP_API_ID="${HTTP_API_ID:-}"'));
   assert.match(workerBranch, /verify-player-history\.mjs[^\n]*--capture\n  exit 0/);
   assert.doesNotMatch(workerBranch, /api-core-deploy-manifest|verify-api-core|HTTP_API_ID|LAMBDA_EXECUTION_ROLE_ARN/);
+  assert.match(read('serverless.player-history-cleanup.yml'), /HISTORY_CONTROL_RETIREMENT_MODE, 'off'/);
+  const cleanupBranch = deploy.slice(deploy.indexOf('echo "[deploy] Building workspaces"'),
+    deploy.indexOf('# Background history transport'));
+  assert.match(cleanupBranch, /HISTORY_CONTROL_RETIREMENT_MODE" != "off"/);
+  assert.match(cleanupBranch, /sleep 60\n\s+node scripts\/deploy\/verify-player-history\.mjs[^\n]+\n\s+bash scripts\/deploy\/verify-api-core\.sh/);
+  assert(cleanupBranch.indexOf('verify-api-core.sh') < cleanupBranch.indexOf('npx serverless deploy'));
   for (const environment of ['qa', 'prod']) {
     const workflow = read(`.github/workflows/deploy-${environment}.yml`);
     const steps = workflow.split(/^      - name: /m).slice(1);
     const consumer = steps.findIndex(step => step.includes(`run: make deploy ENV=${environment} SERVICE=player-history`));
     const producer = steps.findIndex(step => step.includes(`run: make deploy ENV=${environment} SERVICE=api-core`));
+    const activatedWorker = steps.findLastIndex(step => /make deploy ENV=\w+ SERVICE=player-history\s*$/.test(step.trim()));
+    const cleanup = steps.findIndex(step => step.includes(`make deploy ENV=${environment} SERVICE=player-history-cleanup`));
     assert(consumer >= 0 && producer > consumer, `${environment}: verified compatible consumer must precede new producers`);
+    assert(cleanup > Math.max(producer, activatedWorker), `${environment}: terminal cleanup needs compatible readers and writers first`);
+    assert.match(steps[activatedWorker], /sleep 60/);
     for (const index of [consumer, producer]) {
       assert.doesNotMatch(steps[index], /^        (?:if|continue-on-error):/m, 'consumer failure must prevent producer deployment');
       assert.match(steps[index], /HISTORY_PROCESSING_ENABLED: \$\{\{ vars.HISTORY_PROCESSING_ENABLED \|\| 'false' \}\}/);
