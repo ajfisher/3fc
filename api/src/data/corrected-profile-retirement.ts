@@ -123,25 +123,42 @@ export class CorrectedProfileRetirement {
     return rows;
   }
 
-  private async scan() {
-    // A complete reference inventory is only needed for the final operator step.
+  private async externalReferences(scope: Scope): Promise<Rows> {
+    // Search explicit IDs and their known hashes without loading unrelated rows.
+    // League metadata lets us separately check opaque partitions in other leagues.
+    const tokens = [scope.playerId, historyHash(scope.playerId),
+      createHash("sha256").update(scope.playerId).digest("hex"), historyHash(scope.leagueId, scope.playerId)];
+    const values = { ":league": { S: "league" }, ...Object.fromEntries(tokens.map((token, index) => [`:p${index}`, { S: token }])) };
+    const filters = tokens.flatMap((_, index) => ["#pk", "#sk", "#data"].map(field => `contains(${field}, :p${index})`));
     const rows: HistoryItem[] = [];
     let cursor: HistoryItem | undefined;
-    let pages = 0;
+    let pages = 0, scanned = 0;
     do {
       const page = await this.client.send(new ScanCommand({ TableName: this.tableName, ConsistentRead: true,
-        Limit: 400, ExclusiveStartKey: cursor })) as ScanCommandOutput;
-      const items = page.Items ?? [];
-      requireState(!page.LastEvaluatedKey || items.length > 0, "inventory_changed");
-      rows.push(...items);
-      requireState(++pages <= 250 && rows.length <= 50_000, "inventory_limit");
+        FilterExpression: ["#type = :league", ...filters].join(" OR "),
+        ExpressionAttributeNames: { "#type": "entityType", "#pk": "pk", "#sk": "sk", "#data": "data" },
+        ExpressionAttributeValues: values, Limit: 400, ExclusiveStartKey: cursor })) as ScanCommandOutput;
+      rows.push(...(page.Items ?? []));
+      scanned += page.ScannedCount ?? Infinity;
+      requireState(++pages <= 450 && scanned <= 120_000 && rows.length <= 5000, "inventory_limit");
       cursor = page.LastEvaluatedKey;
     } while (cursor);
+
+    const leagues = rows.filter(row => row.entityType?.S === "league" && row.pk?.S?.startsWith("LEAGUE#") &&
+      row.sk?.S === "METADATA").map(row => row.pk!.S!.slice("LEAGUE#".length)).filter(league => league !== scope.leagueId);
+    requireState(leagues.length <= 300, "inventory_limit");
+    for (let offset = 0; offset < leagues.length; offset += 8) {
+      const foreign = await Promise.all(leagues.slice(offset, offset + 8).map(league => this.client.send(new QueryCommand({
+        TableName: this.tableName, ConsistentRead: true, KeyConditionExpression: "pk = :pk",
+        ExpressionAttributeValues: { ":pk": { S: historyPartition(league, scope.playerId) } }, Limit: 1,
+      })) as Promise<QueryCommandOutput>));
+      requireState(foreign.every(page => !page.Items?.length && !page.LastEvaluatedKey), "profile_has_external_references");
+    }
     return indexed(rows);
   }
 
-  private async load(scope: Scope, mode: Mode): Promise<Rows> {
-    const rows = mode === "profile" ? await this.scan() : await this.archiveContext(scope);
+  private async loadArchive(scope: Scope): Promise<Rows> {
+    const rows = await this.archiveContext(scope);
     for (const queue of queues) {
       for (const row of await this.query(queue)) rows.set(rowId(row), row);
     }
@@ -172,7 +189,7 @@ export class CorrectedProfileRetirement {
     const { pk, league, game, history, directories, absent, jobSk } = scopesFor(scope);
     const comparisonKey = historyComparisonRevisionKey(scope.playerId);
     const comparisonRevision = await this.get(league, comparisonKey);
-    const rows = await this.load(scope, mode);
+    const rows = await this.loadArchive(scope);
     const get = (p: string, s: string) => rowAt(rows, p, s);
     requireState(comparisonRevision?.data?.S === get(league, comparisonKey)?.data?.S, "stale_preview");
     if (comparisonRevision) {
@@ -243,10 +260,11 @@ export class CorrectedProfileRetirement {
     if (archive.stage !== "drained") return { stage: "history_remaining", actions: [], changes: [] };
     if (comparisonRevision) anchorRows.push(comparisonRevision);
     else shared.push(comparisonFence);
-    return this.finalPlan(scope, rows, targetHistory, anchorRows, jobRow!, directoryRevision!, shared, now);
+    const referenceRows = await this.externalReferences(scope);
+    return this.finalPlan(scope, rows, referenceRows, targetHistory, anchorRows, jobRow!, directoryRevision!, shared, now);
   }
 
-  private finalPlan(scope: Scope, rows: Rows, currentHistory: HistoryItem[], anchors: HistoryItem[],
+  private finalPlan(scope: Scope, rows: Rows, referencesByKey: Rows, currentHistory: HistoryItem[], anchors: HistoryItem[],
     job: HistoryItem, directoryRevision: HistoryItem, shared: TransactWriteItem[], now: string): Plan {
     const { league, history } = scopesFor(scope);
     const existing = (row: HistoryItem) => ({ ...itemKey(row), item: row, value: null });
@@ -275,12 +293,15 @@ export class CorrectedProfileRetirement {
     requireState(currentHistory.length <= 25 && currentHistory.every(item => this.emptyHistoryRow(scope, item, suffix)),
       "current_history_not_empty");
 
-    const leagues = [...rows.values()].filter(row => row.entityType?.S === "league" && row.pk?.S?.startsWith("LEAGUE#") &&
-      row.sk?.S === "METADATA").map(row => row.pk!.S!.slice("LEAGUE#".length));
     const tokens = [scope.playerId, historyHash(scope.playerId), createHash("sha256").update(scope.playerId).digest("hex"),
-      ...leagues.map(id => historyHash(id, scope.playerId))];
-    const allow = new Set([...anchors, ...currentHistory, job].map(rowId));
-    const outside = [...rows.values()].filter(row => !allow.has(rowId(row)) && references(row, tokens));
+      historyHash(scope.leagueId, scope.playerId)];
+    const owned = [...anchors, ...currentHistory, job];
+    for (const row of owned) {
+      const observed = referencesByKey.get(rowId(row));
+      requireState(observed?.data?.S === row.data?.S && observed?.updatedAt?.S === row.updatedAt?.S, "stale_preview");
+    }
+    const allow = new Set(owned.map(rowId));
+    const outside = [...referencesByKey.values()].filter(row => !allow.has(rowId(row)) && references(row, tokens));
     requireState(outside.length === 1, "profile_has_external_references");
     const replay = outside[0]!;
     const record = data(replay, "idempotency");

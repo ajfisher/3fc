@@ -49,8 +49,9 @@ node scripts/corrected-profile-retirement.mjs preview profile /private/path/reti
 node scripts/corrected-profile-retirement.mjs apply profile /private/path/retirement.json <approved-fingerprint>
 ```
 
-The final preview uses a bounded strongly consistent table inventory to find
-external references. It requires the exact finished correction receipt, a
+The final preview uses a bounded, strongly consistent search for the target ID
+and its index keys. It returns only potential references and league metadata,
+then checks for an opaque player history partition in each other league. It requires the exact finished correction receipt, a
 standalone unclaimed profile unchanged since the correction, complete identity
 coverage, no registration or
 claim evidence and no older history. The current publication must describe
