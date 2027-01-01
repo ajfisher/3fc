@@ -236,14 +236,30 @@ export class PlayerIdentityPlanner {
   }
 
   async planGameRemoval(identity: ResolvedPlayerIdentity, input: MembershipContext & { registeredPlayerId: string }, now: string): Promise<TransactWriteItem[]> {
-    if (!text(input.gameId) || !text(input.leagueId) || !text(input.seasonId) || !date(input.gameStartTs) ||
-        !identity.root.value.members.includes(input.registeredPlayerId)) return invalid();
+    return this.planGameRemovals([{
+      identity, registeredPlayerId: input.registeredPlayerId,
+    }], input, now);
+  }
+
+  async planGameRemovals(removals: readonly { identity: ResolvedPlayerIdentity; registeredPlayerId: string }[],
+    input: MembershipContext, now: string): Promise<TransactWriteItem[]> {
+    if (!text(input.gameId) || !text(input.leagueId) || !text(input.seasonId) ||
+        !date(input.gameStartTs) || removals.length === 0) return invalid();
     const control = await this.readControl();
-    // Global coverage becomes unknown after ordinary game deletion even though
-    // surviving row-local identity membership remains authoritative. Require
-    // the fenced directory plus every exact retained marker below rather than
-    // making this operation depend on a new whole-table migration.
+    // Require fenced writers and the exact rows for each registration. Ordinary
+    // game deletion can invalidate table-wide coverage independently.
     this.requireDirectory(control);
+    const members = await Promise.all(removals.map(({ identity, registeredPlayerId }) =>
+      this.planGameRemovalMember(identity, { ...input, registeredPlayerId }, now)));
+    const revision = await this.record(`LEAGUE#${input.leagueId}`, "PLAYER_DIRECTORY", "playerDirectoryRevision", { revision: "legacy" });
+    if (!revision.item || !text(revision.value.revision)) return invalid();
+    return [this.writableControl(control), ...members.flat(),
+      identityPut(this.tableName, revision, "playerDirectoryRevision", { revision: randomUUID() }, now)];
+  }
+
+  private async planGameRemovalMember(identity: ResolvedPlayerIdentity, input: MembershipContext & { registeredPlayerId: string },
+    now: string): Promise<TransactWriteItem[]> {
+    if (!identity.root.value.members.includes(input.registeredPlayerId)) return invalid();
     if (!identity.root.item || !identity.original.item) throw new PlayerIdentityError("player_membership_unavailable", 503,
       "This player registration could not be checked. Try again.");
     const marker = await this.record<{ playerId: string; gameId: string; leagueId: string; seasonId: string; gameStartTs: string }>(
@@ -274,11 +290,9 @@ export class PlayerIdentityPlanner {
         season.value.seasonId !== input.seasonId) {
       throw new PlayerIdentityError("player_membership_unavailable", 503, "This player registration could not be checked. Try again.");
     }
-    const revision = await this.record(`LEAGUE#${input.leagueId}`, "PLAYER_DIRECTORY", "playerDirectoryRevision", { revision: "legacy" });
-    if (!revision.item || !text(revision.value.revision)) return invalid();
-    return [this.writableControl(control), ...this.planRevision(identity, now), identityDelete(this.tableName, marker),
-      identityCondition(this.tableName, league), identityCondition(this.tableName, season),
-      identityPut(this.tableName, revision, "playerDirectoryRevision", { revision: randomUUID() }, now)];
+    return [...this.planRevision(identity, now), identityDelete(this.tableName, marker),
+      identityCondition(this.tableName, directory), identityCondition(this.tableName, league),
+      identityCondition(this.tableName, season)];
   }
 
   async directoryPage(input: { leagueId: string; seasonId?: string; gameId?: string; query?: string; cursor?: string; limit?: number },
