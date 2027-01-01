@@ -52,7 +52,7 @@ jobs:
           DYNAMODB_TABLE: 3fc-prod-app
           HISTORY_CLEANUP_ROLE_ARN: arn:aws:iam::000000000000:role/3fc-prod-player-history-cleanup
         run: |
-          unset HISTORY_CLEANUP_ENABLED
+          unset HISTORY_CLEANUP_ENABLED HISTORY_CONTROL_RETIREMENT_MODE
           npx --no-install serverless print --config serverless.player-history-cleanup.yml --stage prod --format json \
             > "$RUNNER_TEMP/player-history-cleanup-prod.json"
           jq -e '
@@ -63,7 +63,8 @@ jobs:
                 and $rule.State["Fn::If"] == ["HistoryCleanupEnabled", "ENABLED", "DISABLED"]
                 and .resources.Conditions.HistoryCleanupEnabled["Fn::Equals"] == ["false", "true"]
                 and $runtime.DYNAMODB_TABLE == "3fc-prod-app"
-                and $runtime.HISTORY_CLEANUP_ENABLED == "false")
+                and $runtime.HISTORY_CLEANUP_ENABLED == "false"
+                and $runtime.HISTORY_CONTROL_RETIREMENT_MODE == "off")
             | {schedule: $rule.ScheduleExpression, ruleState: "DISABLED", handlerFlag: $runtime.HISTORY_CLEANUP_ENABLED}
           ' "$RUNNER_TEMP/player-history-cleanup-prod.json"
 
@@ -100,13 +101,6 @@ jobs:
           HISTORY_PROCESSING_ENABLED: ${{ vars.HISTORY_PROCESSING_ENABLED || 'false' }}
         run: make deploy ENV=qa SERVICE=api-core
 
-      - name: Deploy scheduled player history cleanup to QA
-        if: vars.HISTORY_CLEANUP_DEPLOYED == 'true'
-        env:
-          SERVERLESS_ACCESS_KEY: ${{ secrets.SERVERLESS_ACCESS_KEY }}
-          HISTORY_CLEANUP_ENABLED: ${{ vars.HISTORY_CLEANUP_ENABLED || 'false' }}
-        run: make deploy ENV=qa SERVICE=player-history-cleanup
-
       - name: Enable incremental finishes and compact rebuilds in QA
         if: vars.HISTORY_PROCESSING_ENABLED == 'true'
         env:
@@ -118,6 +112,14 @@ jobs:
           # An older worker has a 60-second timeout and may still own an invocation.
           sleep 60
           make deploy ENV=qa SERVICE=player-history
+
+      - name: Deploy scheduled player history cleanup to QA
+        if: vars.HISTORY_CLEANUP_DEPLOYED == 'true'
+        env:
+          SERVERLESS_ACCESS_KEY: ${{ secrets.SERVERLESS_ACCESS_KEY }}
+          HISTORY_CLEANUP_ENABLED: ${{ vars.HISTORY_CLEANUP_ENABLED || 'false' }}
+          HISTORY_CONTROL_RETIREMENT_MODE: ${{ vars.HISTORY_PROCESSING_ENABLED == 'true' && 'all' || 'off' }}
+        run: make deploy ENV=qa SERVICE=player-history-cleanup
 
       - name: Smoke test deployed QA core endpoints
         run: |

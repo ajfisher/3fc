@@ -14,11 +14,13 @@ function fixture() {
   items.set(lookup(source), source);
   let fail: ((actions: TransactWriteItem[]) => boolean) | null = null;
   let loseAck: ((actions: TransactWriteItem[]) => boolean) | null = null;
+  let beforeRead: ((key: HistoryItem) => Promise<void>) | null = null;
   const transactions: TransactWriteItem[][] = [];
   const queries: QueryCommand['input'][] = [];
   const client = { async send(command: unknown) {
     if (command instanceof GetItemCommand) {
       assert.equal(command.input.ConsistentRead, true);
+      if (beforeRead) await beforeRead(command.input.Key!);
       const item = items.get(lookup(command.input.Key!));
       return item ? { Item: structuredClone(item) } : {};
     }
@@ -70,7 +72,15 @@ function fixture() {
       identityWriteVersion: 'identity-1', identityEpoch: 'epoch-1', checks: [{ ConditionCheck: { TableName: 'fixture',
         Key: historyKey('LEAGUE#league', 'HISTORY_SOURCE'), ConditionExpression: '#data = :expected',
         ExpressionAttributeNames: { '#data': 'data' }, ExpressionAttributeValues: { ':expected': source.data } } }] } });
-  return { client, store: new PlayerHistoryStore(client, 'fixture'), items, transactions, queries, spec,
+  const ownerFor = (spec: HistoryGeneration): HistoryItem => {
+    const { leagueId, playerId } = spec.context;
+    const owner = historyRow(`LEAGUE#${leagueId}`, `HISTORY_COMPARE#${spec.generation}`, 'playerHistoryComparison',
+      { version: 1, leagueId, playerId, spec, result: null });
+    if (!items.has(lookup(owner))) items.set(lookup(owner), owner);
+    return owner;
+  };
+  return { client, store: new PlayerHistoryStore(client, 'fixture'), items, transactions, queries, spec, ownerFor,
+    beforeRead: (callback: ((key: HistoryItem) => Promise<void>) | null) => { beforeRead = callback; },
     failWhen: (predicate: ((actions: TransactWriteItem[]) => boolean) | null) => { fail = predicate; },
     loseAckWhen: (predicate: ((actions: TransactWriteItem[]) => boolean) | null) => { loseAck = predicate; },
     changeSource() { items.set(lookup(source), historyRow('LEAGUE#league', 'HISTORY_SOURCE', 'historySource', { revision: 'source-2' })); } };
@@ -90,34 +100,35 @@ function collector(matches: MatchFacts[]): HistoryCollector {
     return { matches: matches.slice(offset, offset + limit), cursor: offset + limit < matches.length ? String(offset + limit) : null };
   };
 }
-async function complete(store: PlayerHistoryStore, spec: HistoryGeneration, matches: MatchFacts[]) {
-  let status = await store.beginGeneration(spec);
-  while (status.phase === 'collecting') status = await store.collectNext(spec, collector(matches));
+async function complete({ store, ownerFor }: ReturnType<typeof fixture>, spec: HistoryGeneration, matches: MatchFacts[]) {
+  const owner = ownerFor(spec);
+  let status = await store.beginGeneration(spec, owner);
+  while (status.phase === 'collecting') status = await store.collectNext(spec, owner, collector(matches));
   // The final empty facts query is the persisted exhaustion proof.
-  for (let index = 0; index <= matches.length; index++) await store.evaluateNext(spec);
-  await store.markComplete(spec);
+  for (let index = 0; index <= matches.length; index++) await store.evaluateNext(spec, owner);
+  await store.markComplete(spec, owner);
 }
 
 test('completion cannot be asserted before persisted collection and evaluation exhaustion', async () => {
   const f = fixture(), spec = f.spec();
-  await f.store.beginGeneration(spec);
-  await assert.rejects(f.store.markComplete(spec), /checkpoints/);
-  await assert.rejects(f.store.publish(spec), /coverage/);
-  await assert.rejects(f.store.evaluateNext(spec), /Collection coverage/);
-  await f.store.collectNext(spec, collector([facts(1)]));
-  await assert.rejects(f.store.markComplete(spec), /checkpoints/);
-  await f.store.evaluateNext(spec);
-  await assert.rejects(f.store.markComplete(spec), /checkpoints/, 'one evaluated row is not proof there are no more rows');
-  await f.store.evaluateNext(spec);
-  await f.store.markComplete(spec);
-  assert.equal((await f.store.publish(spec)).generation, spec.generation);
+  await f.store.beginGeneration(spec, f.ownerFor(spec));
+  await assert.rejects(f.store.markComplete(spec, f.ownerFor(spec)), /checkpoints/);
+  await assert.rejects(f.store.publish(spec, f.ownerFor(spec)), /coverage/);
+  await assert.rejects(f.store.evaluateNext(spec, f.ownerFor(spec)), /Collection coverage/);
+  await f.store.collectNext(spec, f.ownerFor(spec), collector([facts(1)]));
+  await assert.rejects(f.store.markComplete(spec, f.ownerFor(spec)), /checkpoints/);
+  await f.store.evaluateNext(spec, f.ownerFor(spec));
+  await assert.rejects(f.store.markComplete(spec, f.ownerFor(spec)), /checkpoints/, 'one evaluated row is not proof there are no more rows');
+  await f.store.evaluateNext(spec, f.ownerFor(spec));
+  await f.store.markComplete(spec, f.ownerFor(spec));
+  assert.equal((await f.store.publish(spec, f.ownerFor(spec))).generation, spec.generation);
 });
 
 test('verified empty history publishes explicit zero while absent publication remains unavailable', async () => {
   const f = fixture(), spec = f.spec();
   assert.equal(await f.store.getSummary('league', player, { scope: 'career', seasonId: null }), null);
-  await complete(f.store, spec, []);
-  const publication = await f.store.publish(spec);
+  await complete(f, spec, []);
+  const publication = await f.store.publish(spec, f.ownerFor(spec));
   assert.equal(publication.latest, null); assert.deepEqual(publication.seasons, []);
   assert.equal((await f.store.getSummary('league', player, { scope: 'career', seasonId: null }))?.state.totals.played, 0);
   assert.deepEqual(await f.store.pageMatches({ leagueId: 'league', playerId: player }), { items: [], cursor: null });
@@ -125,8 +136,8 @@ test('verified empty history publishes explicit zero while absent publication re
 
 test('ordered finish appends once and paginates both old and new appearances without rewriting earlier rows', async () => {
   const f = fixture(), spec = f.spec();
-  await complete(f.store, spec, [facts(1), facts(2, 'spring')]);
-  const predecessor = await f.store.publish(spec);
+  await complete(f, spec, [facts(1), facts(2, 'spring')]);
+  const predecessor = await f.store.publish(spec, f.ownerFor(spec));
   const season = { leagueId: 'league', playerId: player, seasonId: 'winter', limit: 1 };
   const career = { leagueId: 'league', playerId: player, limit: 1 };
   const oldCursor = (await f.store.pageMatches(career))!.cursor!;
@@ -162,13 +173,13 @@ test('ordered finish appends once and paginates both old and new appearances wit
 
 test('all members must be exhausted and source order is rebuilt chronologically for evaluation', async () => {
   const f = fixture(), spec = f.spec(); spec.context.members.push('alias');
-  await f.store.beginGeneration(spec);
+  await f.store.beginGeneration(spec, f.ownerFor(spec));
   const read: HistoryCollector = async ({ memberId }) => ({ matches: [facts(memberId === player ? 2 : 1)], cursor: null });
-  assert.equal((await f.store.collectNext(spec, read)).phase, 'collecting');
-  await assert.rejects(f.store.markComplete(spec));
-  assert.equal((await f.store.collectNext(spec, read)).phase, 'evaluating');
-  for (let index = 0; index < 3; index++) await f.store.evaluateNext(spec);
-  await f.store.markComplete(spec); await f.store.publish(spec);
+  assert.equal((await f.store.collectNext(spec, f.ownerFor(spec), read)).phase, 'collecting');
+  await assert.rejects(f.store.markComplete(spec, f.ownerFor(spec)));
+  assert.equal((await f.store.collectNext(spec, f.ownerFor(spec), read)).phase, 'evaluating');
+  for (let index = 0; index < 3; index++) await f.store.evaluateNext(spec, f.ownerFor(spec));
+  await f.store.markComplete(spec, f.ownerFor(spec)); await f.store.publish(spec, f.ownerFor(spec));
   const summary = await f.store.getSummary('league', player, { scope: 'career', seasonId: null });
   assert.equal(summary?.state.totals.played, 2);
   assert.equal(summary?.state.highest.goal?.gameId, 'game-1', 'the earlier alias match earned the first milestone');
@@ -176,44 +187,101 @@ test('all members must be exhausted and source order is rebuilt chronologically 
 
 test('collection refuses duplicate canonical matches across pages and cannot replace immutable facts', async () => {
   const f = fixture(), spec = f.spec();
-  await f.store.beginGeneration(spec);
-  await f.store.collectNext(spec, async () => ({ matches: [facts(1)], cursor: 'next' }));
-  await assert.rejects(f.store.collectNext(spec, async () => ({ matches: [facts(1)], cursor: null })), /History changed/);
-  await assert.rejects(f.store.markComplete(spec));
-  await assert.rejects(f.store.beginGeneration({ ...spec, context: { ...spec.context, sourceRevision: 'replacement' } }), /Malformed/);
+  await f.store.beginGeneration(spec, f.ownerFor(spec));
+  await f.store.collectNext(spec, f.ownerFor(spec), async () => ({ matches: [facts(1)], cursor: 'next' }));
+  await assert.rejects(f.store.collectNext(spec, f.ownerFor(spec), async () => ({ matches: [facts(1)], cursor: null })), /History changed/);
+  await assert.rejects(f.store.markComplete(spec, f.ownerFor(spec)));
+  const inconsistent = { ...spec, context: { ...spec.context, sourceRevision: 'replacement' } };
+  await assert.rejects(f.store.beginGeneration(inconsistent, f.ownerFor(inconsistent)), /Malformed/);
 });
 
 test('collection rejects mismatched source revision and non-progressing source cursors', async () => {
   const f = fixture(), spec = f.spec();
-  await f.store.beginGeneration(spec);
-  await assert.rejects(f.store.collectNext(spec, collector([{ ...facts(1), sourceRevision: 'stale-source' }])), /crosses scope/);
-  await f.store.collectNext(spec, async () => ({ matches: [], cursor: 'page-2' }));
-  await assert.rejects(f.store.collectNext(spec, async () => ({ matches: [], cursor: 'page-2' })), /Invalid authoritative/);
-  await assert.rejects(f.store.markComplete(spec));
+  await f.store.beginGeneration(spec, f.ownerFor(spec));
+  await assert.rejects(f.store.collectNext(spec, f.ownerFor(spec), collector([{ ...facts(1), sourceRevision: 'stale-source' }])), /crosses scope/);
+  await f.store.collectNext(spec, f.ownerFor(spec), async () => ({ matches: [], cursor: 'page-2' }));
+  await assert.rejects(f.store.collectNext(spec, f.ownerFor(spec), async () => ({ matches: [], cursor: 'page-2' })), /Invalid authoritative/);
+  await assert.rejects(f.store.markComplete(spec, f.ownerFor(spec)));
 });
 
 test('a changed source fence or previous published pointer prevents stale publication atomically', async () => {
   const f = fixture(), one = f.spec('one'), two = f.spec('two');
-  await complete(f.store, one, [facts(1)]); await complete(f.store, two, [facts(2)]);
-  await f.store.publish(one);
-  await assert.rejects(f.store.publish(two), /History changed/);
+  await complete(f, one, [facts(1)]); await complete(f, two, [facts(2)]);
+  await f.store.publish(one, f.ownerFor(one));
+  await assert.rejects(f.store.publish(two, f.ownerFor(two)), /History changed/);
   assert.equal((await f.store.getPublication('league', player))?.generation, 'one');
-  const three = f.spec('three'); await complete(f.store, three, [facts(3)]);
+  const three = f.spec('three'); await complete(f, three, [facts(3)]);
   f.changeSource();
-  await assert.rejects(f.store.publish(three), /History changed/);
+  await assert.rejects(f.store.publish(three, f.ownerFor(three)), /History changed/);
   assert.equal((await f.store.getPublication('league', player))?.generation, 'one');
   const audits = [...f.items.values()].filter(item => item.entityType.S === 'playerHistoryPublicationAudit');
   assert.equal(audits.length, 1, 'failed publications cannot append audit or move pointer');
 });
 
+test('a stale owner cannot create, stage, or publish a rebuild without a closure marker', async () => {
+  const f = fixture(), spec = f.spec();
+  const ownerSk = `HISTORY_JOB#${historyHash(player)}`;
+  const job = { version: 1, leagueId: 'league', playerId: player, status: 'pending',
+    requestedRevision: spec.context.sourceRevision, spec, updatedAt: spec.calculatedAt };
+  const owner = historyRow('LEAGUE#league', ownerSk, 'playerHistoryJob', job), ownerKey = lookup(owner);
+  const pk = historyPartition('league', player);
+  const meta = lookup(historyKey(pk, `GEN#${historyHash(spec.generation)}#META`));
+  const replacement = historyRow('LEAGUE#league', ownerSk, 'playerHistoryJob', { ...job, spec: f.spec('replacement') });
+  f.items.set(ownerKey, replacement);
+  await assert.rejects(f.store.beginGeneration(spec, owner), { code: 'history_changed' });
+  assert(!f.items.has(meta));
+  assert(!f.items.has(lookup(historyKey(pk, historyStagingSealSk(spec.generation)))));
+
+  f.items.set(ownerKey, owner);
+  await f.store.beginGeneration(spec, owner);
+  const checkpoint = f.items.get(meta);
+  await assert.rejects(f.store.collectNext(spec, owner, async () => {
+    f.items.set(ownerKey, replacement);
+    return { matches: [facts(1)], cursor: null };
+  }), { code: 'history_changed' });
+  assert.deepEqual(f.items.get(meta), checkpoint);
+  assert(![...f.items.values()].some(row => row.entityType.S === 'playerHistoryFact'));
+
+  f.items.set(ownerKey, owner);
+  await f.store.collectNext(spec, owner, collector([facts(1)]));
+  await f.store.evaluateNext(spec, owner);
+  await f.store.evaluateNext(spec, owner);
+  await f.store.markComplete(spec, owner);
+  f.items.set(ownerKey, historyRow('LEAGUE#league', ownerSk, 'playerHistoryJob', { ...job, status: 'done' }));
+  await assert.rejects(f.store.publish(spec, owner), { code: 'history_changed' });
+  assert.equal(await f.store.getPublication('league', player), null);
+});
+
+test('a reader retries when displaced metadata disappears after reading the old publication', async () => {
+  const f = fixture(), old = f.spec('old'), next = f.spec('next');
+  await complete(f, old, [facts(1)]);
+  await f.store.publish(old, f.ownerFor(old));
+  await complete(f, next, [facts(2)]);
+  const scope = { scope: 'career', seasonId: null } as const;
+  const pk = historyPartition('league', player);
+  const oldMetadata = lookup(historyKey(pk, `GEN#${historyHash(old.generation)}#META`));
+  f.beforeRead(async key => {
+    if (lookup(key) !== oldMetadata) return;
+    f.beforeRead(null);
+    await f.store.publish(next, f.ownerFor(next));
+    f.items.delete(oldMetadata);
+  });
+  await assert.rejects(f.store.getSummary('league', player, scope), { code: 'history_changed' });
+  assert.equal((await f.store.getSummary('league', player, scope))?.state.totals.played, 1);
+  const matches = await f.store.pageMatches({ leagueId: 'league', playerId: player });
+  assert.deepEqual(matches?.items.map(match => match.gameId), ['game-2']);
+  f.items.delete(lookup(historyKey(pk, `GEN#${historyHash(next.generation)}#META`)));
+  await assert.rejects(f.store.getSummary('league', player, scope), { code: 'history_unavailable' });
+});
+
 test('revocation and reinstatement preserve the live award identity and earned game', async () => {
   const f = fixture(), one = f.spec('one');
-  await complete(f.store, one, [facts(1)]); await f.store.publish(one);
+  await complete(f, one, [facts(1)]); await f.store.publish(one, f.ownerFor(one));
   const first = await f.store.pageAwards({ leagueId: 'league', playerId: player, scope: { scope: 'career', seasonId: null } });
   const award = first!.items.find(value => value.achievementId === 'goal')!;
-  const two = f.spec('two'); await complete(f.store, two, [facts(1, 'winter', 0)]); await f.store.publish(two);
+  const two = f.spec('two'); await complete(f, two, [facts(1, 'winter', 0)]); await f.store.publish(two, f.ownerFor(two));
   assert.equal((await f.store.pageAwards({ leagueId: 'league', playerId: player, scope: { scope: 'career', seasonId: null } }))!.items.some(value => value.achievementId === 'goal'), false);
-  const three = f.spec('three'); await complete(f.store, three, [facts(1)]); await f.store.publish(three);
+  const three = f.spec('three'); await complete(f, three, [facts(1)]); await f.store.publish(three, f.ownerFor(three));
   const restored = (await f.store.pageAwards({ leagueId: 'league', playerId: player, scope: { scope: 'career', seasonId: null } }))!.items.find(value => value.achievementId === 'goal')!;
   assert.equal(restored.id, award.id);
   assert.equal(restored.earnedAt, award.earnedAt);
@@ -229,11 +297,12 @@ test('only superseded published staging can be sealed and sealed generations can
   const at = '2026-04-01T00:00:00.000Z', pk = historyPartition('league', player);
   const sealKey = lookup(historyKey(pk, historyStagingSealSk(before.generation)));
   const seals = (actions: TransactWriteItem[]) => actions.some(action => action.Put?.Item?.entityType.S === 'playerHistoryStagingSeal');
-  await complete(f.store, before, [facts(1)]);
+  await complete(f, before, [facts(1)]);
   await assert.rejects(sealHistoryStaging(f.client, 'fixture', target, at), /eligibility evidence/);
-  await f.store.publish(before);
+  await f.store.publish(before, f.ownerFor(before));
   await assert.rejects(sealHistoryStaging(f.client, 'fixture', target, at), /superseded/);
-  await complete(f.store, after, [facts(2)]); await f.store.publish(after);
+  await complete(f, after, [facts(2)]); await f.store.publish(after, f.ownerFor(after));
+  f.items.delete(lookup(f.ownerFor(before)));
 
   const activeAuditKey = lookup(historyKey(pk, `PUBLICATION#${historyHash(after.generation)}`));
   const activeAudit = f.items.get(activeAuditKey)!;
@@ -260,13 +329,14 @@ test('only superseded published staging can be sealed and sealed generations can
   assert.equal((await f.store.getPublication('league', player))?.generation, after.generation);
   assert(f.items.has(lookup(historyKey(pk, `PUBLICATION#${historyHash(before.generation)}`))));
   assert(f.items.delete(lookup(historyKey(pk, `GEN#${historyHash(before.generation)}#META`))));
-  await assert.rejects(f.store.beginGeneration(before), /History changed/);
+  await assert.rejects(f.store.beginGeneration(before, f.ownerFor(before)), /History changed/);
 });
 
 test('the seal transaction rechecks recovery references that change after its reads', async () => {
   const f = fixture(), before = f.spec('before'), after = f.spec('after');
-  await complete(f.store, before, []); await f.store.publish(before);
-  await complete(f.store, after, []); await f.store.publish(after);
+  await complete(f, before, []); await f.store.publish(before, f.ownerFor(before));
+  await complete(f, after, []); await f.store.publish(after, f.ownerFor(after));
+  f.items.delete(lookup(f.ownerFor(before)));
   const pk = historyPartition('league', player);
   f.failWhen(actions => {
     if (actions.some(action => action.Put?.Item?.entityType.S === 'playerHistoryStagingSeal')) {
@@ -283,8 +353,8 @@ test('the seal transaction rechecks recovery references that change after its re
 
 test('public history is bounded newest-first, season-indexed and rejects cross-scope or stale continuations', async () => {
   const f = fixture(), spec = f.spec();
-  await complete(f.store, spec, Array.from({ length: 23 }, (_, index) => facts(index + 1, index % 2 ? 'summer' : 'winter')));
-  await f.store.publish(spec);
+  await complete(f, spec, Array.from({ length: 23 }, (_, index) => facts(index + 1, index % 2 ? 'summer' : 'winter')));
+  await f.store.publish(spec, f.ownerFor(spec));
   const first = await f.store.pageMatches({ leagueId: 'league', playerId: player });
   assert.equal(first!.items.length, 20); assert.equal(first!.items[0].gameId, 'game-23'); assert(first!.cursor);
   const second = await f.store.pageMatches({ leagueId: 'league', playerId: player, cursor: first!.cursor! });
@@ -296,7 +366,7 @@ test('public history is bounded newest-first, season-indexed and rejects cross-s
   await assert.rejects(f.store.pageAwards({ leagueId: 'league', playerId: player, scope: { scope: 'career', seasonId: null }, cursor: first!.cursor! }), /continuation/);
   await assert.rejects(f.store.pageMatches({ leagueId: 'other', playerId: player, cursor: first!.cursor! }), /continuation/);
   await assert.rejects(f.store.pageMatches({ leagueId: 'league', playerId: player, cursor: 'not-json' }), /continuation/);
-  const next = f.spec('next'); await complete(f.store, next, [facts(1)]); await f.store.publish(next);
+  const next = f.spec('next'); await complete(f, next, [facts(1)]); await f.store.publish(next, f.ownerFor(next));
   await assert.rejects(f.store.pageMatches({ leagueId: 'league', playerId: player, cursor: first!.cursor! }), /continuation/);
   assert(f.queries.some(query => query.ScanIndexForward === false && query.ExpressionAttributeValues![':prefix'].S!.includes('SEASON#')));
 });
@@ -305,13 +375,13 @@ test('partial award staging does not advance evaluation and retries preserve all
   const f = fixture(), spec = f.spec();
   const game = facts(1, 'winter', 60);
   game.goals = game.goals.map(goal => ({ ...goal, ownGoal: true, scoringTeamId: null, concedingTeamId: 'red' }));
-  await f.store.beginGeneration(spec); await f.store.collectNext(spec, collector([game]));
+  await f.store.beginGeneration(spec, f.ownerFor(spec)); await f.store.collectNext(spec, f.ownerFor(spec), collector([game]));
   let awardChunks = 0;
   f.failWhen(actions => actions.some(action => action.Put?.Item?.entityType.S === 'playerHistoryAward') && ++awardChunks === 2);
-  await assert.rejects(f.store.evaluateNext(spec), /injected staging failure/);
-  await assert.rejects(f.store.markComplete(spec));
+  await assert.rejects(f.store.evaluateNext(spec, f.ownerFor(spec)), /injected staging failure/);
+  await assert.rejects(f.store.markComplete(spec, f.ownerFor(spec)));
   f.failWhen(null);
-  await f.store.evaluateNext(spec); await f.store.evaluateNext(spec); await f.store.markComplete(spec); await f.store.publish(spec);
+  await f.store.evaluateNext(spec, f.ownerFor(spec)); await f.store.evaluateNext(spec, f.ownerFor(spec)); await f.store.markComplete(spec, f.ownerFor(spec)); await f.store.publish(spec, f.ownerFor(spec));
   const awards: string[] = []; let cursor: string | undefined;
   do {
     const page = await f.store.pageAwards({ leagueId: 'league', playerId: player, scope: { scope: 'career', seasonId: null }, cursor });
@@ -326,7 +396,7 @@ test('partial award staging does not advance evaluation and retries preserve all
 test('unassigned registrations advance evaluation without adding an appearance or breaking runs', async () => {
   const f = fixture(), spec = f.spec();
   const missed = { ...facts(2), roster: [], goals: [] };
-  await complete(f.store, spec, [facts(1), missed, facts(3)]); await f.store.publish(spec);
+  await complete(f, spec, [facts(1), missed, facts(3)]); await f.store.publish(spec, f.ownerFor(spec));
   const summary = await f.store.getSummary('league', player, { scope: 'career', seasonId: null });
   assert.equal(summary!.state.totals.played, 2); assert.equal(summary!.state.runs['on-fire'], 2);
   assert.deepEqual((await f.store.pageMatches({ leagueId: 'league', playerId: player }))!.items.map(value => value.gameId), ['game-3', 'game-1']);
@@ -336,12 +406,12 @@ test('unassigned registrations advance evaluation without adding an appearance o
 for (const compact of [false, true]) {
   test(`concurrent evaluation of a ${compact ? 'compact' : 'legacy'} checkpoint advances once`, async () => {
     const f = fixture(), spec = f.spec(), store = new PlayerHistoryStore(f.client, 'fixture', compact);
-    await store.beginGeneration(spec); await store.collectNext(spec, collector([facts(1)]));
-    const results = await Promise.allSettled([store.evaluateNext(spec), store.evaluateNext(spec)]);
+    await store.beginGeneration(spec, f.ownerFor(spec)); await store.collectNext(spec, f.ownerFor(spec), collector([facts(1)]));
+    const results = await Promise.allSettled([store.evaluateNext(spec, f.ownerFor(spec)), store.evaluateNext(spec, f.ownerFor(spec))]);
     assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
     const rejected = results.find(result => result.status === 'rejected');
     assert(rejected?.status === 'rejected'); assert.equal(rejected.reason.code, 'history_changed');
-    await store.evaluateNext(spec); await store.markComplete(spec); await store.publish(spec);
+    await store.evaluateNext(spec, f.ownerFor(spec)); await store.markComplete(spec, f.ownerFor(spec)); await store.publish(spec, f.ownerFor(spec));
     const summary = await store.getSummary('league', player, { scope: 'career', seasonId: null });
     assert.equal(summary!.state.totals.played, 1); assert.equal(summary!.state.totals.goals, 1);
     const awards = (await store.pageAwards({ leagueId: 'league', playerId: player, scope: { scope: 'career', seasonId: null } }))!.items;
@@ -351,7 +421,7 @@ for (const compact of [false, true]) {
 
 test('lost acknowledgements resume from committed collection and evaluation checkpoints', async () => {
   const f = fixture(), spec = f.spec();
-  await f.store.beginGeneration(spec);
+  await f.store.beginGeneration(spec, f.ownerFor(spec));
   const losesPhase = (phase: string, evaluated: number) => (actions: TransactWriteItem[]) => actions.some(action => {
     const item = action.Put?.Item;
     if (item?.entityType.S !== 'playerHistoryGeneration') return false;
@@ -359,13 +429,13 @@ test('lost acknowledgements resume from committed collection and evaluation chec
     return record.phase === phase && record.evaluated === evaluated;
   });
   f.loseAckWhen(losesPhase('evaluating', 0));
-  await assert.rejects(f.store.collectNext(spec, collector([facts(1), facts(2)])), /lost transaction acknowledgement/);
+  await assert.rejects(f.store.collectNext(spec, f.ownerFor(spec), collector([facts(1), facts(2)])), /lost transaction acknowledgement/);
   f.loseAckWhen(null);
-  assert.equal((await f.store.collectNext(spec, async () => assert.fail('committed page must not be collected again'))).phase, 'evaluating');
+  assert.equal((await f.store.collectNext(spec, f.ownerFor(spec), async () => assert.fail('committed page must not be collected again'))).phase, 'evaluating');
   f.loseAckWhen(losesPhase('evaluating', 1));
-  await assert.rejects(f.store.evaluateNext(spec), /lost transaction acknowledgement/);
+  await assert.rejects(f.store.evaluateNext(spec, f.ownerFor(spec)), /lost transaction acknowledgement/);
   f.loseAckWhen(null);
-  await f.store.evaluateNext(spec); await f.store.evaluateNext(spec); await f.store.markComplete(spec); await f.store.publish(spec);
+  await f.store.evaluateNext(spec, f.ownerFor(spec)); await f.store.evaluateNext(spec, f.ownerFor(spec)); await f.store.markComplete(spec, f.ownerFor(spec)); await f.store.publish(spec, f.ownerFor(spec));
   assert.equal((await f.store.getSummary('league', player, { scope: 'career', seasonId: null }))!.state.totals.played, 2);
   assert.deepEqual((await f.store.pageMatches({ leagueId: 'league', playerId: player }))!.items.map(value => value.gameId), ['game-2', 'game-1']);
 });
@@ -373,10 +443,10 @@ test('lost acknowledgements resume from committed collection and evaluation chec
 test('compact rebuild resumes after a lost checkpoint response and keeps exactly one state per scope', async () => {
   const f = fixture(), spec = f.spec(), writer = new PlayerHistoryStore(f.client, 'fixture', true);
   const matches = [facts(1, 'winter', 8), facts(2, 'spring'), facts(3)];
-  await writer.beginGeneration(spec);
+  await writer.beginGeneration(spec, f.ownerFor(spec));
   // Turning off new compact writes must leave started generations resumable.
   const store = f.store;
-  await store.collectNext(spec, collector(matches));
+  await store.collectNext(spec, f.ownerFor(spec), collector(matches));
   const rows = (entityType: string) => [...f.items.values()].filter(item => item.entityType.S === entityType);
   for (const row of rows('playerHistoryFact')) {
     const { facts, collectionVersion } = JSON.parse(row.data.S!);
@@ -387,15 +457,15 @@ test('compact rebuild resumes after a lost checkpoint response and keeps exactly
   const stateKeys = () => rows('playerHistorySummary').map(row => row.sk.S).sort();
   const [career] = stateKeys();
   f.loseAckWhen(actions => actions.filter(action => action.Put?.Item?.entityType.S === 'playerHistorySummary').length === 2);
-  await assert.rejects(store.evaluateNext(spec), /lost transaction acknowledgement/);
+  await assert.rejects(store.evaluateNext(spec, f.ownerFor(spec)), /lost transaction acknowledgement/);
   assert.equal(stateKeys().length, 2);
   f.loseAckWhen(null);
-  await store.evaluateNext(spec);
+  await store.evaluateNext(spec, f.ownerFor(spec));
   const finalKeys = stateKeys();
   assert.equal(finalKeys.length, 3);
   assert(finalKeys.includes(career));
-  await store.evaluateNext(spec); await store.evaluateNext(spec);
-  await store.markComplete(spec); await store.publish(spec);
+  await store.evaluateNext(spec, f.ownerFor(spec)); await store.evaluateNext(spec, f.ownerFor(spec));
+  await store.markComplete(spec, f.ownerFor(spec)); await store.publish(spec, f.ownerFor(spec));
   assert.deepEqual(stateKeys(), finalKeys);
   assert.equal((await store.getSummary('league', player, { scope: 'career', seasonId: null }))!.state.totals.goals, 10);
   assert.equal((await store.getSummary('league', player, { scope: 'season', seasonId: 'winter' }))!.state.totals.played, 2);

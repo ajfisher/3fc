@@ -45,8 +45,8 @@ existing cleanup marker. Use a read-only inventory to review that cohort. The
 first legacy review does not enroll work in production. Any enrollment requires
 a separate operational decision and fresh ownership checks.
 
-Keep cleanup markers while deployed collectors or delayed notifications can
-recreate an old generation. Age and TTL are insufficient to prove that a
+Keep cleanup markers while any deployed writer or operator can resume work
+using the old absence check. Age and TTL are insufficient to prove that a
 rebuild is closed. Publication and milestone retention follow the generation
 retention decision.
 
@@ -98,8 +98,8 @@ projection or hold any summary referenced by the current publication. Before
 deleting it validates the exact key, row type and contents of each supported
 derived row in that generation. Supported rows include ordered and duplicate
 match facts, summaries, awards and career and season appearances. Metadata and
-the collection marker remain. The worker compares the evidence in the same
-transaction as deletion and checkpoint advancement.
+the collection marker remain until the final cleanup step. The worker compares
+the evidence in the same transaction as deletion and checkpoint advancement.
 
 ### Archived ordered facts and final summaries
 
@@ -114,14 +114,39 @@ live summary map. For inherited keys, the worker also verifies their original
 owner and its audit and work references. Archived metadata records which final
 keys were retired and preserves the original map for older workers.
 
+### Final cleanup of rebuild records
+
+The cleanup worker checks the owning job or comparison, the live publication
+and projection, inherited summary references, and the generation's own
+outputs and cleanup obligations. The generation must be detached and drained
+before the worker retires its metadata and any archived publication audit.
+The worker pages through outstanding cleanup requests and saves its position
+when it reaches the read limit. A change to the authority records restarts that
+review. The same transaction checks the evidence used for deletion. The
+matching audit of the current publication and evidence referenced by a saved
+operator comparison remain available.
+
+Rebuild transactions check the exact pending job or incomplete comparison
+that owns the generation. Collector writes also check the exact open rebuild
+checkpoint. The collector guard continues to check the legacy closure marker
+during rollout. Once every writer has the ownership checks, a closed or
+absent checkpoint prevents a delayed delivery from recreating staging even
+after its marker is removed.
+
+Terminal requests use the existing schedule. Deploy compatible writers and
+readers before enabling terminal deletion. Mode `metadata` keeps closure
+markers. Mode `all` can also retire closure markers after the old workers
+have drained. Restore compatible writers when rolling back a release after
+closure markers have been removed.
+
 ### Limits and rollout
 
 The worker shares its limit of eight due requests per invocation across all
-five queues. It reads at most 25 rows from one output range at a time and
+six queues. It reads at most 25 rows from one output range at a time and
 advances the request atomically with any deletions. Invalid evidence defers the
 request for review. All ranges in a request finish before the worker removes the
 request. The existing hourly production and six-hour QA schedules serve all
-five queues. Deployment does not scan or enroll old work. Any existing
+six queues. Deployment does not scan or enroll old work. Any existing
 result, award, appearance or unpublished output backlog with no queued request
 requires separately reviewed enrollment. An already queued job-replacement
 scratch request can enqueue its successor when scratch cleanup finishes on a

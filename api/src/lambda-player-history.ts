@@ -38,8 +38,11 @@ export const workHandler = (event: unknown, context?: { getRemainingTimeInMillis
 export async function cleanupHandler(_event: unknown, context?: { getRemainingTimeInMillis(): number }) {
   if (process.env.HISTORY_CLEANUP_ENABLED !== 'true') return { enabled: false };
   try {
+    const mode = process.env.HISTORY_CONTROL_RETIREMENT_MODE ?? 'off';
     const result = await new HistoryRetirementWorker(dynamodb, required('DYNAMODB_TABLE'),
-      context ? { remaining: () => context.getRemainingTimeInMillis() } : {}).run();
+      context ? { remaining: () => context.getRemainingTimeInMillis() } : {}, {
+        controlRetirement: mode === 'metadata' || mode === 'all', closureRetirement: mode === 'all'
+      }).run();
     console.info('history_cleanup', result);
     return { enabled: true, ...result };
   } catch {

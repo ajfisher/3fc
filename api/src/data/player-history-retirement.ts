@@ -13,7 +13,7 @@ import {
 import {
   historyArchiveOwnsSummary, historyArchiveRetirementKeys, historyArchivedSummaryKey, historyArchivedSummaryOwner,
   historyArchivedSummaryOwnerKey, historyArchivedSummaryRow, historyMetadataWithRetiredSummaries,
-  reviewHistoryArchiveRetirement,
+  reviewHistoryArchiveRetirement, reviewHistoryControlRetirement,
   historyResultRetirementCursor, historyResultRetirementKeys, historyResultRetirementPrefix, historyResultRetirementPublication, historyResultRetirementTwin,
   reviewHistoryResultRetirement, reviewHistoryResultRetirementRow, reviewHistoryRetiredOutput,
   type HistoryArchiveRetirementEvidence, type HistoryResultRetirementFamily
@@ -24,16 +24,22 @@ export const historyResultRetirementPartition = 'PLAYER_HISTORY#OUTPUT_RETIREMEN
 export const historyAwardRetirementPartition = 'PLAYER_HISTORY#AWARD_RETIREMENT';
 export const historyRetiredOutputRetirementPartition = 'PLAYER_HISTORY#RETIRED_OUTPUT_RETIREMENT';
 export const historyArchiveRetirementPartition = 'PLAYER_HISTORY#ARCHIVE_RETIREMENT';
+export const historyControlRetirementPartition = 'PLAYER_HISTORY#CONTROL_RETIREMENT';
 const requestType = 'playerHistoryRetirement';
 const resultRequestType = 'playerHistoryResultRetirement';
 const awardRequestType = 'playerHistoryAwardRetirement';
 const retiredOutputRequestType = 'playerHistoryRetiredOutputRetirement';
 const archiveRequestType = 'playerHistoryArchiveRetirement';
+const controlRequestType = 'playerHistoryControlRetirement';
 const deadline = 'DUE#';
+const closureDeadline = 'SEAL#';
 const hour = 60 * 60 * 1000;
+const controlRetries = 7;
+const controlTicketPages = 12;
 const queuePage = 8;
 const deletePage = 25;
 class CleanupEvidenceError extends Error {}
+class ControlWorkPending extends Error {}
 const timestamp = z.iso.datetime();
 const commonRequest = z.object({
   version: z.literal(1), target: historyRetirementTargetSchema, reason: z.enum(historyRetirementReasons),
@@ -69,8 +75,30 @@ type ProjectionRequest = z.infer<typeof projectionRequest> & {
   progress: { family: HistoryResultRetirementFamily | 'final-summary'; after: string | null };
   summaryKeys?: string[];
 };
+// This order preserves the staging pass's atomic handoff to the retired-output queue.
+const controlDependencyQueues = [
+  [historyRetirementPartition, requestType],
+  [historyResultRetirementPartition, resultRequestType],
+  [historyAwardRetirementPartition, awardRequestType],
+  [historyRetiredOutputRetirementPartition, retiredOutputRequestType],
+  [historyArchiveRetirementPartition, archiveRequestType]
+] as const;
+const controlReviewProgress = z.strictObject({
+  authority: z.string().regex(/^[a-f0-9]{64}$/),
+  queue: z.number().int().min(0).max(controlDependencyQueues.length - 1),
+  after: z.string().min(1).max(1024).nullable()
+});
+type ControlReviewProgress = z.infer<typeof controlReviewProgress>;
+const controlRequestBase = projectionRequest.extend({ requestedAt: timestamp,
+  attempts: z.number().int().min(0).max(controlRetries).default(0), review: controlReviewProgress.optional() });
+const controlRequest = controlRequestBase.extend({ stage: z.literal('controls') });
+const closureRequest = controlRequestBase.extend({ stage: z.literal('closure'),
+  sealedAt: z.iso.datetime({ offset: true }) });
+const controlRequestSchema = z.discriminatedUnion('stage', [controlRequest, closureRequest]);
+type ControlRequest = z.infer<typeof controlRequestSchema>;
 type Snapshot = { key: HistoryItem; item: HistoryItem | null };
 type Clock = { now?: () => Date; remaining?: () => number };
+type ControlRetirementOptions = { controlRetirement?: boolean; closureRetirement?: boolean };
 export interface HistoryCleanupResult { inspected: number; sealed: number; deleted: number; completed: number; held: number; conflicted: number }
 
 const plus = (time: string, millis: number) => new Date(Date.parse(time) + millis).toISOString();
@@ -80,6 +108,12 @@ const itemKey = (item: HistoryItem) => historyKey(item.pk!.S!, item.sk!.S!);
 const id = (key: HistoryItem) => JSON.stringify([key.pk?.S, key.sk?.S]);
 const body = (item: HistoryItem, key: HistoryItem, type: string) => historyBody(item, key.pk!.S!, key.sk!.S!, type);
 const requestItem = (request: Request) => historyRow(historyRetirementPartition, requestKey(request).sk!.S!, requestType, request);
+const controlRequestItem = (request: ControlRequest) => {
+  const { target, stage, dueAt } = request;
+  const prefix = stage === 'closure' ? closureDeadline : deadline;
+  return historyRow(historyControlRetirementPartition,
+    `${prefix}${dueAt}#${historyHash(target.leagueId, target.playerId, target.generation)}`, controlRequestType, request);
+};
 const projectionRequestItem = (request: ProjectionRequest) => {
   const { dueAt, target, progress } = request;
   const key = `${deadline}${dueAt}#${historyHash(target.leagueId, target.playerId, target.generation)}`;
@@ -106,6 +140,18 @@ function replace(tableName: string, snapshot: Snapshot, Item: HistoryItem): Tran
 const assertSnapshot = (tableName: string, snapshot: Snapshot): TransactWriteItem => ({ ConditionCheck: check(tableName, snapshot) });
 const remove = (tableName: string, snapshot: Snapshot): TransactWriteItem => ({ Delete: check(tableName, snapshot) });
 const absent = (item: HistoryItem): Snapshot => ({ key: itemKey(item), item: null });
+/** Multiple output families can finish for the same generation in one invocation. */
+const putControlRequest = (tableName: string, request: ControlRequest): TransactWriteItem => {
+  const Item = controlRequestItem(request);
+  return { Put: { TableName: tableName, Item, ConditionExpression: 'attribute_not_exists(pk) OR #data = :same',
+    ExpressionAttributeNames: { '#data': 'data' }, ExpressionAttributeValues: { ':same': Item.data! } } };
+};
+
+export function requestHistoryControlRetirement(tableName: string, target: HistoryRetirementTarget,
+  requestedAt: string): TransactWriteItem {
+  return putControlRequest(tableName, controlRequest.parse({ version: 1, target, requestedAt,
+    dueAt: plus(requestedAt, hour), stage: 'controls' }));
+}
 
 /** Add this request to the same transaction that releases the old job or records a comparison result. */
 export function requestHistoryRetirement(tableName: string, target: HistoryRetirementTarget, reason: HistoryRetirementReason,
@@ -184,6 +230,11 @@ function parseProjectionRequest(item: HistoryItem): ProjectionRequest {
     throw new Error('Invalid result cleanup work key or continuation.');
   return value;
 }
+function parseControlRequest(item: HistoryItem): ControlRequest {
+  const request = controlRequestSchema.parse(body(item, itemKey(item), controlRequestType));
+  if (id(item) !== id(controlRequestItem(request))) throw new Error('Invalid history control cleanup work key.');
+  return request;
+}
 const isConflict = (error: unknown) => {
   const value = error as { name?: string; CancellationReasons?: Array<{ Code?: string }> };
   return value?.name === 'ConditionalCheckFailedException' || value?.name === 'TransactionConflictException' ||
@@ -192,7 +243,14 @@ const isConflict = (error: unknown) => {
 };
 
 export class HistoryRetirementWorker {
-  constructor(private readonly client: HistoryClient, private readonly tableName: string, private readonly clock: Clock = {}) {}
+  constructor(private readonly client: HistoryClient, private readonly tableName: string, private readonly clock: Clock = {},
+    private readonly controls: ControlRetirementOptions = {}) {}
+
+  private queueControls(targets: HistoryRetirementTarget[], now: string): TransactWriteItem[] {
+    if (!this.controls.controlRetirement) return [];
+    const unique = new Map(targets.map(target => [historyHash(target.leagueId, target.playerId, target.generation), target]));
+    return [...unique.values()].map(target => requestHistoryControlRetirement(this.tableName, target, now));
+  }
 
   private async get(key: HistoryItem) {
     const read = await this.client.send(new GetItemCommand({ TableName: this.tableName, Key: key, ConsistentRead: true })) as GetItemCommandOutput;
@@ -293,7 +351,23 @@ export class HistoryRetirementWorker {
     if (!rows.length) {
       const retiredOutputs = request.fence === 'retired' && request.reason === 'job-replaced'
         ? [requestHistoryRetiredOutputRetirement(this.tableName, target, 'retired-output', now)] : [];
-      await this.transaction([...controls, remove(this.tableName, saved), ...retiredOutputs]);
+      let terminal: TransactWriteItem[] = [];
+      if (this.controls.controlRetirement && request.fence === 'absent') terminal = this.queueControls([target], now);
+      if (this.controls.controlRetirement && request.fence === 'published') {
+        const pointer = await this.get(keys.publication);
+        // The ordinary staging pass handles the active projection. Its output acknowledgements will
+        // enqueue final cleanup when it is displaced. If already detached, revisit after this pass.
+        if (pointer) {
+          try {
+            const active = historyResultRetirementPublication(pointer, target);
+            if (active.generation !== target.generation && active.projectionGeneration !== target.generation)
+              terminal = this.queueControls([target], now);
+          } catch {
+            // An invalid publication blocks optional final cleanup, while the sealed scratch pass can finish.
+          }
+        }
+      }
+      await this.transaction([...controls, remove(this.tableName, saved), ...retiredOutputs, ...terminal]);
       return { deleted: 0, completed: true };
     }
     await this.transaction([
@@ -358,6 +432,11 @@ export class HistoryRetirementWorker {
       const hasMore = start + size < summaryKeys.length;
       const next = hasMore ? this.moveProjection(saved, { ...request,
         progress: { family: 'final-summary', after: selected.at(-1)!.sk } }, plus(now, 1000)) : [remove(this.tableName, saved)];
+      const completedTargets: HistoryRetirementTarget[] = hasMore ? [] : [target];
+      if (this.controls.controlRetirement) for (const entry of selected) {
+        const [owner] = inherited.get(entry.sk) ?? [];
+        if (owner?.item) completedTargets.push(historyArchivedSummaryOwner(target, owner.item, owner.key, job));
+      }
       let replacement: HistoryItem | null;
       try {
         replacement = retired.length ? historyMetadataWithRetiredSummaries(metadata.item!, metadataKey,
@@ -370,7 +449,8 @@ export class HistoryRetirementWorker {
       for (const entry of selected) for (const dependency of inherited.get(entry.sk) ?? [])
         if (!controls.has(id(dependency.key))) controls.set(id(dependency.key), assertSnapshot(this.tableName, dependency));
       const actions = [...controls.values(), ...retired.map(snapshot => snapshot.item
-        ? remove(this.tableName, snapshot) : assertSnapshot(this.tableName, snapshot)), ...next];
+        ? remove(this.tableName, snapshot) : assertSnapshot(this.tableName, snapshot)), ...next,
+        ...this.queueControls(completedTargets, now)];
       if (actions.length > 100 || Buffer.byteLength(JSON.stringify(actions)) > 3_500_000) continue;
       await this.transaction(actions);
       return { deleted: retired.filter(snapshot => snapshot.item).length, completed: !hasMore };
@@ -468,7 +548,7 @@ export class HistoryRetirementWorker {
       const nextProgress = moreInFamily ? { ...progress, after: selectedEntries.at(-1)!.after } : nextFamily;
       const checkpoint = nextProgress
         ? this.moveProjection(saved, { ...request, progress: nextProgress }, plus(now, 1000))
-        : [remove(this.tableName, saved)];
+        : [remove(this.tableName, saved), ...this.queueControls([target], now)];
       const actions = [...controls, ...selectedEntries.flatMap(entry => entry.actions), ...checkpoint];
       if (Buffer.byteLength(JSON.stringify(actions)) > 3_500_000) continue;
       await this.transaction(actions);
@@ -477,17 +557,159 @@ export class HistoryRetirementWorker {
     throw new CleanupEvidenceError('Result cleanup exceeds the transaction size limit.');
   }
 
-  private async due(partition: string, now: string): Promise<HistoryItem[]> {
+  private async due(partition: string, now: string, prefix = deadline): Promise<HistoryItem[]> {
     const page = await this.client.send(new QueryCommand({ TableName: this.tableName, ConsistentRead: true, Limit: queuePage,
       KeyConditionExpression: 'pk = :pk AND sk BETWEEN :from AND :until', ExpressionAttributeValues: {
-        ':pk': { S: partition }, ':from': { S: deadline }, ':until': { S: `${deadline}${now}#~` }
+        ':pk': { S: partition }, ':from': { S: prefix }, ':until': { S: `${prefix}${now}#~` }
       }
     })) as QueryCommandOutput;
     const rows = page.Items ?? [];
     if (rows.length > queuePage || page.Count !== rows.length || page.ScannedCount !== rows.length ||
-      rows.some(item => item.pk?.S !== partition || !item.sk?.S?.startsWith(deadline)))
+      rows.some(item => item.pk?.S !== partition || !item.sk?.S?.startsWith(prefix)))
       throw new Error('Invalid history cleanup work page.');
     return rows;
+  }
+
+  private async assertControlRangeEmpty(target: HistoryRetirementTarget, evidence: HistoryArchiveRetirementEvidence) {
+    const keys = historyRetirementKeys(target), pk = keys.metadata.pk!.S!;
+    const range = await this.client.send(new QueryCommand({ TableName: this.tableName, ConsistentRead: true, Limit: 3,
+      KeyConditionExpression: 'pk = :pk AND begins_with(sk, :prefix)',
+      ExpressionAttributeValues: { ':pk': { S: pk }, ':prefix': { S: `GEN#${historyHash(target.generation)}#` } }
+    })) as QueryCommandOutput;
+    const expected = [evidence.metadata, evidence.seal].filter(item => !!item);
+    const rows = range.Items ?? [];
+    if ((range.LastEvaluatedKey && Object.keys(range.LastEvaluatedKey).length) || rows.length !== expected.length ||
+      range.Count !== rows.length || range.ScannedCount !== rows.length ||
+      expected.some(item => !rows.some(row => id(row) === id(item) && row.data?.S === item.data?.S &&
+        row.entityType?.S === item.entityType?.S))) throw new ControlWorkPending('Generation rows have not drained.');
+  }
+
+  private async reviewControlDependencies(target: HistoryRetirementTarget, authority: string,
+    savedProgress?: ControlReviewProgress): Promise<ControlReviewProgress | null> {
+    const prefix = `GEN#${historyHash(target.generation)}#`;
+    const scope = z.object({ target: historyRetirementTargetSchema, summaryKeys: z.array(z.string()).max(257).optional() });
+    // Ordinary ticket reschedules and quarantine only move forward. New requests tied to this
+    // generation can only be written by a changed publication, job or comparison, which restarts this
+    // review. The same exact authority is checked in the cursor advance and final delete transactions.
+    const progress: ControlReviewProgress = savedProgress?.authority === authority
+      ? { ...savedProgress } : { authority, queue: 0, after: null };
+    for (let pageNumber = 0; pageNumber < controlTicketPages; pageNumber++) {
+      const queue = controlDependencyQueues[progress.queue];
+      if (!queue) return null;
+      if (this.clock.remaining && this.clock.remaining() < 4000) return progress;
+      const [partition, type] = queue;
+      const page = await this.client.send(new QueryCommand({ TableName: this.tableName, ConsistentRead: true, Limit: deletePage,
+        KeyConditionExpression: 'pk = :pk AND sk BETWEEN :from AND :until', ExpressionAttributeValues: {
+          ':pk': { S: partition }, ':from': { S: deadline }, ':until': { S: 'HOLD#~' }
+        }, ...(progress.after ? { ExclusiveStartKey: historyKey(partition, progress.after) } : {})
+      })) as QueryCommandOutput;
+      const tickets = page.Items ?? [];
+      if (tickets.length > deletePage || page.Count !== tickets.length || page.ScannedCount !== tickets.length)
+        throw new CleanupEvidenceError('Invalid cleanup ticket page.');
+      for (const ticket of tickets) {
+        if (ticket.pk?.S !== partition || ticket.entityType?.S !== type || !ticket.sk?.S ||
+          !(ticket.sk.S.startsWith(deadline) || ticket.sk.S.startsWith('HOLD#')))
+          throw new CleanupEvidenceError('Cleanup ticket cannot be scoped.');
+        let parsed: z.infer<typeof scope>;
+        try { parsed = scope.parse(body(ticket, itemKey(ticket), type)); }
+        catch { throw new CleanupEvidenceError('Cleanup ticket cannot be scoped.'); }
+        if (parsed.target.playerId === target.playerId && parsed.target.leagueId === target.leagueId &&
+          (parsed.target.generation === target.generation || parsed.summaryKeys?.some(key => key.startsWith(prefix))))
+          throw new ControlWorkPending('Cleanup work still depends on the archived generation.');
+      }
+      const next = page.LastEvaluatedKey;
+      if (next && Object.keys(next).length) {
+        if (!tickets.length || id(next) !== id(itemKey(tickets.at(-1)!)) ||
+          (progress.after && next.sk!.S! <= progress.after)) throw new CleanupEvidenceError('Invalid cleanup ticket cursor.');
+        progress.after = next.sk!.S!;
+      } else {
+        progress.queue++;
+        progress.after = null;
+      }
+    }
+    return controlDependencyQueues[progress.queue] ? progress : null;
+  }
+
+  private async retireControls(request: ControlRequest, saved: Snapshot, now: string): Promise<{ deleted: number; completed: boolean }> {
+    const { target, stage } = request;
+    const pointer = await this.get(historyRetirementKeys(target).publication);
+    let active: string;
+    try {
+      if (!pointer) throw new Error('Missing current publication.');
+      active = historyResultRetirementPublication(pointer, target).generation;
+    } catch { throw new CleanupEvidenceError('Invalid current publication for history control cleanup.'); }
+    const keys = historyArchiveRetirementKeys(target, active);
+    const snapshots = await this.snapshots(Object.values(keys));
+    const evidence = Object.fromEntries(Object.entries(keys).map(([name, key]) =>
+      [name, snapshots.get(id(key))!.item])) as HistoryArchiveRetirementEvidence;
+    if (pointer.data?.S !== evidence.publication?.data?.S) return this.conflict();
+    const review = reviewHistoryControlRetirement(target, evidence, stage);
+    if (!review.eligible) {
+      if (['current-projection', 'current-summary-reference', 'open-job', 'job-reference',
+        'comparison-reference', 'current-source-unpublished', 'closure-marker-missing'].includes(review.reason))
+        throw new ControlWorkPending(review.reason);
+      throw new CleanupEvidenceError(review.reason);
+    }
+    if (stage === 'closure' && evidence.seal && historyRetirementSeal(evidence.seal, target).sealedAt !== request.sealedAt)
+      throw new CleanupEvidenceError('The original closure marker changed.');
+    await this.assertControlRangeEmpty(target, evidence);
+    const authority = historyHash(JSON.stringify([...snapshots.values()].map(({ key, item }) =>
+      [id(key), item?.entityType?.S ?? null, item?.data?.S ?? null])));
+    const progress = await this.reviewControlDependencies(target, authority, request.review);
+    if (progress) {
+      const next = controlRequestItem({ ...request, dueAt: plus(now, 1000), review: progress });
+      await this.transaction([
+        ...Array.from(snapshots.values(), snapshot => assertSnapshot(this.tableName, snapshot)),
+        remove(this.tableName, saved), replace(this.tableName, absent(next), next)
+      ]);
+      return { deleted: 0, completed: false };
+    }
+    const deletions = new Set([
+      ...(review.metadata ? [id(keys.metadata)] : []),
+      ...(review.audit ? [id(keys.generationAudit)] : []),
+      ...(review.closure ? [id(keys.seal)] : [])
+    ]);
+    const followup: TransactWriteItem[] = [];
+    if (stage === 'controls' && evidence.seal) {
+      const sealedAt = historyRetirementSeal(evidence.seal, target).sealedAt;
+      // A canonical parked request can be picked up after the separately gated writer rollout.
+      const dueAt = plus(sealedAt, hour);
+      followup.push(putControlRequest(this.tableName, closureRequest.parse({ version: 1,
+        target, stage: 'closure', requestedAt: plus(sealedAt, 0), dueAt, sealedAt })));
+    }
+    await this.transaction([
+      ...Array.from(snapshots.values(), snapshot => deletions.has(id(snapshot.key))
+        ? remove(this.tableName, snapshot) : assertSnapshot(this.tableName, snapshot)),
+      remove(this.tableName, saved), ...followup
+    ]);
+    return { deleted: deletions.size, completed: true };
+  }
+
+  private async processControl(saved: Snapshot, now: string, result: HistoryCleanupResult) {
+    let request: ControlRequest;
+    try {
+      request = parseControlRequest(saved.item!);
+      if (request.dueAt > now || (request.stage === 'closure' && !this.controls.closureRetirement))
+        throw new Error('History control cleanup work is not due.');
+    } catch {
+      await this.quarantine(saved, controlRequestType);
+      result.held++;
+      return;
+    }
+    try {
+      const retired = await this.retireControls(request, saved, now);
+      result.deleted += retired.deleted;
+      if (retired.completed) result.completed++;
+    } catch (error) {
+      if (error instanceof ControlWorkPending && request.attempts < controlRetries) {
+        const { review: _review, ...deferred } = request;
+        const next = controlRequestItem({ ...deferred, attempts: request.attempts + 1, dueAt: plus(now, 24 * hour) });
+        await this.transaction([remove(this.tableName, saved), replace(this.tableName, absent(next), next)]);
+      } else if (error instanceof ControlWorkPending || error instanceof CleanupEvidenceError) {
+        await this.quarantine(saved, controlRequestType);
+      } else throw error;
+      result.held++;
+    }
   }
 
   private async quarantine(saved: Snapshot, type: string) {
@@ -523,14 +745,25 @@ export class HistoryRetirementWorker {
     const result = { inspected: 0, sealed: 0, deleted: 0, completed: 0, held: 0, conflicted: 0 };
     const partitions = [historyRetirementPartition, historyResultRetirementPartition, historyAwardRetirementPartition,
       historyRetiredOutputRetirementPartition, historyArchiveRetirementPartition];
-    const pages = await Promise.all(partitions.map(partition => this.due(partition, now)));
-    const rows = pages.flat().sort((left, right) => left.sk!.S! < right.sk!.S! ? -1 : left.sk!.S! > right.sk!.S! ? 1 : 0)
+    const pages = await Promise.all([
+      ...partitions.map(partition => this.due(partition, now)),
+      ...(this.controls.controlRetirement ? [
+        this.due(historyControlRetirementPartition, now),
+        ...(this.controls.closureRetirement ? [this.due(historyControlRetirementPartition, now, closureDeadline)] : [])
+      ] : [])
+    ]);
+    const order = (item: HistoryItem) => item.sk!.S!.slice(item.sk!.S!.indexOf('#') + 1);
+    const rows = pages.flat().sort((left, right) => order(left) < order(right) ? -1 : order(left) > order(right) ? 1 : 0)
       .slice(0, queuePage);
     for (const item of rows) {
       if (this.clock.remaining && this.clock.remaining() < 8000) break;
       const saved = { key: itemKey(item), item };
       result.inspected++;
       try {
+        if (item.pk!.S === historyControlRetirementPartition) {
+          await this.processControl(saved, now, result);
+          continue;
+        }
         if (item.pk!.S !== historyRetirementPartition) {
           await this.processProjection(saved, now, result);
           continue;

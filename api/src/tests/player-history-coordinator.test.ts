@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { BatchGetItemCommand, GetItemCommand, QueryCommand, TransactWriteItemsCommand, type TransactWriteItem } from '@aws-sdk/client-dynamodb';
 import { ACHIEVEMENT_RULE_VERSION } from '@3fc/contracts';
+import { ResumableHistoryCollector } from '../data/player-history-collector.js';
 import { HistoryCoordinator, historyJobKey, publicationCurrent } from '../data/player-history-coordinator.js';
 import { activateHistory, disableHistoryReadiness, readHistoryReadiness, type HistoryActivationManifest } from '../data/player-history-readiness.js';
 import { historyKey, historyRow, type HistoryItem } from '../data/player-history-model.js';
+import { HistorySource } from '../data/player-history-source.js';
 import { PlayerHistoryStore } from '../data/player-history-store.js';
 import { historyGameMutationItems, historyMutationItems } from '../data/player-history-work.js';
 import { historyPublicationCurrent, readHistoryCoverage } from '../data/player-history-coverage.js';
@@ -648,19 +651,24 @@ for (const hadPublication of [false, true]) {
     const revision = sourceRevision(client);
     // Prepare a real complete generation that a concurrent publisher can install.
     // Both publishers share the same source token, so a source-only fence cannot catch this race.
-    const publishingId = await coordinator.startComparison('league', 'player');
-    let prepared = false;
-    for (let step = 0; step < 20; step++) {
-      if ((await coordinator.stepComparison('league', publishingId)).done) { prepared = true; break; }
-    }
-    assert(prepared);
-    const publishingSpec = body(client.read('LEAGUE#league', `HISTORY_COMPARE#${publishingId}`)!).spec;
+    const publishingId = randomUUID();
+    const context = await new HistorySource(client, 'table').captureContext('league', 'player');
+    const publishingSpec = { generation: publishingId, context, calculatedAt: at };
+    const publishingOwner = client.seed('LEAGUE#league', historyJobKey('player'), 'playerHistoryJob', {
+      version: 1, leagueId: 'league', playerId: 'player', status: 'pending', requestedRevision: revision,
+      spec: publishingSpec, updatedAt: at
+    });
+    const collector = new ResumableHistoryCollector(client, 'table', publishingId);
+    assert.equal((await store.beginGeneration(publishingSpec, publishingOwner)).phase, 'collecting');
+    assert.equal((await store.collectNext(publishingSpec, publishingOwner, collector.readPage)).phase, 'evaluating');
+    assert.equal((await store.evaluateNext(publishingSpec, publishingOwner)).evaluationDone, true);
+    assert.equal((await store.markComplete(publishingSpec, publishingOwner)).phase, 'complete');
     const comparisonId = await coordinator.startComparison('league', 'player');
     let raced = false;
     client.beforeCommit = async actions => {
       if (!writes(actions, 'playerHistoryComparison')) return;
       client.beforeCommit = null;
-      const publication = await store.publish(publishingSpec);
+      const publication = await store.publish(publishingSpec, publishingOwner, at);
       assert.equal(publication.sourceRevision, revision);
       assert.equal(publication.generation, publishingId);
       raced = true;

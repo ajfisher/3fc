@@ -71,6 +71,9 @@ type ResultRetirementReview = { eligible: true; protectedSummaries: ReadonlySet<
   { eligible: false; reason: string };
 type ArchiveRetirementReview = { eligible: true; sourceRevision: string; formerSummaries: ReadonlySet<string>;
   liveSummaries: ReadonlySet<string> } | { eligible: false; reason: string };
+export type HistoryControlRetirementStage = 'controls' | 'closure';
+type ControlRetirementReview = { eligible: true; metadata: boolean; audit: boolean; closure: boolean } |
+  { eligible: false; reason: string };
 type RowReview = { kind: 'keep' } | { kind: 'delete' } | { kind: 'twin'; key: HistoryItem } | { kind: 'absent-guard'; key: HistoryItem };
 export const historyArchivedSummaryKey = (key: string) => summaryKey.exec(key)?.[0] === key;
 
@@ -113,6 +116,20 @@ function savedSummaries(item: HistoryItem, key: HistoryItem, reference: z.infer<
       (!reference.projectionGeneration && !key.startsWith(prefix));
   })) throw new Error('History result summary references are malformed.');
   return Object.values(summaryKeys);
+}
+
+function hasCurrentPublication(target: HistoryRetirementTarget, evidence: HistoryArchiveRetirementEvidence,
+  active: z.infer<typeof publication>): boolean {
+  const keys = historyArchiveRetirementKeys(target, active.generation);
+  if (!evidence.source || !evidence.publication) return false;
+  const current = read(evidence.source, keys.source, 'playerHistorySource', source);
+  if (current.leagueId !== target.leagueId) return false;
+  if (current.revision === active.sourceRevision) return true;
+  const publication = historyBody<HistoryPublication>(evidence.publication, keys.publication.pk!.S!,
+    keys.publication.sk!.S!, 'playerHistoryPublication');
+  const coverage = readHistoryCoverage(evidence.coverage, target.leagueId);
+  return !!coverage && historyPublicationCurrent(publication, { ...target, sourceRevision: current.revision,
+    readinessRevision: coverage.readinessRevision, coverage });
 }
 
 export function reviewHistoryResultRetirement(target: HistoryRetirementTarget,
@@ -161,21 +178,54 @@ export function reviewHistoryArchiveRetirement(target: HistoryRetirementTarget, 
     const keys = historyResultRetirementKeys(target, active.generation);
     if (evidence.job && read(evidence.job, keys.job, 'playerHistoryJob', jobStatus).status === 'pending')
       return { eligible: false, reason: 'pending-job' };
-    const currentSource = read(evidence.source, keys.source, 'playerHistorySource', source);
-    if (currentSource.leagueId !== target.leagueId) return { eligible: false, reason: 'source-scope-mismatch' };
-    if (currentSource.revision !== active.sourceRevision) {
-      const activeView = historyBody<HistoryPublication>(evidence.publication, keys.publication.pk!.S!,
-        keys.publication.sk!.S!, 'playerHistoryPublication');
-      const coverage = readHistoryCoverage(evidence.coverage, target.leagueId);
-      if (!coverage || !historyPublicationCurrent(activeView, { ...target, sourceRevision: currentSource.revision,
-        readinessRevision: coverage.readinessRevision, coverage })) return { eligible: false, reason: 'current-source-unpublished' };
-    }
+    if (!hasCurrentPublication(target, evidence, active)) return { eligible: false, reason: 'current-source-unpublished' };
     const archived = read(evidence.generationAudit, keys.generationAudit, 'playerHistoryPublicationAudit', publication);
     return { eligible: true, sourceRevision: archived.sourceRevision,
       formerSummaries: new Set(savedSummaries(evidence.metadata, keys.metadata, archived)),
       liveSummaries: new Set(savedSummaries(evidence.activeMetadata, keys.activeMetadata!, active)) };
   } catch {
     return { eligible: false, reason: 'invalid-archive-evidence' };
+  }
+}
+
+/** The caller also proves that all generation outputs and work tickets have drained. */
+export function reviewHistoryControlRetirement(target: HistoryRetirementTarget, evidence: HistoryArchiveRetirementEvidence,
+  stage: HistoryControlRetirementStage): ControlRetirementReview {
+  if (!evidence.publication || !evidence.publicationAudit || !evidence.activeMetadata || !evidence.source)
+    return { eligible: false, reason: 'control-evidence-missing' };
+  try {
+    const active = historyResultRetirementPublication(evidence.publication, target);
+    const keys = historyArchiveRetirementKeys(target, active.generation);
+    if (active.generation === target.generation || active.projectionGeneration === target.generation)
+      return { eligible: false, reason: 'current-projection' };
+    const live = savedSummaries(evidence.activeMetadata, keys.activeMetadata!, active);
+    if (live.some(key => key.startsWith(generationPrefix(target.generation))))
+      return { eligible: false, reason: 'current-summary-reference' };
+    if (!hasCurrentPublication(target, evidence, active))
+      return { eligible: false, reason: 'current-source-unpublished' };
+    if (evidence.job && read(evidence.job, keys.job, 'playerHistoryJob', jobStatus).status !== 'done')
+      return { eligible: false, reason: 'open-job' };
+
+    if (stage === 'closure' || (!evidence.metadata && !evidence.generationAudit)) {
+      if (evidence.metadata || evidence.generationAudit) return { eligible: false, reason: 'archive-controls-remain' };
+      // The unpublished/no-META policy validates the live audit and job, comparison and marker scope.
+      const reviewed = reviewHistoryRetirement(target, 'job-replaced', evidence);
+      return reviewed.eligible ? { eligible: true, metadata: false, audit: false,
+        closure: stage === 'closure' && !!evidence.seal } : reviewed;
+    }
+    const reviewed = evidence.generationAudit
+      ? reviewHistoryArchiveRetirement(target, evidence, 'ordered-fact') : reviewHistoryRetiredOutput(target, evidence);
+    if (!reviewed.eligible) return reviewed;
+    if (!evidence.seal) {
+      if (!evidence.generationAudit) return { eligible: false, reason: 'closure-marker-missing' };
+      const archive = read(evidence.generationAudit, keys.generationAudit, 'playerHistoryPublicationAudit', publication);
+      // An incremental append creates its own UUID and never collects or evaluates a rebuild for it.
+      if (!archive.projectionGeneration || archive.projectionGeneration === archive.generation)
+        return { eligible: false, reason: 'closure-marker-missing' };
+    }
+    return { eligible: true, metadata: true, audit: !!evidence.generationAudit, closure: false };
+  } catch {
+    return { eligible: false, reason: 'invalid-control-evidence' };
   }
 }
 

@@ -43,12 +43,18 @@ identity. Reinstating the same facts restores the same milestone and earned date
 A complete replacement can retire intermediate summary states and redundant
 duplicate-game facts from the displaced projection. It can also retire awards
 after the grace period once the award range serves no live publication and no
-job or comparison holds the generation. Keep generation metadata and
-append-only publication audits. The cleanup worker checks archived and active
-summary maps, including inherited keys, before retiring a displaced final
+job or comparison holds the generation. Keep the current publication audit
+and the metadata needed by live reads or remaining cleanup. The worker checks
+archived and active summary maps, including inherited keys, before retiring a displaced final
 summary. A detached ordered match fact can retire after its duplicate-game
 guard is gone. The guard can retire only while its exact ordered fact remains
 available. Replay uses the authoritative game records and the current rules.
+
+Retire a detached publication's metadata and publication audit after its
+outputs and work references are gone. Keep the matching audit for the
+current publication. An expired publication receipt can no longer show
+the exact profile served at that old revision. Canonical match records,
+scoring audits and live milestone evidence remain available.
 
 A compact rebuild stores the ordered fact body once. Its duplicate-game check
 stores the game and order keys, collection checkpoint and a digest of the exact
@@ -64,7 +70,7 @@ contains only the season ID stays in the detached projection because its payload
 does not establish match equality. Retired unpublished rebuilds can release
 all supported derived output once collection is closed, scratch is empty, and
 the live publication, summaries, jobs, comparisons and audits do not reference
-the rebuild. Keep its metadata and collection closure marker. The
+the rebuild. Its control rows follow the final cleanup rules. The
 [retirement decision](0010-player-history-staging-retirement.md) defines the
 worker checks.
 
