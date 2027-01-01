@@ -6228,7 +6228,6 @@ export class ThreeFcRepository {
       await sendHistoryTransaction(this.client,
         new TransactWriteItemsCommand({
           TransactItems: boundedIdentityTransaction([
-            ...playerRegistrationChecks,
             ...(game.status === 'finished' ? await this.finishedHistoryMutationItems(gameItem, game, now,
               { reason: 'goal-changed', repairs: repairsTeamHistory(teams, teamStatesById) }) : []),
             ...(updatedFinishedGame
@@ -6240,6 +6239,7 @@ export class ThreeFcRepository {
                   }),
                 ]
               : [this.buildGameConditionCheck(input.gameId, gameItem)]),
+            ...playerRegistrationChecks,
             ...changedTeams.map((team) => {
               const original = teamStatesById.get(team.teamId);
               if (!original) {

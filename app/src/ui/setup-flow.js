@@ -5951,7 +5951,12 @@
       let outcome = "uncertain";
       let definitiveRefreshFailed = false;
       try {
-        const response = await requestJsonOrThrow(attempt.path, attempt.request);
+        const response = await requestJsonOrThrow(attempt.path, attempt.request, () => {
+          if (playerRemovalAttempt !== attempt || !isLeagueOperator()) {
+            throw notDispatched("Your access changed. This removal was not sent.");
+          }
+        });
+        if (refreshAccountLocked || playerRemovalAttempt !== attempt) return;
         if (response?.removal?.gameId !== gameId || response.removal.playerId !== attempt.playerId ||
             typeof response.removal.removedAt !== "string") throw new Error("Removal could not be confirmed.");
         // A receipt replay confirms only the original removal. It cannot prove
@@ -5967,7 +5972,9 @@
           : `${attempt.name} removed from this game.`);
         if (!preserveLastObservedState) applyLocalPlayerRemoval(attempt.playerId);
         try {
-          if (!await loadRosterSetup({ updateStatus: false })) throw new Error("Roster refresh was superseded.");
+          if (!await loadRosterSetup({ updateStatus: false, requireCompleteRoster: true })) {
+            throw new Error("Roster refresh was superseded.");
+          }
           const present = recordPlayerRemovalRosterTruth(attempt);
           if (playerRemovalRecovery instanceof HTMLElement) playerRemovalRecovery.hidden = true;
           announceRosterStatus(present
@@ -5977,6 +5984,7 @@
           // the authoritative roster observation used by removal recovery.
           try { await loadPlayerDetails(); } catch { /* retain roster truth */ }
         } catch {
+          if (refreshAccountLocked) return;
           rosterReloadRequired = true;
           announceRosterStatus(preserveLastObservedState
             ? `${attempt.name}’s original removal was confirmed, but the latest roster could not be loaded. The page shows the last observed roster state; reload the roster to confirm whether ${attempt.name} is currently in this game.`
@@ -5984,6 +5992,18 @@
           const retry = document.getElementById("roster-retry"); if (retry) retry.hidden = false;
         }
       } catch (error) {
+        if (refreshAccountLocked || playerRemovalAttempt !== attempt) return;
+        if (error?.requestNotDispatched) {
+          if (wasUncertain) {
+            announceRosterStatus("This retry was not sent. The original removal is still unconfirmed.");
+          } else {
+            playerRemovalAttempt = null;
+            outcome = "definitive";
+            announceRosterStatus(`Removal of ${attempt.name} was not sent.`);
+          }
+          showError(error.message);
+          return;
+        }
         const receiptAwareCode = new Set(["game_not_scheduled", "player_not_in_game", "player_registration_changed",
           "player_has_match_history", "idempotency_conflict"]);
         const definitive = isDefinitiveRequestRejection(error) && ![408, 429].includes(error.statusCode) &&
@@ -5993,9 +6013,12 @@
           outcome = "definitive";
           try {
             await loadGame();
-            if (!await loadRosterSetup({ updateStatus: false })) throw new Error("Roster refresh was superseded.");
+            if (!await loadRosterSetup({ updateStatus: false, requireCompleteRoster: true })) {
+              throw new Error("Roster refresh was superseded.");
+            }
           }
           catch {
+            if (refreshAccountLocked) return;
             definitiveRefreshFailed = true;
             rosterReloadRequired = true;
             announceRosterStatus(`${attempt.name} was not removed. Reload the roster before trying again.`);
@@ -6004,6 +6027,7 @@
           // loaded, its failure must not falsely demand another roster reload.
           if (!definitiveRefreshFailed) {
             await loadPlayerDetails();
+            if (refreshAccountLocked) return;
             announceRosterStatus(`${attempt.name} was not removed. The latest roster is shown; review it and try again.`);
           }
           if (playerRemovalRecovery instanceof HTMLElement) playerRemovalRecovery.hidden = true;
@@ -6022,7 +6046,7 @@
         renderRosterSetup();
         renderLiveScoring(); renderTimer();
         renderPlayerRemovalRecovery();
-        if (finishFocus()) {
+        if (finishFocus() && !refreshAccountLocked) {
           if (outcome === "uncertain" && playerRemovalAttempt?.uncertain) {
             playerRemovalRecovery?.querySelector('[data-action="retry-player-removal"]')?.focus();
           } else if (outcome === "definitive" && definitiveRefreshFailed) {
@@ -6262,14 +6286,18 @@
     }
 
     async function loadRosterSetup(options = {}) {
-      if (!rosterControlsAvailable()) return false;
+      if (!rosterControlsAvailable() || refreshAccountLocked) return false;
       const version = ++rosterReadVersion;
       const confirmedBeforeRead = new Map(pendingAssignments);
       const rosterPayload = await requestJsonOrThrow(`/v1/games/${encodeURIComponent(gameId)}/roster`, { method: "GET", cache: "no-store" });
-      if (version !== rosterReadVersion) return false;
+      if (version !== rosterReadVersion || refreshAccountLocked) return false;
       // Preserve independently valid assignments and the existing search
       // fallback when only the optional complete-Unassigned DTO is unavailable.
-      if (!refreshRosterValid(rosterPayload, { allowUnavailableUnassigned: true })) throw new Error("The latest roster could not be loaded.");
+      const requireCompleteRoster = options.requireCompleteRoster || rosterReloadRequired;
+      if ((requireCompleteRoster && !Array.isArray(rosterPayload?.unassignedPlayers)) ||
+          !refreshRosterValid(rosterPayload, { allowUnavailableUnassigned: !requireCompleteRoster })) {
+        throw new Error("The latest roster could not be loaded.");
+      }
       applyRosterPayload(rosterPayload, confirmedBeforeRead);
       rosterReloadRequired = false;
       if (scoreboardTeams.length === 0 || (goalTimeline.length === 0 && !isGameFinished())) {
@@ -6405,10 +6433,12 @@
     }
 
     async function loadGame() {
+      if (refreshAccountLocked) return;
       const revision = refreshEpoch;
       const game = await requestJsonOrThrow(`/v1/games/${encodeURIComponent(gameId)}`, {
         method: "GET",
       });
+      if (refreshAccountLocked) return;
       if (revision !== refreshEpoch) {
         requestFullRefresh();
         return;
@@ -7378,13 +7408,16 @@
           if (playerRemovalRecoveryStatus) playerRemovalRecoveryStatus.textContent = "Reloading roster…";
           try {
             await loadGame();
-            if (!await loadRosterSetup({ updateStatus: false })) throw new Error("Roster refresh was superseded.");
+            if (!await loadRosterSetup({ updateStatus: false, requireCompleteRoster: true })) {
+              throw new Error("Roster refresh was superseded.");
+            }
             const present = recordPlayerRemovalRosterTruth(attempt);
             announceRosterStatus(present ? `${attempt.name} is currently in this game.` : `${attempt.name} is not currently in this game.`);
             if (playerRemovalRecoveryStatus) playerRemovalRecoveryStatus.textContent =
               `Removal of ${attempt.name} is still unconfirmed. Retry removal to settle the original request.`;
             try { await loadPlayerDetails(); } catch { /* optional enrichment does not change roster truth */ }
           } catch {
+            if (refreshAccountLocked || playerRemovalAttempt !== attempt) return;
             if (playerRemovalRecoveryStatus) playerRemovalRecoveryStatus.textContent = "The roster could not be reloaded. Retry removal or try reloading again.";
           } finally {
             playerRemovalPending = false; renderRosterSetup(); renderPlayerRemovalRecovery(); renderLiveScoring(); renderTimer();
@@ -7869,6 +7902,8 @@
     function discardPrivateEnrichment({ preservePlayerRemoval = false } = {}) {
       closePlayerRemovalDialog({ restoreFocus: false });
       if (!preservePlayerRemoval) {
+        if (playerRemovalAttempt || playerRemovalPending) announceRosterStatus("");
+        if (playerRemovalRecoveryStatus) playerRemovalRecoveryStatus.textContent = "";
         playerRemovalAttempt = null; playerRemovalPending = false;
       }
       playerInvitation.discard();
@@ -8073,7 +8108,8 @@
         const timeline = goals ? decodeGoalTimeline(goals.timeline) : null;
         if ((!rosterOnly && (!refreshGameValid(game) || !teams.length ||
             goals.scoreboard.teams.some((team) => team.gameId && team.gameId !== gameId) || timeline === null)) ||
-          ((full || reconcile) && !refreshRosterValid(roster))) throw new Error("Invalid game read");
+          ((full || reconcile) && (!refreshRosterValid(roster) ||
+            (rosterReloadRequired && !Array.isArray(roster.unassignedPlayers))))) throw new Error("Invalid game read");
         // Every batch, including the five-second lightweight reads, verifies
         // identity immediately before synchronous apply. Independent cookie
         // requests are not an atomic session snapshot; do not claim otherwise.

@@ -6942,6 +6942,112 @@ test("uncertain player removal freezes conflicting actions and retries the exact
   } finally { page.dom.window.close(); }
 });
 
+test("a late removal failure cannot restore a retry after the account changes", async () => {
+  const apiState = createMockApiState();
+  seedUx10Game(apiState, "scheduled");
+  const base = createMockFetch(apiState);
+  let release: (() => void) | undefined;
+  let deletes = 0;
+  const page = await bootUx10Page(apiState, { mode: "teams", fetch: async (input, init = {}) => {
+    if (init.method === "DELETE" && new URL(String(input)).pathname.endsWith("/player-registration")) {
+      deletes++;
+      return new Promise<Response>(resolve => {
+        release = () => resolve(createJsonResponse(503, { error: "unavailable" }));
+      });
+    }
+    return base(input, init);
+  } });
+  try {
+    const row = ux09PlayerRows(page, '[data-ui="roster-member"]', "player-ari")[0];
+    const remove = row?.querySelector('[data-action="open-player-removal"]');
+    assert(remove instanceof page.window.HTMLButtonElement);
+    openActionMenuFor(remove);
+    dispatchClick(remove);
+    dispatchClick(page.document.querySelector('[data-action="confirm-player-removal"]')!);
+    await flushAsync();
+    assert(release);
+    assert.equal(deletes, 1);
+
+    apiState.session = { ...apiState.session!, sessionId: "replacement-removal-session", email: "other@example.com" };
+    apiState.cookieJar = "threefc_session=replacement-removal-session";
+    grantMockLeagueAccess(apiState, "three-sided-football-club", "other@example.com", "admin");
+    page.window.dispatchEvent(new page.window.Event("focus"));
+    await flushAsync();
+    assert.match(page.document.getElementById("game-refresh-message")?.textContent ?? "", /sign-in changed/);
+
+    release();
+    await flushAsync();
+    const recovery = page.document.getElementById("player-removal-recovery");
+    assert.equal(recovery?.hidden, true);
+    assert.doesNotMatch(recovery?.textContent ?? "", /Removal of Ari/);
+    assert.doesNotMatch(page.document.getElementById("roster-retry-status")?.textContent ?? "", /Ari/);
+    assert.equal(deletes, 1);
+  } finally {
+    release?.();
+    await flushAsync();
+    closeUx10Page(page);
+  }
+});
+
+test("a partial Unassigned read cannot settle the roster after removal receipt replay", async () => {
+  const apiState = createMockApiState();
+  const gameId = "remove-incomplete-unassigned";
+  const playerId = "unassigned-removal";
+  seedGoalScoringGame(apiState, { gameId, role: "admin" });
+  seedUx09Registration(apiState, gameId, playerId, "Ariya");
+  const base = createMockFetch(apiState);
+  let deletes = 0;
+  let partialReads = 0;
+  let incompleteRoster = false;
+  const page = await bootPage({
+    html: renderGamePage("http://localhost:3001", { gameId }),
+    url: `http://localhost:3000/games/${gameId}#teams`, scriptFile: "setup-flow.js", apiState,
+    fetch: async (input, init = {}) => {
+      const path = new URL(String(input)).pathname;
+      const response = await base(input, init);
+      if (init.method === "DELETE" && path.endsWith("/player-registration")) {
+        deletes++;
+        if (deletes === 1) throw new Error("response lost");
+        incompleteRoster = true;
+      }
+      if (incompleteRoster && path === `/v1/games/${gameId}/roster`) {
+        partialReads++;
+        const payload = await response.json() as Record<string, unknown>;
+        delete payload.unassignedPlayers;
+        return createJsonResponse(200, payload);
+      }
+      return response;
+    },
+  });
+  try {
+    const row = ux09PlayerRows(page, '[data-ui="roster-player"]', playerId)[0];
+    const remove = row?.querySelector('[data-action="open-player-removal"]');
+    assert(remove instanceof page.window.HTMLButtonElement);
+    openActionMenuFor(remove);
+    dispatchClick(remove);
+    dispatchClick(page.document.querySelector('[data-action="confirm-player-removal"]')!);
+    await flushAsync();
+    assert.equal(apiState.gamePlayers.has(`${gameId}:${playerId}`), false);
+    seedUx09Registration(apiState, gameId, playerId, "Ariya");
+    dispatchClick(page.document.querySelector('[data-action="retry-player-removal"]')!);
+    await flushAsync();
+    assert.equal(deletes, 2);
+    assert.equal(partialReads, 1);
+    assert.equal(apiState.gamePlayers.has(`${gameId}:${playerId}`), true);
+    assert.equal(ux09PlayerRows(page, '[data-ui="roster-player"]', playerId).length, 1);
+    assert.match(page.document.getElementById("roster-retry-status")?.textContent ?? "", /last observed roster state/);
+    const reload = page.document.getElementById("roster-retry");
+    assert(reload instanceof page.window.HTMLButtonElement);
+    assert.equal(reload.hidden, false);
+    assert.equal(reload.textContent, "Reload roster");
+    incompleteRoster = false;
+    dispatchClick(reload);
+    await flushAsync();
+    assert.equal(ux09PlayerRows(page, '[data-ui="roster-player"]', playerId).length, 1);
+    assert.equal(reload.disabled, false);
+  } finally { page.dom.window.close(); }
+});
+
 test("response-loss reload keeps the write locked until same-key replay and reports a later re-add", async () => {
   const apiState = createMockApiState(); seedGoalScoringGame(apiState, { gameId: "remove-readd", role: "admin" });
   const base = createMockFetch(apiState); let deletes = 0; let failRefreshAfterReplay = false;
