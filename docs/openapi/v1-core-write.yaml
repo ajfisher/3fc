@@ -814,6 +814,71 @@ paths:
           $ref: "#/components/responses/InternalServerError"
         "503":
           $ref: "#/components/responses/PlayerDirectoryUnavailable"
+  /v1/league-player-deletion:
+    get:
+      summary: Check whether a reusable player profile can be deleted
+      operationId: previewLeaguePlayerDeletion
+      description: >-
+        League organisers only. Returns the profile name and an approval for an eligible unclaimed profile with no remaining game registrations. Use the preview to confirm the selected profile before deleting it. Eligibility responses are no-store and no-referrer. Unknown and duplicate query fields are rejected.
+      parameters:
+        - $ref: "#/components/parameters/DirectoryLeagueId"
+        - $ref: "#/components/parameters/DirectoryPlayerId"
+      responses:
+        "200":
+          description: Eligible profile and approval for confirmation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LeaguePlayerDeletionPreview"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/PlayerDirectoryUnavailable"
+    post:
+      summary: Confirm deletion of an eligible reusable player profile
+      operationId: confirmLeaguePlayerDeletion
+      description: >-
+        League organisers only. Submit the exact approval returned by the preview for this league and player. The server checks authority and eligibility again. If the approval is stale, request a new preview. Retry an uncertain confirmation using the same approval. Match results and audit records are preserved. Confirmation responses are no-store and no-referrer.
+      parameters:
+        - $ref: "#/components/parameters/DirectoryLeagueId"
+        - $ref: "#/components/parameters/DirectoryPlayerId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LeaguePlayerDeletionConfirmation"
+      responses:
+        "200":
+          description: Confirmed deletion
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LeaguePlayerDeletionResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "503":
+          $ref: "#/components/responses/PlayerDirectoryUnavailable"
   /v1/game-player-registrations:
     post:
       summary: Register an existing league player in a game
@@ -3798,6 +3863,33 @@ components:
           properties:
             playerId: { $ref: "#/components/schemas/DirectoryIdentifier" }
             nickname: { type: string, minLength: 1 }
+    LeaguePlayerDeletionPreview:
+      type: object
+      additionalProperties: false
+      required: [status, player, approval]
+      properties:
+        status: { type: string, enum: [eligible] }
+        player:
+          type: object
+          additionalProperties: false
+          required: [playerId, nickname]
+          properties:
+            playerId: { $ref: "#/components/schemas/DirectoryIdentifier" }
+            nickname: { type: string, minLength: 1 }
+        approval: { type: string, minLength: 64, maxLength: 64, pattern: '^[a-f0-9]{64}$' }
+    LeaguePlayerDeletionConfirmation:
+      type: object
+      additionalProperties: false
+      required: [approval]
+      properties:
+        approval: { type: string, minLength: 64, maxLength: 64, pattern: '^[a-f0-9]{64}$' }
+    LeaguePlayerDeletionResult:
+      type: object
+      additionalProperties: false
+      required: [status, playerId]
+      properties:
+        status: { type: string, enum: [deleted] }
+        playerId: { $ref: "#/components/schemas/DirectoryIdentifier" }
     LeaguePlayerPage:
       type: object
       additionalProperties: false

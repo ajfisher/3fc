@@ -4,13 +4,17 @@ import { HomeLeagueCoverageRunner } from "../data/home-league-coverage.js";
 import { homeAccountPk, homeLeagueSk, homeLeagueLookupPut } from "../data/home-league-lookup.js";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { hashPlayerProofSecret, PlayerProofError } from "../auth/player-proof.js";
 import { magicLinkSubjectForEmail, type MagicLinkStartOptions } from "../auth/magic-link.js";
 import { PlayerIdentityPlanner, PlayerIdentityError, identityItem, boundedIdentityTransaction, identityCondition,
-  validateIdentity, identityDirectorySk, identitySeasonKey, identityTombstoneSk, identityGameSk, identityLeagueSk } from "../data/player-identity.js";
+  validateIdentity, identityDirectorySk, identitySeasonKey, identityTombstoneSk, identityGameSk, identityLeagueSk,
+  retiredPlayerSk } from "../data/player-identity.js";
 import { PlayerIdentityMigration, type IdentityMigrationManifest } from "../data/player-identity-migration.js";
-import { goalStateSk, playerClaimSk, rosterRemovalSk } from "../data/keys.js";
+import { goalStateSk, idempotencyPk, playerClaimSk, rosterRemovalSk } from "../data/keys.js";
+import { emptyAccumulator } from "../achievements/evaluate.js";
+import { historyJobKey } from "../data/player-history-coordinator.js";
+import { historyHash, historyPartition, historyRow, type HistoryGeneration, type HistoryPublication } from "../data/player-history-model.js";
 import { createLambdaCoreHandler } from "../lambda-core.js";
 import { handleGetAuthSession, handleLocalPlayerProofRoute, handleLocalPlayerDirectoryRoute } from "../server.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -160,7 +164,8 @@ class InMemoryDynamoClient {
     if (command instanceof QueryCommand) {
       const values = command.input.ExpressionAttributeValues ?? {};
       const pk = this.readString(values[":pk"], ":pk");
-      const prefix = this.readString(values[":skPrefix"], ":skPrefix");
+      const prefix = command.input.KeyConditionExpression === "pk = :pk"
+        ? "" : this.readString(values[":skPrefix"], ":skPrefix");
       this.queries.push({
         pk,
         skPrefix: prefix,
@@ -1061,6 +1066,151 @@ async function removeCurrentGamePlayer(repository: ThreeFcRepository, input: Cur
   const registration = await repository.getGamePlayer(input.gameId, input.playerId);
   assert(registration?.registrationRevision, "fixture must expose the current registration revision");
   return repository.removeGamePlayer({ ...input, expectedRegistrationRevision: registration.registrationRevision });
+}
+
+async function quickCreatePlayerForDeletion(repository: ThreeFcRepository, playerId: string) {
+  const gameId = "directory-game", nickname = "Quick Player";
+  const scope = `organiser@example.com:POST:/v1/games/${encodeURIComponent(gameId)}/players`;
+  const key = `quick-create-${playerId}`;
+  const requestHash = createHash("sha256").update(`${scope}:${JSON.stringify({ nickname, playerId })}`).digest("hex");
+  const creation = { gameId, playerId, nickname, creationReceiptPk: idempotencyPk(scope, key) };
+  const profile = await repository.createAndLinkGamePlayer(creation);
+  const responseBody = JSON.stringify({ playerId: profile.playerId, nickname: profile.nickname,
+    createdAt: profile.createdAt, updatedAt: profile.updatedAt });
+  assert.equal(await repository.createIdempotencyRecord({ scope, key, requestHash,
+    responseStatusCode: 201, responseBody }), true);
+  return { creation, receipt: { scope, key, requestHash },
+    deletion: { leagueId: "directory", playerId, userIds: ["organiser"] },
+    remove: (userIds = ["organiser"]) => removeCurrentGamePlayer(repository, {
+      gameId, playerId, userIds, idempotencyKey: `remove-${playerId}`,
+    }) };
+}
+
+function seedEmptyPlayerHistory(client: InMemoryDynamoClient, { leagueId, playerId }: { leagueId: string; playerId: string }) {
+  const generation = randomUUID(), calculatedAt = "2026-09-11T00:00:00.000Z";
+  const sourceRevision = randomUUID(), identityWriteVersion = randomUUID(), identityEpoch = "verified-fixture";
+  const pk = historyPartition(leagueId, playerId), suffix = historyHash(generation), prefix = `GEN#${suffix}#`;
+  const publication: HistoryPublication = { leagueId, playerId, generation, calculatedAt, sourceRevision, identityWriteVersion,
+    identityEpoch, previousGeneration: null, latest: null, seasons: [] };
+  const spec: HistoryGeneration = { generation, calculatedAt, context: { leagueId, playerId, members: [playerId],
+    displayName: "Quick Player", sourceRevision, identityWriteVersion, identityEpoch, checks: [] } };
+  const careerKey = `${prefix}STATE#0000000000000000#CAREER`;
+  const rows = [historyRow(pk, "PUBLISHED", "playerHistoryPublication", publication),
+    historyRow(pk, `PUBLICATION#${suffix}`, "playerHistoryPublicationAudit", publication),
+    historyRow(pk, `${prefix}META`, "playerHistoryGeneration", { spec, phase: "published", previousPublication: null,
+      version: 4, member: 1, sourceCursor: null, collected: 0, evaluated: 0, evaluationCursor: null, evaluationDone: true,
+      summaryKeys: { CAREER: careerKey }, latest: null, seasons: [] }),
+    historyRow(pk, careerKey, "playerHistorySummary", { state: emptyAccumulator() }),
+    historyRow(`LEAGUE#${leagueId}`, historyJobKey(playerId), "playerHistoryJob", { version: 1, leagueId, playerId,
+      status: "done", requestedRevision: sourceRevision, spec: null, updatedAt: calculatedAt })];
+  for (const row of rows) client.seedItem(row);
+  return rows;
+}
+
+test("an organiser can verify and delete a quick-created unassigned profile after removal", async () => {
+  const { client, repository } = await directoryHarness();
+  const playerId = "quick-unused";
+  const { creation, receipt, deletion, remove } = await quickCreatePlayerForDeletion(repository, playerId);
+  await repository.grantLeagueAccess({ leagueId: deletion.leagueId, userId: "scorer", role: "scorekeeper", grantedByUserId: "organiser" });
+  const other = await repository.createLeaguePlayer({ ...deletion, playerId: "keep", nickname: "Keep" });
+  const otherHistory = seedEmptyPlayerHistory(client, { leagueId: deletion.leagueId, playerId: other.playerId });
+  await assert.rejects(repository.previewLeaguePlayerDeletion(deletion),
+    (error: unknown) => error instanceof PlayerIdentityError && error.code === "profile_deletion_blocked");
+
+  const removed = await remove(["scorer"]);
+  assert.equal(removed.teamId, null);
+  const expectedProfile = await repository.getPlayer(playerId);
+  assert(expectedProfile);
+  const preview = await repository.previewLeaguePlayerDeletion(deletion);
+  assert.equal(preview.status, "eligible");
+  assert.deepEqual(preview.player, { playerId, nickname: creation.nickname });
+  assert.deepEqual(await repository.getPlayer(playerId), expectedProfile);
+  const confirmation = { ...deletion, approval: preview.approval };
+  const scorer = { ...confirmation, userIds: ["scorer"] };
+  const forbidden = (error: unknown) => error instanceof PlayerIdentityError && error.status === 403;
+  await assert.rejects(repository.previewLeaguePlayerDeletion(scorer), forbidden);
+  await assert.rejects(repository.confirmLeaguePlayerDeletion(scorer), forbidden);
+
+  const result = { status: "deleted", playerId };
+  assert.deepEqual(await repository.confirmLeaguePlayerDeletion(confirmation), result);
+  assert.deepEqual(await repository.confirmLeaguePlayerDeletion(confirmation), result);
+  assert.equal(await repository.getPlayer(playerId), null);
+  assert.equal(client.readItem("LEAGUE#directory", identityDirectorySk(playerId)), undefined);
+  assert(client.readItem("PLAYER_IDENTITY_TOMBSTONE", retiredPlayerSk(playerId)));
+  assert(client.readItem(`GAME#${creation.gameId}`, rosterRemovalSk(`remove-${playerId}`)));
+  assert(await repository.getPlayer(other.playerId));
+  for (const row of otherHistory) assert.deepEqual(client.readItem(row.pk.S!, row.sk.S!), row);
+  const retiredReceipt = await repository.getIdempotencyRecord(receipt.scope, receipt.key);
+  assert(retiredReceipt);
+  assert.equal(retiredReceipt.requestHash, receipt.requestHash);
+  assert.equal(retiredReceipt.responseStatusCode, 410);
+  assert.equal(JSON.parse(retiredReceipt.responseBody).code, "player_deleted");
+  await assert.rejects(repository.addExistingLeaguePlayer({ gameId: creation.gameId, playerId, userIds: deletion.userIds }),
+    (error: unknown) => error instanceof PlayerIdentityError && error.code === "player_unavailable");
+  await assert.rejects(repository.createAndLinkGamePlayer(creation),
+    (error: unknown) => error instanceof PlayerIdentityError && error.code === "player_deleted");
+  assert.equal(await repository.getGamePlayer(creation.gameId, playerId), null);
+});
+
+test("organiser deletion removes the player's completed empty publication and keeps the removal receipt", async () => {
+  const { client, repository } = await directoryHarness();
+  const playerId = "quick-with-history";
+  const { creation, deletion, remove } = await quickCreatePlayerForDeletion(repository, playerId);
+  await remove();
+  const receiptKey = rosterRemovalSk(`remove-${playerId}`);
+  const removalReceipt = client.readItem(`GAME#${creation.gameId}`, receiptKey);
+  assert(removalReceipt);
+  const history = seedEmptyPlayerHistory(client, deletion);
+  const { approval } = await repository.previewLeaguePlayerDeletion(deletion);
+  for (const row of history) assert.deepEqual(client.readItem(row.pk.S!, row.sk.S!), row);
+  assert.deepEqual(await repository.confirmLeaguePlayerDeletion({ ...deletion, approval }), { status: "deleted", playerId });
+  for (const row of history) assert.equal(client.readItem(row.pk.S!, row.sk.S!), undefined);
+  assert.deepEqual(client.readItem(`GAME#${creation.gameId}`, receiptKey), removalReceipt);
+});
+
+test("profile deletion fails closed if a rolled-back writer preserves stale provenance", async () => {
+  const { client, repository } = await directoryHarness();
+  const { deletion, remove } = await quickCreatePlayerForDeletion(repository, "quick-after-rollback");
+  await remove();
+  const { approval } = await repository.previewLeaguePlayerDeletion(deletion);
+  const row = client.readItem(`PLAYER#${deletion.playerId}`, "IDENTITY");
+  assert(row);
+  // The older writer spreads unknown fields but advances the identity revision.
+  const body = JSON.parse(row.data.S!);
+  body.writeVersion = randomUUID();
+  client.seedItem({ ...row, data: { S: JSON.stringify(body) } });
+  const blocked = (error: unknown) => error instanceof PlayerIdentityError && error.code === "profile_deletion_blocked";
+  await assert.rejects(repository.previewLeaguePlayerDeletion(deletion), blocked);
+  await assert.rejects(repository.confirmLeaguePlayerDeletion({ ...deletion, approval }), blocked);
+  assert(await repository.getPlayer(deletion.playerId));
+});
+
+for (const change of ["registration", "ownership"] as const) {
+  test(`an organiser's deletion approval expires when the player's ${change} changes`, async () => {
+    const { client, repository } = await directoryHarness();
+    const playerId = `quick-${change}`;
+    const { creation, receipt, deletion, remove } = await quickCreatePlayerForDeletion(repository, playerId);
+    await remove();
+    const { approval } = await repository.previewLeaguePlayerDeletion(deletion);
+    if (change === "registration") {
+      await repository.addExistingLeaguePlayer({ gameId: creation.gameId, playerId, userIds: deletion.userIds });
+    } else {
+      const proof = newClaimProof();
+      await repository.createPlayerInvitation({ ...deletion, scope: "league", proofId: proof.proofId, verifier: proof.verifier });
+      const claimant = { userId: "owner", sessionId: "owner-session" };
+      const claim = await repository.previewPlayerProof({ ...proof, ...claimant });
+      await repository.claimPlayer({ playerId, ...claimant, proof: { ...proof, confirmation: claim.confirmation } });
+      assert.equal((await repository.getPlayer(playerId))?.claimedByUserId, "owner");
+    }
+
+    await assert.rejects(repository.confirmLeaguePlayerDeletion({ ...deletion, approval }),
+      (error: unknown) => error instanceof PlayerIdentityError && error.status === 409);
+    if (change === "registration") assert(await repository.getGamePlayer(creation.gameId, playerId));
+    assert(await repository.getPlayer(playerId));
+    assert(client.readItem("LEAGUE#directory", identityDirectorySk(playerId)));
+    assert.equal(client.readItem("PLAYER_IDENTITY_TOMBSTONE", retiredPlayerSk(playerId)), undefined);
+    assert.equal((await repository.getIdempotencyRecord(receipt.scope, receipt.key))?.responseStatusCode, 201);
+  });
 }
 
 test("historical standalone IDs migrate at partition-key boundaries without narrowing reads", async () => {

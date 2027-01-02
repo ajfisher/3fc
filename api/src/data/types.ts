@@ -309,6 +309,8 @@ export interface CreatePlayerInput {
 export interface CreateAndLinkGamePlayerInput extends CreatePlayerInput {
   gameId: string;
   allowFinished?: boolean;
+  /** Server-derived key of the quick-create replay record. */
+  creationReceiptPk?: string;
 }
 
 export interface ListPlayersInput {

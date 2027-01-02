@@ -34,9 +34,9 @@ resource "aws_iam_role_policy" "player_history_cleanup" {
       Action   = ["dynamodb:GetItem", "dynamodb:ConditionCheckItem"]
       Resource = local.history_cleanup_table_arn
       Condition = {
-        # Evidence reads and conditional writes use both partition families
-        # together in one transaction.
-        "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["PLAYER_HISTORY#*", "LEAGUE#*"] }
+        # A stale staging request can finish after checking the exact retired
+        # player's marker. The cleanup role cannot write to that partition.
+        "ForAllValues:StringLike" = { "dynamodb:LeadingKeys" = ["PLAYER_HISTORY#*", "LEAGUE#*", "PLAYER_IDENTITY_TOMBSTONE"] }
         Null                      = { "dynamodb:LeadingKeys" = "false" }
       }
     },

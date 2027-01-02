@@ -2468,9 +2468,16 @@
     const name = document.getElementById("league-player-name");
     const createButton = document.getElementById("league-player-create");
     const cancel = document.getElementById("league-player-create-cancel");
+    const deletionDialog = document.getElementById("league-player-deletion-dialog");
+    const deletionTitle = document.getElementById("league-player-deletion-title");
+    const deletionDescription = document.getElementById("league-player-deletion-description");
+    const deletionStatus = document.getElementById("league-player-deletion-status");
+    const deletionCancel = document.getElementById("league-player-deletion-cancel");
+    const deletionConfirm = document.getElementById("league-player-deletion-confirm");
     const seasonPanel = document.querySelector('[data-testid="panel-league-seasons"]');
     let generation = 0, cursor = null, loaded = false, pending = false, creating = false, attempt = null;
     let submittedQuery = "", submittedScope = "", filterRevision = 0;
+    let deletion = null;
     const seen = new Set();
     const directoryPlayers = new Map();
     let combineActive = false;
@@ -2480,6 +2487,7 @@
       onTaskState: ({ active, phase }) => {
         const opened = active && !combineActive;
         combineActive = active;
+        if (active) dismissDeletion();
         panel.dataset.combinePhase = active ? phase : "";
         list.hidden = active;
         document.getElementById("league-player-search-form").hidden = active && phase !== "select";
@@ -2501,6 +2509,140 @@
     if (requestedSeason && seasons.some(season => season.seasonId === requestedSeason)) scope.value = requestedSeason;
     attachDisclosure(createToggle, createPanel);
     const canWrite = () => canManage() && hasAuthenticatedAccount && !signOutPending && !signOutUnconfirmed && !accountRevalidating;
+    const deletePath = playerId => `/v1/league-player-deletion?${new URLSearchParams({ leagueId, playerId })}`;
+    function ownsDeletion(state) {
+      return deletion === state && deletionDialog.open && canWrite() && !panel.hidden && !combineActive &&
+        directoryPlayers.get(state.playerId)?.claimed === false;
+    }
+    function dismissDeletion(restoreFocus = false) {
+      const previous = deletion;
+      deletion = null;
+      if (deletionDialog.open) deletionDialog.close();
+      if (restoreFocus && previous) (previous.opener?.isConnected ? previous.opener : search).focus();
+    }
+    function showDeletionStatus(message, error = false) {
+      deletionStatus.textContent = message;
+      deletionStatus.hidden = !message;
+      deletionStatus.setAttribute("role", error ? "alert" : "status");
+    }
+    function deletionConflict(result, fallback) {
+      return result.status === 409 && typeof result.body?.message === "string" && result.body.message.trim()
+        ? result.body.message : fallback;
+    }
+    async function openDeletion(playerId, trigger) {
+      const player = directoryPlayers.get(playerId);
+      if (!canWrite() || panel.hidden || combineActive || pending || creating || deletion || player?.claimed !== false) return;
+      const state = { playerId, nickname: player.nickname, opener: trigger.closest('[data-ui="action-menu"]')?.querySelector('[data-action="toggle-action-menu"]'),
+        approval: null, submitting: false, uncertain: false };
+      deletion = state;
+      closeActionMenu();
+      deletionTitle.textContent = `Delete ${state.nickname}’s profile?`;
+      deletionDescription.textContent = "";
+      deletionDescription.hidden = true;
+      deletionConfirm.hidden = true;
+      deletionConfirm.disabled = true;
+      deletionConfirm.textContent = "Delete profile";
+      deletionCancel.disabled = false;
+      deletionCancel.textContent = "Cancel";
+      showDeletionStatus("Checking whether this profile can be deleted…");
+      deletionDialog.showModal();
+      deletionCancel.focus();
+      try {
+        const result = await requestJson(deletePath(playerId), { method: "GET", cache: "no-store" });
+        if (!ownsDeletion(state)) return;
+        const preview = result.body;
+        if (!result.ok) {
+          showDeletionStatus(deletionConflict(result, "Could not check whether this profile can be deleted. Try again."), true);
+        } else if (preview?.status !== "eligible" || preview.player?.playerId !== state.playerId ||
+            preview.player.nickname !== state.nickname || typeof preview.approval !== "string" || !/^[a-f0-9]{64}$/.test(preview.approval)) {
+          showDeletionStatus("Could not verify this profile. Refresh the player list and try again.", true);
+        } else {
+          state.approval = preview.approval;
+          deletionDescription.textContent = "This permanently deletes the player’s profile and any empty profile history. The player will disappear from this league’s player list.";
+          deletionDescription.hidden = false;
+          deletionConfirm.hidden = deletionConfirm.disabled = false;
+          showDeletionStatus("");
+        }
+      } catch {
+        if (ownsDeletion(state)) showDeletionStatus("Could not check whether this profile can be deleted. Try again.", true);
+      }
+    }
+    function showUnconfirmedDeletion(state) {
+      state.uncertain = true;
+      deletionConfirm.textContent = "Retry deletion";
+      deletionCancel.textContent = "Close";
+      showDeletionStatus("Deletion could not be confirmed. Retry the same deletion or close to refresh the player list.", true);
+    }
+    async function confirmDeletion() {
+      const state = deletion;
+      if (!state?.approval || state.submitting || !ownsDeletion(state)) return;
+      state.submitting = true;
+      deletionConfirm.disabled = deletionCancel.disabled = true;
+      showDeletionStatus(`Deleting ${state.nickname}’s profile…`);
+      try {
+        const result = await requestJson(deletePath(state.playerId), {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ approval: state.approval }),
+        });
+        if (!ownsDeletion(state)) return;
+        if (result.ok && result.body?.status === "deleted" && result.body.playerId === state.playerId) {
+          dismissDeletion();
+          const filters = filterRevision;
+          const refreshed = await load();
+          if (!panel.hidden && canWrite() && filters === filterRevision) {
+            say(refreshed ? `${state.nickname}’s profile deleted.` : `${state.nickname}’s profile deleted. Search again to refresh the player list.`, !refreshed);
+            status.tabIndex = -1;
+            status.focus();
+          }
+        } else if (result.status >= 400 && result.status < 500 && ![408, 429].includes(result.status)) {
+          state.approval = null;
+          deletionConfirm.hidden = true;
+          showDeletionStatus(deletionConflict(result, state.uncertain
+            ? "Deletion could not be confirmed. Search again to check the player list."
+            : "Could not delete this profile. Refresh the player list and try again."), true);
+          deletionCancel.disabled = false;
+          deletionCancel.focus();
+        } else {
+          showUnconfirmedDeletion(state);
+        }
+      } catch {
+        if (ownsDeletion(state)) showUnconfirmedDeletion(state);
+      } finally {
+        if (ownsDeletion(state)) {
+          state.submitting = false;
+          deletionCancel.disabled = false;
+          deletionConfirm.disabled = !state.approval;
+          if (state.uncertain && state.approval) deletionConfirm.focus();
+        }
+      }
+    }
+    list.addEventListener("click", event => {
+      const trigger = event.target instanceof Element ? event.target.closest('[data-action="open-profile-deletion"]') : null;
+      const playerId = trigger?.closest("li[data-player-id]")?.getAttribute("data-player-id");
+      if (trigger instanceof HTMLButtonElement && !trigger.disabled && playerId) void openDeletion(playerId, trigger);
+    });
+    async function cancelDeletion() {
+      if (deletion?.submitting) return;
+      if (!deletion?.uncertain) {
+        dismissDeletion(true);
+        return;
+      }
+      dismissDeletion();
+      if (!canWrite() || panel.hidden || combineActive) return;
+      search.focus();
+      const refresh = generation + 1;
+      const filters = filterRevision;
+      const refreshed = await load();
+      if (!panel.hidden && canWrite() && generation === refresh && filters === filterRevision) {
+        say(refreshed ? "Deletion was not confirmed. The player list has been refreshed."
+          : "Deletion and refresh could not be confirmed. Search again to check the player list.", true);
+      }
+    }
+    deletionCancel.addEventListener("click", cancelDeletion);
+    deletionConfirm.addEventListener("click", () => { void confirmDeletion(); });
+    deletionDialog.addEventListener("cancel", event => { event.preventDefault(); void cancelDeletion(); });
+    for (const event of ["threefc:player-proof-cleared", "threefc:player-proof-invalidated", "pagehide"]) {
+      window.addEventListener(event, () => dismissDeletion());
+    }
     const nameSuggestions = attachPlayerNameSuggestions({ input: name, panel: document.getElementById("league-player-name-matches"),
       leagueId: () => leagueId, canRead: () => canWrite() && !creating && !attempt,
       useExisting: nickname => {
@@ -2536,7 +2678,8 @@
           actions.setAttribute("data-ui", "player-actions");
           actions.innerHTML = renderClientActionMenu(`directory-player-${encodeURIComponent(player.playerId)}`, player.nickname,
             renderClientIconButton({ icon: "user-round-plus", label: `Invite ${player.nickname} to link their profile`, text: "Invite to link profile",
-              attributes: { "data-action": "invite-player-profile", "data-player-id": player.playerId, "aria-haspopup": "dialog" } }));
+              attributes: { "data-action": "invite-player-profile", "data-player-id": player.playerId, "aria-haspopup": "dialog" } }) +
+            (player.claimed === false ? '<button data-ui="row-action" data-tone="danger" type="button" data-action="open-profile-deletion" aria-haspopup="dialog">Delete profile</button>' : ""));
           heading.append(actions);
         }
         row.append(heading);
@@ -2546,6 +2689,7 @@
     }
     async function load(append = false) {
       if (append && (pending || !cursor)) return;
+      dismissDeletion();
       const finishFocus = append ? trackInteractionFocus(more) : null;
       const version = ++generation;
       pending = true; more.disabled = true;
@@ -2641,7 +2785,7 @@
     });
     function showDestination(focus = false) {
       const players = window.location.hash === "#players";
-      if (!players) invitations.dismiss();
+      if (!players) { invitations.dismiss(); dismissDeletion(); }
       panel.hidden = !players; if (seasonPanel) seasonPanel.hidden = players;
       for (const anchor of root.querySelectorAll("[data-league-destination]")) {
         const active = (anchor.dataset.leagueDestination === "players") === players;

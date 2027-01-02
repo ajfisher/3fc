@@ -3326,7 +3326,7 @@ code {
   [data-ui="join-qr"] { max-inline-size: 15rem; margin: 1rem auto 0; }
 }
 
-#end-third-dialog {
+#end-third-dialog, #league-player-deletion-dialog {
   width: min(22rem, calc(100% - 1.5rem));
   padding: min(6%, 1.25rem);
   h2 { margin-bottom: .5rem; font-size: 1.25rem; line-height: 1.2; }

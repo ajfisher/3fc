@@ -4113,6 +4113,121 @@ test("league player creation suggests verified possible matches without merging 
   } finally { page.dom.window.close(); }
 });
 
+test("league profile deletion requires an eligible preview and retries the same confirmed approval", async () => {
+  const apiState = createMockApiState();
+  seedGoalScoringGame(apiState, { gameId: "directory-profile-deletion", role: "admin" });
+  const leagueId = "three-sided-football-club", approval = "a".repeat(64);
+  const player = { playerId: "unused/#% player", nickname: "Unused <profile>", claimed: false, seasons: [], hasMoreSeasons: false };
+  const sibling = { ...player, playerId: "claimed-player", nickname: "Claimed teammate", claimed: true };
+  const baseFetch = createMockFetch(apiState);
+  const bodies: unknown[] = [], listQueries: string[] = [];
+  let eligible = true, deleted = false;
+  const page = await bootPage({ html: renderLeaguePage("http://localhost:3001", leagueId),
+    url: `http://localhost:3000/leagues/${leagueId}#players`, scriptFile: "setup-flow.js", apiState,
+    fetch: async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/v1/league-players") {
+        listQueries.push(url.searchParams.get("query") ?? "");
+        return createJsonResponse(200, { players: deleted ? [sibling] : [player, sibling], cursor: null });
+      }
+      if (url.pathname !== "/v1/league-player-deletion") return baseFetch(input, init);
+      assert.equal(url.searchParams.get("leagueId"), leagueId);
+      assert.equal(url.searchParams.get("playerId"), player.playerId);
+      if (init?.method === "POST") {
+        bodies.push(JSON.parse(String(init.body)));
+        if (bodies.length === 1) throw new Error("response lost");
+        deleted = true;
+        return createJsonResponse(200, { status: "deleted", playerId: player.playerId });
+      }
+      assert.equal(init?.method, "GET");
+      return eligible
+        ? createJsonResponse(200, { status: "eligible", player: { playerId: player.playerId, nickname: player.nickname }, approval })
+        : createJsonResponse(409, { error: "conflict", message: "This profile has a game registration." });
+    } });
+  try {
+    const search = page.document.getElementById("league-player-search") as HTMLInputElement;
+    search.value = "profile";
+    page.document.getElementById("league-player-search-form")!.dispatchEvent(new page.window.Event("submit", { bubbles: true, cancelable: true }));
+    await flushAsync();
+    const action = page.document.querySelector('[data-action="open-profile-deletion"]');
+    assert(action instanceof page.window.HTMLButtonElement);
+    assert.equal(page.document.querySelectorAll('[data-action="open-profile-deletion"]').length, 1, "claimed profiles have no delete action");
+    const dialog = page.document.getElementById("league-player-deletion-dialog") as HTMLDialogElement;
+    const cancel = page.document.getElementById("league-player-deletion-cancel") as HTMLButtonElement;
+    const confirm = page.document.getElementById("league-player-deletion-confirm") as HTMLButtonElement;
+    const status = page.document.getElementById("league-player-deletion-status")!;
+
+    const { trigger } = openActionMenuFor(action); dispatchClick(action);
+    assert(dialog.open); assert.equal(confirm.disabled, true); assert.equal(page.document.activeElement, cancel);
+    await flushAsync();
+    assert.equal(page.document.getElementById("league-player-deletion-title")?.textContent, `Delete ${player.nickname}’s profile?`);
+    assert.equal(confirm.disabled, false);
+    dispatchClick(cancel);
+    assert.equal(dialog.open, false); assert.equal(page.document.activeElement, trigger); assert.equal(bodies.length, 0);
+
+    eligible = false; openActionMenuFor(action); dispatchClick(action); await flushAsync();
+    assert.equal(status.textContent, "This profile has a game registration.");
+    assert(confirm.hidden && confirm.disabled);
+    dispatchClick(confirm); assert.equal(bodies.length, 0);
+    dispatchClick(cancel);
+
+    eligible = true; openActionMenuFor(action); dispatchClick(action); await flushAsync();
+    dispatchClick(confirm); dispatchClick(confirm); await flushAsync();
+    assert.deepEqual(bodies, [{ approval }]);
+    assert.equal(confirm.textContent, "Retry deletion"); assert.equal(dialog.open, true);
+    dispatchClick(confirm); await flushAsync();
+    assert.deepEqual(bodies, [{ approval }, { approval }]);
+    assert.equal(dialog.open, false);
+    assert.equal(listQueries.at(-1), "profile", "refresh keeps the submitted search");
+    assert.equal(page.document.querySelectorAll('[data-action="open-profile-deletion"]').length, 0);
+    assert.match(page.document.getElementById("league-player-list")?.textContent ?? "", /Claimed teammate/);
+    assert.equal(page.document.getElementById("league-player-status")?.textContent, `${player.nickname}’s profile deleted.`);
+  } finally { page.dom.window.close(); }
+});
+
+test("closing an unconfirmed league profile deletion refreshes the list without sending another write", async () => {
+  const apiState = createMockApiState();
+  seedGoalScoringGame(apiState, { gameId: "directory-profile-deletion-close", role: "admin" });
+  const leagueId = "three-sided-football-club";
+  const player = { playerId: "unused-profile", nickname: "Unused player", claimed: false, seasons: [], hasMoreSeasons: false };
+  const baseFetch = createMockFetch(apiState);
+  let listReads = 0, writes = 0;
+  const page = await bootPage({ html: renderLeaguePage("http://localhost:3001", leagueId),
+    url: `http://localhost:3000/leagues/${leagueId}#players`, scriptFile: "setup-flow.js", apiState,
+    fetch: async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/v1/league-players") {
+        listReads += 1;
+        return createJsonResponse(200, { players: writes ? [] : [player], cursor: null });
+      }
+      if (path !== "/v1/league-player-deletion") return baseFetch(input, init);
+      if (init?.method === "POST") { writes += 1; throw new Error("response lost after commit"); }
+      return createJsonResponse(200, { status: "eligible", player: { playerId: player.playerId, nickname: player.nickname }, approval: "b".repeat(64) });
+    } });
+  try {
+    const action = page.document.querySelector('[data-action="open-profile-deletion"]');
+    assert(action instanceof page.window.HTMLButtonElement);
+    const description = page.document.getElementById("league-player-deletion-description")!;
+    const cancel = page.document.getElementById("league-player-deletion-cancel")!;
+    openActionMenuFor(action); dispatchClick(action);
+    assert(description.hidden, "the impact is shown only after a matching preview");
+    await flushAsync();
+    assert.equal(description.hidden, false);
+    assert.match(description.textContent ?? "", /profile and any empty profile history/);
+    dispatchClick(page.document.getElementById("league-player-deletion-confirm")!);
+    await flushAsync();
+    assert.equal(cancel.textContent, "Close");
+    assert.equal(writes, 1);
+    const beforeClose = listReads;
+    dispatchClick(cancel); await flushAsync();
+    assert.equal(writes, 1);
+    assert.equal(listReads, beforeClose + 1);
+    assert.equal(page.document.querySelector('[data-action="open-profile-deletion"]'), null);
+    assert.equal(page.document.getElementById("league-player-status")?.textContent,
+      "Deletion was not confirmed. The player list has been refreshed.");
+  } finally { page.dom.window.close(); }
+});
+
 for (const refreshFails of [false, true]) test(`league directory removes deleted season scope after commit, refresh failure=${refreshFails}`, async () => {
   const apiState = createMockApiState();
   seedGoalScoringGame(apiState, { gameId: "directory-fixture", role: "admin" });

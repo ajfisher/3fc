@@ -105,6 +105,7 @@ import {
   ThreeFcRepository,
 } from "./data/repository.js";
 import type { LeagueInviteRecord, GameRecord } from "./data/types.js";
+import { idempotencyPk } from "./data/keys.js";
 import { buildHealthResponse } from "./index.js";
 import { readJoinPlayerContext, readRosterPlayerData, unavailableJoinPlayerContext, type PlayerReadRepository } from "./player-reads.js";
 import { logAuthRateLimit, logMagicLinkEvent, logRequest, logRequestError } from "./logging.js";
@@ -5358,6 +5359,7 @@ async function start(): Promise<void> {
         const playerId = parsedBody.data.playerId ?? `player-${randomUUID()}`;
         const sessionEmail = authGate.session.email;
         const authUserIds = sessionUserIds(authGate.session);
+        const creationKey = readHeaderValue(request, "idempotency-key")?.trim();
         status = await executeIdempotentMutation({
           request,
           response,
@@ -5398,6 +5400,8 @@ async function start(): Promise<void> {
                 playerId,
                 nickname: parsedBody.data.nickname,
                 allowFinished,
+                ...(parsedBody.data.playerId && creationKey
+                  ? { creationReceiptPk: idempotencyPk(buildIdempotencyScope(sessionEmail, method, route), creationKey) } : {}),
               });
             } catch (error) {
               if (error instanceof GameMutationStateError) {

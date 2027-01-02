@@ -451,6 +451,15 @@ functions:
           method: OPTIONS
           path: /v1/league-players
       - httpApi:
+          method: GET
+          path: /v1/league-player-deletion
+      - httpApi:
+          method: POST
+          path: /v1/league-player-deletion
+      - httpApi:
+          method: OPTIONS
+          path: /v1/league-player-deletion
+      - httpApi:
           method: POST
           path: /v1/game-player-registrations
       - httpApi:

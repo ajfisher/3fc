@@ -13,6 +13,7 @@ import { handlePlayerProofRoute, isPlayerProofRoute, type PlayerProofRepository 
 import { CLAIM_AUTH_HEADERS, claimMailError, directedInvitation, playerClaimStartOptions, publicAuthSession, readClaimCookie, resendPlayerClaim,
   DIRECTED_INVITATION_OPERATION, RESEND_PLAYER_CLAIM, validateCompletedClaim, type EmailInvitationRepository } from "./player-claim-auth.js";
 import { handlePlayerDirectoryRoute, isPlayerDirectoryRoute, type PlayerDirectoryRepository } from "./player-directory-routes.js";
+import { idempotencyPk } from "./data/keys.js";
 import { handlePlayerConsolidationRoute, isPlayerConsolidationRoute, type PlayerConsolidationRepository } from "./player-consolidation-routes.js";
 import { handleOwnedPlayerJoinRoute, isOwnedPlayerJoinRoute, type OwnedPlayerJoinRepository } from "./owned-player-join-routes.js";
 import { PlayerProofError, parsePlayerClaimMode } from "./auth/player-proof.js";
@@ -415,6 +416,7 @@ interface RepositoryContract extends Omit<PlayerProofRepository, "getPlayer" | "
     nickname: string;
     claimedByUserId?: string | null;
     allowFinished?: boolean;
+    creationReceiptPk?: string;
   }): Promise<{
     playerId: string;
     nickname: string;
@@ -5499,6 +5501,8 @@ export function createLambdaCoreHandler(dependencies: CoreHandlerDependencies) {
                   playerId,
                   nickname: parsedBody.data.nickname,
                   allowFinished,
+                  ...(parsedBody.data.playerId && idempotencyKey
+                    ? { creationReceiptPk: idempotencyPk(buildIdempotencyScope(session.email, method, route), idempotencyKey.trim()) } : {}),
                 });
               } catch (error) {
                 if (error instanceof GameMutationStateError) {

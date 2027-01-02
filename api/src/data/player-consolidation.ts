@@ -314,7 +314,8 @@ export class PlayerConsolidationService {
       await readPlayerClaimsRevision(this.client, this.tableName, p.ownerId), now));
     for (const m of context.members) {
       const isRoot = m.id === p.retainedPlayerId;
-      const next: PlayerIdentity = { ...m.identity.value, rootId: p.retainedPlayerId, members: isRoot ? context.members.map(x => x.id) : [],
+      const { unusedGameProfile: _origin, ...identity } = m.identity.value;
+      const next: PlayerIdentity = { ...identity, rootId: p.retainedPlayerId, members: isRoot ? context.members.map(x => x.id) : [],
         identityVersion: m.identity.value.identityVersion + 1, writeVersion: randomUUID(),
         displayName: isRoot ? p.nickname : m.identity.value.displayName, formerNames: isRoot ? context.formerNames : m.identity.value.formerNames };
       if (!Number.isSafeInteger(next.identityVersion)) return unavailable();

@@ -455,6 +455,15 @@ export function renderLeaguePage(apiBaseUrl: string, leagueId: string): string {
           </section>
           <p data-ui="status-note" id="organiser-invite-email-status" role="status" aria-live="polite" hidden></p>
         </section>
+        <dialog id="league-player-deletion-dialog" aria-labelledby="league-player-deletion-title" aria-describedby="league-player-deletion-description">
+          <h2 id="league-player-deletion-title">Delete player profile?</h2>
+          <p id="league-player-deletion-description" hidden></p>
+          <p id="league-player-deletion-status" role="status" aria-live="polite" hidden></p>
+          <div data-ui="button-row">
+            ${renderButton("Cancel", "secondary", { type: "button", id: "league-player-deletion-cancel", autofocus: "" })}
+            ${renderButton("Delete profile", "danger", { type: "button", id: "league-player-deletion-confirm", hidden: "", disabled: "" })}
+          </div>
+        </dialog>
         ${renderPlayerInvitationDialog()}
       </section>
     </main>

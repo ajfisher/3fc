@@ -6,9 +6,11 @@ import type { AuthSessionRecord } from "../auth/magic-link.js";
 import { handleLocalPlayerDirectoryRoute, handleLocalPlayerProofRoute } from "../server.js";
 import type { PlayerDirectoryRepository } from "../player-directory-routes.js";
 import type { PlayerProofRepository } from "../player-proof-routes.js";
+import { PlayerIdentityError } from "../data/player-identity.js";
 
 test("directory and league invitation HTTP adapters parse real request streams and preserve private headers", async () => {
   const calls: string[] = [];
+  const approval = "a".repeat(64);
   const player = { playerId: "opaque/#% player", nickname: "Kesh", claimed: false, seasons: [], hasMoreSeasons: false };
   const directory: PlayerDirectoryRepository = {
     async listLeaguePlayers(input) { assert.equal(input.leagueId, "league/#%"); calls.push("list"); return { players: [input.includeGames ? {
@@ -16,6 +18,18 @@ test("directory and league invitation HTTP adapters parse real request streams a
     } : player], cursor: null }; },
     async createLeaguePlayer(input) { calls.push("create"); return { ...player, playerId: input.playerId, nickname: input.nickname }; },
     async addExistingLeaguePlayer(input) { calls.push("register"); return { playerId: input.playerId, alreadyInGame: false }; },
+    async previewLeaguePlayerDeletion(input) {
+      assert.deepEqual(input, { leagueId: "league/#%", playerId: player.playerId, userIds: ["fixture", "fixture@example.com"] });
+      calls.push("preview deletion");
+      return { status: "eligible", player: { ...player, claimedByUserId: "private@example.com" }, approval, actorRef: "private-actor" };
+    },
+    async confirmLeaguePlayerDeletion(input) {
+      const { approval: supplied, ...target } = input;
+      assert.deepEqual(target, { leagueId: "league/#%", playerId: player.playerId, userIds: ["fixture", "fixture@example.com"] });
+      calls.push("confirm deletion");
+      if (supplied !== approval) throw new PlayerIdentityError("player_deletion_changed", 409, "Check the profile again.");
+      return { status: "deleted", playerId: input.playerId, actorRef: "private-actor" };
+    },
     async removeGamePlayer(input) { assert.equal(input.expectedRegistrationRevision, "registration-revision"); calls.push("remove"); return { entityType: "rosterRemoval", gameId: input.gameId, leagueId: "league/#%",
       playerId: input.playerId, teamId: "blue", removedAt: "2026-09-21T01:02:03.000Z", requestHash: "private",
       actorRef: "private", actorRole: "scorekeeper", createdAt: "2026-09-21T01:02:03.000Z", updatedAt: "2026-09-21T01:02:03.000Z" }; },
@@ -72,12 +86,43 @@ test("directory and league invitation HTTP adapters parse real request streams a
     const malformed = await fetch(`${base}/v1/league-players?${query}`, { headers, method: "POST", body: "{" });
     assert.equal(malformed.status, 400); await malformed.arrayBuffer();
     query.set("playerId", player.playerId);
+    const deletionUrl = new URL(`${base}/v1/league-player-deletion?${query}`);
+    for (const method of ["GET", "POST"]) {
+      const response = await fetch(deletionUrl, method === "GET" ? undefined : {
+        method, headers: { "content-type": "application/json" }, body: JSON.stringify({ approval }),
+      });
+      assert.equal(response.status, 401);
+      await response.arrayBuffer();
+    }
+    const unexpectedQuery = new URL(deletionUrl);
+    unexpectedQuery.searchParams.append("playerId", "mistaken-player");
+    const duplicate = await fetch(unexpectedQuery, { headers });
+    assert.equal(duplicate.status, 400); await duplicate.arrayBuffer();
+    for (const body of [{}, { approval: "A".repeat(64) }, { approval: approval + "\n" }, { approval, userIds: ["organiser"] }]) {
+      const invalidConfirmation = await fetch(deletionUrl, { headers, method: "POST", body: JSON.stringify(body) });
+      assert.equal(invalidConfirmation.status, 400); await invalidConfirmation.arrayBuffer();
+    }
+    const deletionPreview = await fetch(deletionUrl, { headers });
+    assert.equal(deletionPreview.status, 200);
+    assert.equal(deletionPreview.headers.get("cache-control"), "no-store");
+    assert.equal(deletionPreview.headers.get("referrer-policy"), "no-referrer");
+    assert.deepEqual(await deletionPreview.json(), { status: "eligible", player: {
+      playerId: player.playerId, nickname: player.nickname,
+    }, approval });
+    const staleApproval = await fetch(deletionUrl, { headers, method: "POST", body: JSON.stringify({ approval: "b".repeat(64) }) });
+    assert.equal(staleApproval.status, 409);
+    assert.equal((await staleApproval.json() as { code: string }).code, "player_deletion_changed");
+    const confirmation = await fetch(deletionUrl, { headers, method: "POST", body: JSON.stringify({ approval }) });
+    assert.equal(confirmation.status, 200);
+    assert.equal(confirmation.headers.get("cache-control"), "no-store");
+    assert.equal(confirmation.headers.get("referrer-policy"), "no-referrer");
+    assert.deepEqual(await confirmation.json(), { status: "deleted", playerId: player.playerId });
     const invitation = await fetch(`${base}/v1/player-proofs/league-invitation?${query}`, { headers });
     assert.equal(invitation.status, 200); assert.deepEqual(await invitation.json(), { invitation: null });
     assert.equal(invitation.headers.get("cache-control"), "no-store");
     const invalid = await fetch(`${base}/v1/player-proofs/league-invitation?${query}&gameId=foreign`, { headers });
     assert.equal(invalid.status, 400); await invalid.arrayBuffer();
-    assert.deepEqual(calls, ["list", "list", "create", "register", "remove", "invitation"]);
+    assert.deepEqual(calls, ["list", "list", "create", "register", "remove", "preview deletion", "confirm deletion", "confirm deletion", "invitation"]);
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));

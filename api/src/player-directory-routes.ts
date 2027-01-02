@@ -6,7 +6,8 @@ import { PlayerIdentityError } from "./data/player-identity.js";
 import { GameMutationStateError, type ThreeFcRepository } from "./data/repository.js";
 
 export type PlayerDirectoryRepository = Pick<ThreeFcRepository,
-  "listLeaguePlayers" | "createLeaguePlayer" | "addExistingLeaguePlayer" | "removeGamePlayer">;
+  "listLeaguePlayers" | "createLeaguePlayer" | "addExistingLeaguePlayer" | "removeGamePlayer" |
+  "previewLeaguePlayerDeletion" | "confirmLeaguePlayerDeletion">;
 // Opaque historical IDs are not limited by an arbitrary shared byte cap.
 // The transaction planner checks the actual partition/sort keys for writes.
 const identifier = (prefix: string, limit = 2048) => z.string().min(1).refine(value => {
@@ -18,6 +19,14 @@ const seasonIdSchema = identifier("SEASON#", 1024); // Scoped season metadata so
 export const createLeaguePlayerSchema = z.object({ playerId: id, nickname: z.string().trim().min(1).max(80) }).strict();
 export const addExistingLeaguePlayerSchema = z.object({ playerId: id, teamId: z.enum(TEAM_IDS).nullable().optional(),
   allowFinished: z.boolean().optional() }).strict();
+const deletionApprovalSchema = z.string().length(64).regex(/^[a-f0-9]{64}$/);
+const confirmLeaguePlayerDeletionSchema = z.object({ approval: deletionApprovalSchema }).strict();
+const leaguePlayerDeletionPreviewSchema = z.object({
+  status: z.literal("eligible"),
+  player: z.object({ playerId: id, nickname: z.string().min(1) }),
+  approval: deletionApprovalSchema,
+});
+const leaguePlayerDeletionResultSchema = z.object({ status: z.literal("deleted"), playerId: id });
 export const leaguePlayerPageSchema = z.object({ players: z.array(z.object({ playerId: id, nickname: z.string().min(1),
   claimed: z.boolean(), seasons: z.array(z.object({ seasonId: seasonIdSchema, name: z.string().min(1) }).strict()).max(3), hasMoreSeasons: z.boolean(), inGame: z.boolean().optional(),
   games: z.array(z.object({ gameId: gameIdSchema, kickoffAt: z.string().datetime(), seasonId: seasonIdSchema, seasonName: z.string().min(1).optional() }).strict()).max(20).optional(),
@@ -25,7 +34,7 @@ export const leaguePlayerPageSchema = z.object({ players: z.array(z.object({ pla
 }).strict()), cursor: z.string().nullable(), searchIncomplete: z.boolean().optional() }).strict();
 
 export function isPlayerDirectoryRoute(method: string, route: string): boolean {
-  return ((method === "GET" || method === "POST") && route === "/v1/league-players") ||
+  return ((method === "GET" || method === "POST") && (route === "/v1/league-players" || route === "/v1/league-player-deletion")) ||
     (method === "POST" && route === "/v1/game-player-registrations") ||
     (method === "DELETE" && /^\/v1\/games\/[^/]+\/player-registration$/.test(route));
 }
@@ -77,6 +86,22 @@ export async function handlePlayerDirectoryRoute(input: {
         if (!body.success) return invalid();
         return { statusCode: 201, payload: { player: await repository.createLeaguePlayer({ ...body.data, leagueId: fields.leagueId, userIds }) } };
       }
+    }
+    if (route === "/v1/league-player-deletion" && (method === "GET" || method === "POST")) {
+      const fields = queryFields(input.rawQueryString ?? "", ["leagueId", "playerId"]);
+      const leagueId = leagueIdSchema.safeParse(fields.leagueId);
+      const playerId = id.safeParse(fields.playerId);
+      if (!leagueId.success || !playerId.success) return invalid();
+
+      const target = { leagueId: leagueId.data, playerId: playerId.data, userIds };
+      if (method === "GET") {
+        const preview = await repository.previewLeaguePlayerDeletion(target);
+        return { statusCode: 200, payload: leaguePlayerDeletionPreviewSchema.parse(preview) };
+      }
+      const body = confirmLeaguePlayerDeletionSchema.safeParse(input.body);
+      if (!body.success) return invalid();
+      const result = await repository.confirmLeaguePlayerDeletion({ ...target, approval: body.data.approval });
+      return { statusCode: 200, payload: leaguePlayerDeletionResultSchema.parse(result) };
     }
     if (route === "/v1/game-player-registrations" && method === "POST") {
       const fields = queryFields(input.rawQueryString ?? "", ["gameId"]);
