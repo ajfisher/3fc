@@ -1,5 +1,6 @@
 import { ACHIEVEMENT_DEFINITIONS, APP_RETURN_TARGET_PATTERN_SOURCES } from "@3fc/contracts";
 
+import { fixtureArt, wordmark } from "./matchday-art.js";
 import {
   renderActionMenu,
   renderButton,
@@ -76,7 +77,7 @@ function renderAccountActions(): string {
 
 function renderManagementNavigation(home = false): string {
   return `<div data-ui="site-header">
-    <nav data-ui="site-nav" aria-label="Primary"><a href="/setup"${home ? ' aria-current="page"' : ""}>Home</a><a href="/player">My profile</a></nav>
+    <nav data-ui="site-nav" aria-label="Primary"><a href="/setup"${home ? ' aria-current="page"' : ""} aria-label="Home">${wordmark}</a><a href="/player">My profile</a></nav>
     ${renderAccountActions()}
   </div>`;
 }
@@ -373,48 +374,48 @@ export function renderLeaguePage(apiBaseUrl: string, leagueId: string): string {
         <nav data-ui="breadcrumbs" aria-label="Breadcrumb"><ol><li><a href="/setup">Home</a></li><li><span id="league-breadcrumb-name" aria-current="page">League</span></li></ol></nav>
         <div data-ui="hero-title-row">
           <h1 id="league-title">League</h1>
+          <div data-ui="header-actions" role="group" aria-label="League actions">
+            ${renderActionMenu({
+              id: "league-actions",
+              label: "Actions for this league",
+              attributes: { "data-management-only": "", hidden: "" },
+              content: renderIconButton({
+              icon: "calendar-plus",
+              label: "Create season",
+              text: "Create season",
+              attributes: {
+                "data-management-only": "", hidden: "", disabled: "",
+                "data-action": "toggle-create-season",
+                "data-testid": "toggle-create-season",
+                "aria-controls": "league-create-season-region",
+                "aria-expanded": "false",
+              },
+            }) + renderIconButton({
+              icon: "user-round-plus",
+              label: "Invite organiser",
+              text: "Invite organiser",
+              attributes: {
+                "data-management-only": "", hidden: "", disabled: "",
+                "data-action": "toggle-organiser-invite",
+                "data-testid": "toggle-organiser-invite",
+                "aria-controls": "league-organiser-invite-region",
+                "aria-expanded": "false",
+              },
+            }) + renderIconButton({
+                icon: "trash-2",
+                label: "Delete league",
+                text: "Delete league",
+                variant: "danger",
+                attributes: {
+                  "data-action": "delete-league",
+                  "data-testid": "delete-league",
+                  "data-management-only": "", disabled: "",
+                },
+              }),
+            })}
+          </div>
         </div>
         <details data-ui="reference-details"><summary>Reference ID</summary><small data-ui="reference-id" id="league-reference">League ID: ${safeLeagueId || "Loading…"}</small></details>
-        <div data-ui="header-actions" role="group" aria-label="League actions">
-          ${renderActionMenu({
-            id: "league-actions",
-            label: "Actions for this league",
-            attributes: { "data-management-only": "", hidden: "" },
-            content: renderIconButton({
-            icon: "calendar-plus",
-            label: "Create season",
-            text: "Create season",
-            attributes: {
-              "data-management-only": "", hidden: "", disabled: "",
-              "data-action": "toggle-create-season",
-              "data-testid": "toggle-create-season",
-              "aria-controls": "league-create-season-region",
-              "aria-expanded": "false",
-            },
-          }) + renderIconButton({
-            icon: "user-round-plus",
-            label: "Invite organiser",
-            text: "Invite organiser",
-            attributes: {
-              "data-management-only": "", hidden: "", disabled: "",
-              "data-action": "toggle-organiser-invite",
-              "data-testid": "toggle-organiser-invite",
-              "aria-controls": "league-organiser-invite-region",
-              "aria-expanded": "false",
-            },
-          }) + renderIconButton({
-              icon: "trash-2",
-              label: "Delete league",
-              text: "Delete league",
-              variant: "danger",
-              attributes: {
-                "data-action": "delete-league",
-                "data-testid": "delete-league",
-                "data-management-only": "", disabled: "",
-              },
-            }),
-          })}
-        </div>
       </section>
       <section data-ui="setup-flow" id="setup-flow-root" data-testid="setup-flow-root" data-page="league" data-api-base-url="${escapeHtml(apiBaseUrl)}" data-league-id="${safeLeagueId}">
         ${renderActivityStatus("Loading league data…")}
@@ -478,8 +479,8 @@ export function renderInvitePage(apiBaseUrl: string, inviteCode: string): string
   <body data-api-base-url="${escapeHtml(apiBaseUrl)}" data-return-target-patterns="${renderAuthReturnTargetPatterns()}" data-achievement-ids="${escapeHtml(JSON.stringify(ACHIEVEMENT_DEFINITIONS.map(value => value.id)))}">
     <main data-ui="app-shell" data-testid="invite-shell" data-api-base-url="${escapeHtml(apiBaseUrl)}">
       <section data-ui="hero" data-layout="auth">
-        ${renderAccountActions()}
-        <h1>Organiser invite</h1>
+        <div data-ui="site-header">${wordmark}${renderAccountActions()}</div>
+        <div data-ui="entry-banner"><h1>Organiser invite</h1>${fixtureArt}</div>
         <section data-ui="setup-flow" id="setup-flow-root" data-testid="setup-flow-root" data-page="invite" data-api-base-url="${escapeHtml(apiBaseUrl)}" data-invite-code="${safeInviteCode}">
         ${renderActivityStatus("Checking sign-in state…")}
         <p data-ui="status-note" data-state="error" id="setup-error" role="status" aria-live="polite" hidden></p>
@@ -601,39 +602,39 @@ export function renderSeasonPage(apiBaseUrl: string, seasonId: string, leagueId 
         <nav data-ui="breadcrumbs" aria-label="Breadcrumb"><ol><li><a href="/setup">Home</a></li><li><a id="season-league-link"${safeLeagueId ? ` href="/leagues/${encodeURIComponent(leagueId)}"` : ""}>League</a></li><li><span id="season-breadcrumb-name" aria-current="page">Season</span></li></ol></nav>
         <div data-ui="hero-title-row">
           <h1 id="season-title">Season</h1>
+          <div data-ui="header-actions" role="group" aria-label="Season actions">
+            ${renderIconButton({
+              icon: "calendar-plus",
+              label: "Create game",
+              text: "Create game",
+              variant: "primary",
+              attributes: {
+                "data-management-only": "", hidden: "", disabled: "",
+                "data-action": "toggle-create-game",
+                "data-testid": "toggle-create-game",
+                "aria-controls": "season-create-game-region",
+                "aria-expanded": "false",
+              },
+            })}
+            ${renderActionMenu({
+              id: "season-actions",
+              label: "Actions for this season",
+              attributes: { "data-management-only": "", hidden: "" },
+              content: renderIconButton({
+                icon: "trash-2",
+                label: "Delete season",
+                text: "Delete season",
+                variant: "danger",
+                attributes: {
+                  "data-action": "delete-season",
+                  "data-testid": "delete-season",
+                  "data-management-only": "", disabled: "",
+                },
+              }),
+            })}
+          </div>
         </div>
         <details data-ui="reference-details"><summary>Reference ID</summary><small data-ui="reference-id" id="season-reference">Season ID: ${safeSeasonId || "Loading…"}</small></details>
-        <div data-ui="header-actions" role="group" aria-label="Season actions">
-          ${renderIconButton({
-            icon: "calendar-plus",
-            label: "Create game",
-            text: "Create game",
-            variant: "primary",
-            attributes: {
-              "data-management-only": "", hidden: "", disabled: "",
-              "data-action": "toggle-create-game",
-              "data-testid": "toggle-create-game",
-              "aria-controls": "season-create-game-region",
-              "aria-expanded": "false",
-            },
-          })}
-          ${renderActionMenu({
-            id: "season-actions",
-            label: "Actions for this season",
-            attributes: { "data-management-only": "", hidden: "" },
-            content: renderIconButton({
-              icon: "trash-2",
-              label: "Delete season",
-              text: "Delete season",
-              variant: "danger",
-              attributes: {
-                "data-action": "delete-season",
-                "data-testid": "delete-season",
-                "data-management-only": "", disabled: "",
-              },
-            }),
-          })}
-        </div>
       </section>
       <section data-ui="setup-flow" id="setup-flow-root" data-testid="setup-flow-root" data-page="season" data-api-base-url="${escapeHtml(apiBaseUrl)}" data-season-id="${safeSeasonId}" data-league-id="${safeLeagueId}">
         ${renderActivityStatus("Loading season data…")}
@@ -666,6 +667,7 @@ export function renderSignInPage(apiBaseUrl: string, returnTo: string): string {
   <body data-api-base-url="${escapeHtml(apiBaseUrl)}" data-return-target-patterns="${renderAuthReturnTargetPatterns()}" data-achievement-ids="${escapeHtml(JSON.stringify(ACHIEVEMENT_DEFINITIONS.map(value => value.id)))}">
     <main data-ui="app-shell" data-testid="signin-shell" data-api-base-url="${escapeHtml(apiBaseUrl)}">
       <section data-ui="hero" data-layout="auth" data-testid="panel-signin-flow">
+        <div data-ui="site-header">${wordmark}</div>
         <h1>Sign in to 3FC</h1>
         <form data-ui="auth-form" id="auth-magic-form" novalidate>
           <input id="auth-return-to" type="hidden" value="${safeReturnTo}" />
@@ -927,6 +929,7 @@ export function renderMagicLinkCallbackPage(apiBaseUrl: string): string {
   <body data-api-base-url="${escapeHtml(apiBaseUrl)}" data-return-target-patterns="${renderAuthReturnTargetPatterns()}" data-achievement-ids="${escapeHtml(JSON.stringify(ACHIEVEMENT_DEFINITIONS.map(value => value.id)))}">
     <main data-ui="app-shell" data-testid="auth-callback-shell" data-api-base-url="${escapeHtml(apiBaseUrl)}">
       <section data-ui="hero" data-layout="auth">
+        <div data-ui="site-header">${wordmark}</div>
         <h1 id="auth-callback-title">Complete your sign-in</h1>
         <p data-ui="hero-copy" id="auth-callback-copy">Sign-in starts in a few seconds. Or continue below.</p>
         <div data-ui="button-row">
@@ -968,7 +971,7 @@ export function renderPlayerLinkPage(apiBaseUrl: string): string {
   <body data-api-base-url="${escapeHtml(apiBaseUrl)}">
     <main data-ui="app-shell">
       <section data-ui="hero" data-layout="auth" id="player-link-panel">
-        ${renderAccountActions()}
+        <div data-ui="site-header">${wordmark}${renderAccountActions()}</div>
         <h1>Link your player profile</h1>
         <div id="player-link-details" hidden>
           <h2 id="player-link-name"></h2>
@@ -1012,8 +1015,8 @@ export function renderJoinPage(apiBaseUrl: string, joinCode: string): string {
   <body data-api-base-url="${escapeHtml(apiBaseUrl)}" data-return-target-patterns="${renderAuthReturnTargetPatterns()}" data-achievement-ids="${escapeHtml(JSON.stringify(ACHIEVEMENT_DEFINITIONS.map(value => value.id)))}">
     <main data-ui="app-shell" data-testid="join-shell" data-api-base-url="${escapeHtml(apiBaseUrl)}">
       <section data-ui="hero" data-layout="auth">
-        ${renderAccountActions()}
-        <h1>Join game</h1>
+        <div data-ui="site-header">${wordmark}${renderAccountActions()}</div>
+        <div data-ui="entry-banner"><h1>Join game</h1>${fixtureArt}</div>
         <section data-ui="setup-flow" id="setup-flow-root" data-testid="setup-flow-root" data-page="join" data-api-base-url="${escapeHtml(apiBaseUrl)}" data-join-code="${safeJoinCode}">
         ${renderActivityStatus("", false)}
         <p data-ui="status-note" data-state="error" id="setup-error" role="status" aria-live="polite" hidden></p>
