@@ -102,7 +102,7 @@ async function installFixture(page: Page, options: Options = {}) {
   function resultPayload() {
     const teams = snapshot(liveTeams);
     if (options.result === "tiebreak" || options.result === "two-draw") {
-      teams.forEach((team, index) => { team.conceded = index === 2 ? 3 : 1; team.scored = index === 0 || options.result === "two-draw" && index === 1 ? 3 : index === 1 ? 2 : 1; });
+      teams.forEach((team, index) => { team.conceded = index === 2 ? 3 : 1; team.scored = index === 1 || options.result === "two-draw" && index === 0 ? 3 : index === 0 ? 2 : 1; });
     }
     if (options.result === "draw") teams.forEach(team => { team.conceded = 1; team.scored = 2; });
     const ordered = [...teams].sort((a, b) => a.conceded - b.conceded || b.scored - a.scored);
@@ -153,6 +153,8 @@ async function installFixture(page: Page, options: Options = {}) {
       if (url.pathname === "/auth/callback") html = renderMagicLinkCallbackPage(origin);
       if (url.pathname === "/setup") html = renderSetupHomePage(origin);
       if (url.pathname === "/link-player") html = renderPlayerLinkPage(origin);
+      // The profile page has its own fixture. Only the navigation belongs to this flow.
+      if (url.pathname === "/player") html = "<!doctype html><title>Player</title>";
       if (html !== undefined) return route.fulfill({ contentType: "text/html", body: html });
     }
     const serialized = request.postData();
@@ -451,6 +453,8 @@ for (const colorScheme of ["light", "dark"] as const) {
       await openResults(page);
       await expect(page.getByRole("heading", { name: "Red win", exact: true })).toBeVisible();
       await expect(page.getByTestId("game-result-outcome")).toHaveText("Red win");
+      await expect(page.locator('[data-ui="final-score"] > header [data-kit="red"]')).toBeVisible();
+      await expect(page.locator('[data-team-id="red"][data-decisive="conceded"]')).toHaveCount(1);
       await expect(page.locator('[data-ui="result-team"]')).toHaveCount(3);
       expect(await page.locator('[data-ui="result-team"]').evaluateAll(elements => elements.map(element => element.getAttribute("data-team-id")))).toEqual(teamIds);
       await expect(page.locator('[data-ui="final-team-log"]')).toHaveCount(0);
@@ -664,7 +668,17 @@ for (const result of ["tiebreak", "two-draw", "draw", "zero"] as const) {
   test(`stored result ${result} is reported without inventing a new calculation`, async ({ page }) => {
     const fixture = await installFixture(page, { result });
     await openResults(page);
-    await expect(page.getByTestId("game-result-outcome")).toHaveText(result === "tiebreak" ? "Red win" : "Draw");
+    await expect(page.getByTestId("game-result-outcome")).toHaveText(result === "tiebreak" ? "Blue win" : "Draw");
+    const decisive = page.locator('[data-decisive]');
+    await expect(decisive).toHaveCount(result === "tiebreak" ? 1 : 0);
+    if (result === "tiebreak") {
+      await expect(decisive).toHaveAttribute("data-team-id", "blue");
+      await expect(decisive).toHaveAttribute("data-decisive", "scored");
+      await expect(decisive.locator("dd").last()).toHaveText("3");
+      const header = page.locator('[data-ui="final-score"] > header');
+      await expect(header.locator('[data-kit="blue"]')).toBeVisible();
+      await expect(header).toContainText("More scored after a tie on goals conceded");
+    }
     for (const team of fixture.game.result.teams) {
       const row = page.locator(`[data-ui="result-team"][data-team-id="${team.teamId}"]`);
       await expect(row.locator("dt")).toHaveText(["Conceded", "Scored"]);
@@ -786,9 +800,10 @@ test("confirmed join survives claim failure and retry only claims that player", 
   await confirm.click();
   await expect(page.locator("#player-link-status")).toContainText("Linking could not be confirmed.");
   await expect(confirm).toBeEnabled();
+  await expectNoFiller(page);
   await confirm.focus();
   await page.keyboard.press("Enter");
-  await expect(page.locator("#player-link-status")).toHaveText(`Player linked to ${recipient}.`);
+  await expect(page).toHaveURL(`${origin}/player?leagueId=${leagueId}&playerId=fictional-joined-player-1`);
   expect(fixture.writes("join")).toHaveLength(1);
   expect(fixture.writes("claim")).toHaveLength(2);
   expect(fixture.writes("claim")[1].path).toBe(fixture.writes("claim")[0].path);
@@ -797,7 +812,6 @@ test("confirmed join survives claim failure and retry only claims that player", 
   expect(fixture.writes("claim")[0].privateBodyFingerprint).toMatch(/^[a-f0-9]{64}$/);
   expect(fixture.writes("claim")[1].privateBodyFingerprint).toBe(fixture.writes("claim")[0].privateBodyFingerprint);
   expect(fixture.writes("claim").every(request => request.body === null && request.serialized === null)).toBe(true);
-  await expectNoFiller(page);
   expectClean(fixture);
 });
 
@@ -879,7 +893,7 @@ test("anonymous proof survives same-tab sign-in and still requires named account
   const confirm = page.locator("#player-link-confirm");
   await confirm.focus();
   await page.keyboard.press("Enter");
-  await expect(page.locator("#player-link-status")).toHaveText(`Player linked to ${recipient}.`);
+  await expect(page).toHaveURL(`${origin}/player?leagueId=${leagueId}&playerId=fictional-joined-player-1`);
   expect(fixture.writes("join")).toHaveLength(1);
   expect(fixture.writes("claim")).toHaveLength(1);
   expectClean(fixture);

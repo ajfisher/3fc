@@ -4341,7 +4341,7 @@
         const checked = !disabled && team.teamId === selectedValue;
         return `<label data-ui="goal-team-choice"${teamSwatchStyle(team)}>
           <input type="radio" name="${escapeHtml(group.id)}" value="${escapeHtml(team.teamId)}"${checked ? " checked" : ""}${disabled ? " disabled" : ""} />
-          <span data-ui="team-swatch" aria-hidden="true"></span><span>${escapeHtml(team.name)}</span>
+          ${window.ThreeFcPlayers.teamShirt(team.teamId)}<span>${escapeHtml(team.name)}</span>
         </label>`;
       }).join("");
     }
@@ -4510,7 +4510,10 @@
       const ranked = [...teams].sort((left, right) => left.conceded - right.conceded || right.scored - left.scored);
       const leaders = ranked.filter((team) => team.conceded === ranked[0].conceded && team.scored === ranked[0].scored);
       if (result.outcome === "draw") return result.winnerTeamId === null && leaders.length > 1 ? { kind: "draw", text: "Draw" } : null;
-      return leaders.length === 1 && leaders[0].teamId === result.winnerTeamId ? { kind: "win", text: `${leaders[0].name} win` } : null;
+      if (leaders.length !== 1 || leaders[0].teamId !== result.winnerTeamId) return null;
+      const winner = leaders[0];
+      return { kind: "win", text: `${winner.name} win`, winner,
+        decisive: winner.conceded === ranked[1].conceded ? "scored" : "conceded" };
     }
 
     function patchReadOnlyMarkup(surface, markup) {
@@ -4625,10 +4628,16 @@
       const goalLogsLoaded = goalTimelineLoaded;
       gameResultSummaryElement.hidden = false;
       updateResultMarkup(`<section data-ui="result-board"${outcome ? ` data-outcome="${outcome.kind}"` : ' data-state="unavailable"'}>
-        ${outcome ? `<h2 data-testid="game-result-outcome">${escapeHtml(outcome.text)}</h2>` : '<h2 data-testid="result-unavailable">Result unavailable</h2><p data-ui="empty-note">The match result could not be loaded. Reload to try again.</p>'}
-        ${teams.length > 0 ? `<div data-ui="result-team-list" data-testid="game-result-teams">
-          ${renderTeamTotals(teams, "result-team")}
-        </div>` : ""}
+        <div data-ui="final-score">
+          ${outcome ? `<header>
+            <div><h2 data-testid="game-result-outcome">${escapeHtml(outcome.text)}</h2>
+            ${outcome.winner ? `<p>${outcome.decisive === "scored" ? "More scored after a tie on goals conceded" : "Fewest conceded"}</p>` : ""}</div>
+            ${outcome.winner ? `<span${teamSwatchStyle(outcome.winner)}>${window.ThreeFcPlayers.teamShirt(outcome.winner.teamId)}</span>` : ""}
+          </header>` : '<h2 data-testid="result-unavailable">Result unavailable</h2><p data-ui="empty-note">The match result could not be loaded. Reload to try again.</p>'}
+          ${teams.length > 0 ? `<div data-ui="result-team-list" data-testid="game-result-teams">
+            ${renderTeamTotals(teams, "result-team", outcome)}
+          </div>` : ""}
+        </div>
         ${goalLogsLoaded ? `${renderFinalAggregateStats()}${renderFinalFullGoalLog()}` : renderFinalGoalSummariesUnavailable()}
       </section>`);
       syncGameModeState();
@@ -4679,10 +4688,11 @@
       selectElement.disabled = options.length === 0 && !preservesMissingSelection;
     }
 
-    function renderTeamTotal(team, context) {
-      return `<article data-ui="${context}" data-team-id="${escapeHtml(team.teamId)}"${teamSwatchStyle(team)}>
+    function renderTeamTotal(team, context, outcome) {
+      const highlight = outcome?.winner === team ? ` data-decisive="${outcome.decisive}"` : "";
+      return `<article data-ui="${context}"${highlight} data-team-id="${escapeHtml(team.teamId)}"${teamSwatchStyle(team)}>
         <header>
-          <span data-ui="team-swatch" aria-hidden="true"></span>
+          <span data-ui="team-swatch" aria-hidden="true">${window.ThreeFcPlayers.teamShirt(team.teamId)}</span>
           <strong>${escapeHtml(team.name)}</strong>
         </header>
         <dl>
@@ -4718,9 +4728,9 @@
       liveScoreboardElement.innerHTML = renderTeamTotals(teams, "score-team") + notice;
     }
 
-    function renderTeamTotals(teams, context) {
+    function renderTeamTotals(teams, context, outcome) {
       return '<div data-ui="score-axis" aria-hidden="true"><span>Conceded</span><span>Scored</span></div>'
-        + teams.map(team => renderTeamTotal(team, context)).join("");
+        + teams.map(team => renderTeamTotal(team, context, outcome)).join("");
     }
 
     function selectedAssistPlayerIds() {
