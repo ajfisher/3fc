@@ -5755,7 +5755,7 @@
         active ? "true" : "false"
       }" data-state="${
         active ? "active" : "idle"
-      }"${teamSwatchStyle(team)}${disabled}><span data-ui="team-chip-visual"><span>${escapeHtml(
+      }"${teamSwatchStyle(team)}${disabled}><span data-ui="team-chip-visual">${window.ThreeFcPlayers.teamShirt(team.teamId)}<span>${escapeHtml(
         team.name,
       )}</span>${active ? renderClientIcon("circle-check") : ""}</span></button>`;
     }
@@ -6095,7 +6095,7 @@
         for (const player of players) allocation.add(player.playerId);
         players = [...allocation].map(id => assignmentByPlayerId(id) ? playerById(id) : candidates.get(id)).filter(Boolean);
         document.getElementById("team-counts").innerHTML = rosterTeams.map(team =>
-          `<span${teamSwatchStyle(team)}><span data-ui="team-swatch"></span>${escapeHtml(team.name)} <b>${rosterAssignments.filter(a => a.teamId === team.teamId).length}</b></span>`).join("");
+          `<span${teamSwatchStyle(team)}>${window.ThreeFcPlayers.teamShirt(team.teamId)}${escapeHtml(team.name)} <b>${rosterAssignments.filter(a => a.teamId === team.teamId).length}</b></span>`).join("");
       }
       const limitedNote = rosterUnassignedPlayers === null && rosterDataLoaded
         ? '<p data-ui="empty-note">The full Unassigned list is unavailable. Retry loading players to check the latest list.</p>' : "";
@@ -6151,7 +6151,7 @@
 
           return `<article data-ui="roster-team" data-team-id="${escapeHtml(team.teamId)}"${teamSwatchStyle(team)}>
             <header>
-              <span data-ui="team-swatch"></span>
+              ${window.ThreeFcPlayers.teamShirt(team.teamId)}
               <h4>${escapeHtml(team.name)}</h4>
               <span data-ui="roster-count">${allAssignments.length}</span>
             </header>

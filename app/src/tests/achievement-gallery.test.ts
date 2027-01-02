@@ -6,7 +6,7 @@ import { achievementNotes, achievementProgressLabel, mountAchievementGallery, pa
 import { createPlayerClient, parseAchievementCatalogue, PlayerClientError, type PlayerClient } from '../ui/player-client.js';
 import { catalogueResponse, personal, unlock } from './achievement-gallery-fixtures.js';
 import { performance } from './player-profile-fixtures.js';
-const html = `<body><main id="achievement-gallery"><p id="achievements-status"></p><button id="achievements-retry" hidden>Retry</button><a id="achievements-signin" hidden>Sign in</a><div id="achievements-access"></div><section id="achievements-content" hidden><h1 id="achievements-player"></h1><p id="achievements-context"></p><div id="achievements-personal-controls"><fieldset id="achievements-scope"><input type="radio" name="scope" value="season" checked><input type="radio" name="scope" value="career"></fieldset><div id="achievements-season-field"><select id="achievements-season"></select></div></div><input id="achievement-search"><select id="achievement-rarity"><option>All</option><option>Common</option><option>Rare</option><option>Legendary</option><option>Epic</option></select><div id="achievement-earned-field"><select id="achievement-earned"><option value="all">All</option><option value="earned">Earned</option><option value="to-unlock">To unlock</option></select></div><button id="achievement-reset">Reset</button><p id="achievement-count"></p><div id="achievement-grid"></div><p id="achievement-empty" hidden>No matches</p></section><dialog id="achievement-detail"><button id="achievement-detail-close">Close</button><div id="achievement-detail-art"></div><h2 id="achievement-detail-title"></h2><p id="achievement-detail-rarity"></p><p id="achievement-detail-rule"></p><ul id="achievement-detail-conditions"></ul><div id="achievement-detail-progression"></div><section id="achievement-detail-personal"><p id="achievement-detail-progress"></p><ol id="achievement-detail-unlocks"></ol><button id="achievement-detail-more">More</button><p id="achievement-detail-status"></p></section></dialog></main></body>`;
+const html = `<body><main id="achievement-gallery"><p id="achievements-status"></p><button id="achievements-retry" hidden>Retry</button><a id="achievements-signin" hidden>Sign in</a><div id="achievements-access"></div><section id="achievements-content" hidden><div id="achievement-latest"></div><h1 id="achievements-player"></h1><p id="achievements-context"></p><div id="achievements-personal-controls"><fieldset id="achievements-scope"><input type="radio" name="scope" value="season" checked><input type="radio" name="scope" value="career"></fieldset><div id="achievements-season-field"><select id="achievements-season"></select></div></div><input id="achievement-search"><select id="achievement-rarity"><option>All</option><option>Common</option><option>Rare</option><option>Legendary</option><option>Epic</option></select><div id="achievement-earned-field"><select id="achievement-earned"><option value="all">All</option><option value="earned">Earned</option><option value="to-unlock">To unlock</option></select></div><button id="achievement-reset">Reset</button><p id="achievement-count"></p><div id="achievement-grid"></div><p id="achievement-empty" hidden>No matches</p></section><dialog id="achievement-detail"><button id="achievement-detail-close">Close</button><div id="achievement-detail-art"></div><h2 id="achievement-detail-title"></h2><p id="achievement-detail-rarity"></p><p id="achievement-detail-rule"></p><ul id="achievement-detail-conditions"></ul><div id="achievement-detail-progression"></div><section id="achievement-detail-personal"><p id="achievement-detail-progress"></p><ol id="achievement-detail-unlocks"></ol><button id="achievement-detail-more">More</button><p id="achievement-detail-status"></p></section></dialog></main></body>`;
 function fixture(overrides: Partial<PlayerClient> = {}, query = '?leagueId=league&playerId=player%2Froot') {
   const dom = new JSDOM(html, { url: `https://3fc.football/achievements${query}` }), doc = dom.window.document;
   const dialog = doc.getElementById('achievement-detail') as HTMLDialogElement;
@@ -63,6 +63,23 @@ test('personal gallery honors supplied season, earned filters and dialog focus w
   } finally { f.close(); }
 });
 
+test('latest award stays within the chosen season and clears on sign-out', async () => {
+  const f = fixture({ achievements: async (_context, scope) => {
+    const data = personal(scope, { goal: 1, assist: 1 });
+    data.progress!.find(p => p.achievementId === 'goal')!.highest!.earnedAt = '2026-05-01T09:00:00Z';
+    data.progress!.find(p => p.achievementId === 'assist')!.highest!.earnedAt = '2026-05-08T09:00:00Z';
+    data.latestUnlocks = [{ ...unlock('goal', 1, { scope: 'career', seasonId: null }), earnedAt: '2026-06-01T09:00:00Z' }];
+    return data;
+  } });
+  try {
+    await f.mounted.ready;
+    const hero = f.get('achievement-latest');
+    assert.equal(hero.querySelector('strong')?.textContent, 'Assist');
+    f.dom.window.dispatchEvent(new f.dom.window.Event('threefc:player-proof-invalidated'));
+    assert.equal(hero.childElementCount, 0);
+  } finally { f.close(); }
+});
+
 test('unknown personal progress remains unavailable and partial progress is a confirmed lower bound', async () => {
   const f = fixture({ achievements: async (_context, scope) => ({ ...personal(scope), progress: null, honours: null, firstUnlocks: null, latestUnlocks: null }) });
   try {
@@ -70,7 +87,7 @@ test('unknown personal progress remains unavailable and partial progress is a co
     change(f, 'achievement-earned', 'to-unlock'); assert.equal(f.root.querySelectorAll('[data-badge]').length, 0); assert.match(f.get('achievement-count').textContent!, /Unconfirmed achievements remain in All/); change(f, 'achievement-earned', 'all'); f.get<HTMLButtonElement>('achievement-open-goal').click(); assert.match(f.get('achievement-detail-progress').textContent!, /unavailable/);
   } finally { f.close(); }
   const g = fixture({ achievements: async (_context, scope) => { const result = personal(scope); result.progress![0].assessability = 'partial'; return result; } });
-  try { await g.mounted.ready; assert.match(g.get('achievement-grid').textContent!, /Progress: at least 1 \//); assert.match(g.get('achievements-status').textContent!, /cannot be fully assessed/); } finally { g.close(); }
+  try { await g.mounted.ready; assert.equal(g.get('achievement-latest').childElementCount, 0); assert.match(g.get('achievement-grid').textContent!, /Progress: at least 1 \//); assert.match(g.get('achievements-status').textContent!, /cannot be fully assessed/); } finally { g.close(); }
   const h = fixture({ achievements: async (_context, scope) => { const result = personal(scope, {}); result.progress![0].assessability = 'partial'; return result; } });
   try { await h.mounted.ready; change(h, 'achievement-earned', 'to-unlock'); assert.equal(h.root.querySelectorAll('[data-badge]').length, 22); assert.equal(h.root.querySelector('[data-badge=goal]'), null); } finally { h.close(); }
 
@@ -102,6 +119,7 @@ test('auth revocation clears detail and late personal responses, and invalid gal
   const f = fixture({ achievements: async () => { started = true; return new Promise(resolve => { finish = resolve; }); } });
   try {
     await settle(() => started); f.dom.window.dispatchEvent(new f.dom.window.Event('threefc:player-proof-invalidated')); finish(personal()); await f.mounted.ready;
+    assert.equal(f.get('achievement-latest').childElementCount, 0);
     assert.equal(f.get('achievement-grid').children.length, 0); assert.equal(f.get('achievements-player').textContent, ''); assert.equal(f.get('achievements-signin').hidden, false);
   } finally { f.close(); }
   for (const query of ['?playerId=p', '?scope=career', '?leagueId=l&playerId=p&scope=career&seasonId=s', '?achievementId=unknown', '?achievementId=goal&achievementId=played', '?email=private'])

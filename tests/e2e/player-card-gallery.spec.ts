@@ -38,6 +38,12 @@ for (const width of [320, 390, 430, 1280]) for (const colorScheme of ['light', '
     await page.goto('/achievements?leagueId=league-one&playerId=player-one&seasonId=winter');
     await expect(page.locator('#achievement-earned')).toHaveValue('earned');
     await expect(page.locator('#achievement-grid > *')).toHaveCount(6);
+    const latest = page.locator('#achievement-latest button');
+    await expect(latest).toContainText('Latest achievement');
+    await latest.click();
+    await expect(page.locator('#achievement-detail')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(latest).toBeFocused();
     await page.locator('#achievement-earned').selectOption('all');
     await expect(page.locator('body')).not.toContainText('private@example.invalid');
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);

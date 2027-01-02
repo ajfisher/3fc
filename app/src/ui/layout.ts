@@ -1,6 +1,6 @@
 import { ACHIEVEMENT_DEFINITIONS, APP_RETURN_TARGET_PATTERN_SOURCES } from "@3fc/contracts";
 
-import { fixtureArt, wordmark } from "./matchday-art.js";
+import { fixtureArt, wordmark, teamShirt } from "./matchday-art.js";
 import {
   renderActionMenu,
   renderButton,
@@ -727,9 +727,9 @@ export function renderComponentShowcasePage(apiBaseUrl: string): string {
     <fieldset data-ui="field">
       <legend>Example team</legend>
       <div data-ui="button-row" data-testid="fixture-team-choices">
-        <label data-ui="team-chip" style="--team-color: #d43d3d"><input type="radio" name="fixture-team" value="red" checked /><span data-ui="team-chip-visual"><span>Red</span></span></label>
-        <label data-ui="team-chip" style="--team-color: #377cd6"><input type="radio" name="fixture-team" value="blue" /><span data-ui="team-chip-visual"><span>Blue</span></span></label>
-        <label data-ui="team-chip" style="--team-color: #d6ad22"><input type="radio" name="fixture-team" value="yellow" disabled /><span data-ui="team-chip-visual"><span>Yellow</span></span></label>
+        <label data-ui="team-chip" style="--team-color: #d43d3d"><input type="radio" name="fixture-team" value="red" checked /><span data-ui="team-chip-visual">${teamShirt("red")}<span>Red</span></span></label>
+        <label data-ui="team-chip" style="--team-color: #377cd6"><input type="radio" name="fixture-team" value="blue" /><span data-ui="team-chip-visual">${teamShirt("blue")}<span>Blue</span></span></label>
+        <label data-ui="team-chip" style="--team-color: #d6ad22"><input type="radio" name="fixture-team" value="yellow" disabled /><span data-ui="team-chip-visual">${teamShirt("yellow")}<span>Yellow</span></span></label>
       </div>
     </fieldset>
     `,
@@ -1597,8 +1597,8 @@ export function renderAchievementGalleryPage(apiBaseUrl: string): string {
       <a id="achievements-signin" data-ui="button" data-variant="primary" href="/sign-in" hidden>Sign in to explore achievements</a>
       <div id="achievements-access"></div>
       <section id="achievements-content" hidden>
-        <header><div><p id="achievements-context"></p><h1 id="achievements-player">Achievement collection</h1>
-          <p>Every match has a story. Make your mark.</p></div></header>
+        <header><div><p id="achievements-context"></p><h1 id="achievements-player">Achievement collection</h1></div></header>
+        <div id="achievement-latest"></div>
         <div id="achievements-personal-controls" data-ui="period-controls">
           <fieldset id="achievements-scope"><legend class="sr-only">Achievement scope</legend>
             <label><input type="radio" name="achievement-scope" value="season" checked /><span>Season</span></label>

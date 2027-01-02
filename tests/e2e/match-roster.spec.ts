@@ -4,6 +4,34 @@ import { resolve } from "node:path";
 import { renderGamePage } from "../../app/dist/ui/layout.js";
 import { expectActionSurfaceFits } from "./action-menu-helpers.js";
 
+test("organiser can reach both invitation methods from Teams and dismiss without issuing a proof", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  const fixture = await installMatchFixture(page);
+  const reads: string[] = [];
+  await page.route("**/v1/player-proofs/**", async route => {
+    reads.push(route.request().method());
+    await route.fulfill({ json: { invitation: null } });
+  });
+  await page.goto(origin + gamePath + "#teams");
+  const row = page.locator('[data-ui="roster-member"]').filter({ has: page.locator('[data-action="invite-player-profile"]') }).first();
+  const menu = row.locator('[data-action="toggle-action-menu"]');
+  await menu.click();
+  await row.getByRole("button", { name: "Invite to link profile" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("textbox", { name: "Player’s email address" })).toBeEditable();
+  for (const name of ["Send invitation", "Copy link", "Show QR code", "Link to my account"]) {
+    const button = dialog.getByRole("button", { name, exact: true });
+    await expect(button).toBeVisible();
+    await expect(button).toBeEnabled();
+  }
+  expect(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(menu).toBeFocused();
+  expect(reads).toEqual(["GET"]);
+  expect(fixture.unexpected).toEqual([]);
+});
+
 // Built production renderer/controller/styles, with all transport intercepted.
 // These fictional accounts and rosters never contact QA, send email or use AWS.
 // Build the app first, then run with THREEFC_SKIP_WEB_SERVER=1 --workers=1.
@@ -302,7 +330,12 @@ for (const colorScheme of ["light", "dark"] as const) {
       await expect(displayedPlayers(page)).toHaveCount(17);
       const identities = await displayedPlayers(page).evaluateAll(elements => elements.map(element => element.getAttribute("data-player-id")));
       expect(new Set(identities).size).toBe(17);
-      for (const teamId of teamIds) await expect(page.locator(`[data-ui="roster-team"][data-team-id="${teamId}"] [data-ui="roster-member"]`)).toHaveCount(5);
+      for (const teamId of teamIds) {
+        const team = page.locator(`[data-ui="roster-team"][data-team-id="${teamId}"]`);
+        await expect(team.locator('[data-ui="roster-member"]')).toHaveCount(5);
+        await expect(team.locator(`header [data-kit="${teamId}"]`)).toBeVisible();
+        await expect(team.locator('[data-ui="player-initial"][data-tone]')).toHaveCount(5);
+      }
       await expect(page.locator('[data-ui="roster-member"] strong').filter({ hasText: /^Sam$/ })).toHaveCount(2);
       expect(await page.locator("body").innerHTML()).not.toContain("private-fixture-user-");
       await expect(page.locator("#player-create-region")).toBeHidden();

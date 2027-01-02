@@ -74,6 +74,7 @@ export function mountAchievementGallery(root: HTMLElement, client: PlayerClient)
   }
   function clear() {
     abort.abort(); generation++; loaded = false; performance = null; achievements = null; awards = []; awardsCursor = null; awardsStarted = false; awardsComplete = false; awardsBusy = false;
+    get('achievement-latest').replaceChildren();
     closeDetail(false); grid.replaceChildren(); content.hidden = true; access.replaceChildren(); get('achievements-player').textContent = ''; get('achievements-context').textContent = '';
     for (const id of ['achievement-detail-progress', 'achievement-detail-status']) get(id).textContent = '';
   }
@@ -110,7 +111,25 @@ export function mountAchievementGallery(root: HTMLElement, client: PlayerClient)
     const uncertain = context && (!personalAvailable() || achievements!.freshness.status !== 'ready' || achievements!.freshness.coverage !== 'complete' || achievements!.progress!.some(p => p.assessability === 'partial'));
     count.textContent = `${shown.length} ${shown.length === 1 ? 'achievement' : 'achievements'}${earned.value === 'to-unlock' && uncertain ? ' · Unconfirmed achievements remain in All' : ''}`; empty.hidden = shown.length > 0;
   }
+  function renderLatest() {
+    if (!achievements?.progress || achievements.freshness.status !== 'ready' ||
+        achievements.freshness.coverage !== 'complete' || achievements.progress.some(p => p.assessability !== 'complete')) return;
+    // The progress projection is scoped to this period. latestUnlocks may span periods.
+    const latest = achievements.progress.reduce<AchievementUnlock | null>((best, { highest }) =>
+      highest && (!best || Date.parse(highest.earnedAt) > Date.parse(best.earnedAt)) ? highest : best, null);
+    if (!latest) return;
+    const button = node('button') as HTMLButtonElement;
+    button.type = 'button';
+    button.innerHTML = renderBadge(latest.achievementId, latest.ordinal);
+    const copy = node('span');
+    copy.append(node('small', 'Latest achievement'), node('strong', definitions.get(latest.achievementId)!.name),
+      node('time', new Date(latest.earnedAt).toLocaleDateString('en-AU', { dateStyle: 'medium' })));
+    button.append(copy);
+    button.addEventListener('click', () => openDetail(latest.achievementId, button));
+    get('achievement-latest').replaceChildren(button);
+  }
   function renderHeader() {
+    renderLatest();
     get('achievements-player').textContent = performance?.player.displayName ?? 'Achievement collection';
     get('achievements-context').textContent = performance ? `${performance.league.name} · ${career ? 'League career' : performance.seasons.find(s => s.seasonId === selectedSeason)?.name ?? 'Season'}` : 'Explore all 23 achievements and how to unlock them.';
     get('achievements-personal-controls').hidden = !context; get('achievement-earned-field').hidden = !context; get('achievements-season-field').hidden = !context || career;

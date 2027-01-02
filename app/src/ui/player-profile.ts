@@ -1,6 +1,6 @@
 import type { PlayerAppearance, PlayerPerformance, ProjectionFreshness } from '@3fc/contracts';
 import { bindPlayerAccount, PlayerClientError, playerHref, type MyPlayerProfilesPage, type PlayerClient, type PlayerContext } from './player-client.js';
-import { playerInitial } from './player-presentation.js';
+import { playerInitial, playerTone } from './player-presentation.js';
 import { mountClubCard } from './club-card.js';
 
 type Period = 'last' | 'season' | 'career';
@@ -36,7 +36,7 @@ export function mountPlayerProfile(root: HTMLElement, client: PlayerClient) {
   function clear() {
     controller.abort(); generation++; card?.invalidate(); portraitDataUrl = null; performance = null;
     if (cardTrigger) cardTrigger.hidden = true; if (gallery) gallery.hidden = true; cursor = null; matches = []; historyFreshness = null; content.hidden = true;
-    name.textContent = ''; avatar.replaceChildren(); stats.replaceChildren(); latest.replaceChildren(); log.replaceChildren(); access.replaceChildren(); edit.hidden = true; more.hidden = true;
+    name.textContent = ''; avatar.replaceChildren(); delete avatar.dataset.tone; stats.replaceChildren(); latest.replaceChildren(); log.replaceChildren(); access.replaceChildren(); edit.hidden = true; more.hidden = true;
   }
   function retire(message = 'Your sign-in changed. Reload this page before continuing.') { clear(); locked = true; retry.hidden = true; if (signIn) signIn.hidden = false; say(message, true); }
   async function verify(id: number) {
@@ -83,6 +83,7 @@ export function mountPlayerProfile(root: HTMLElement, client: PlayerClient) {
     performance.seasons.forEach(value => { const option = node('option', value.name) as HTMLOptionElement; option.value = value.seasonId; season.append(option); });
     const seasonField = season.closest<HTMLElement>('[data-ui="field"]'); if (seasonField) seasonField.hidden = period !== 'season';
     season.value = selectedSeason ?? ''; season.disabled = !performance.seasons.length || busy;
+    avatar.dataset.tone = playerTone(performance.player.displayName);
     avatar.replaceChildren(node('span', playerInitial(performance.player.displayName)));
     const values: Array<[string, string | number]> = [];
     if (period === 'last' && performance.latest) {
