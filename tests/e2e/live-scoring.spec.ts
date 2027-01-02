@@ -236,7 +236,7 @@ async function normalDraft(page: Page, fixture: Awaited<ReturnType<typeof instal
   await page.locator("#open-goal").click();
   await teamRadio(page, "scoring", "red").locator("..").click();
   await teamRadio(page, "conceding", "blue").locator("..").click();
-  await page.locator(`#scorer-choices [data-player-id="${fixture.players[0].playerId}"]`).click();
+  await page.locator(`#scorer-choices [data-player-id="${fixture.players[0].playerId}"]`).click({ timeout: 5000 });
   await expect(page.getByTestId("add-goal")).toBeEnabled();
 }
 

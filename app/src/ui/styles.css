@@ -1043,19 +1043,34 @@ h1, h2, h3 {
   min-width: 0;
 }
 
-[data-ui="run-match-summary"] {
+:is([data-ui="run-match-summary"], [data-ui="final-score"]) {
+  --ink-strong: var(--chalk);
+  --ink-soft: #e1d8f6;
+  --line: #665389;
+  --accent: var(--mint);
+  --accent-hover: #bafbe2;
+  --accent-strong: var(--chalk);
+  --accent-soft: var(--column);
+  --on-accent: var(--night);
+  --focus: var(--mint);
+  background: var(--night);
+  border-radius: var(--radius-lg);
+  color: var(--chalk);
+  padding: .6rem;
+  min-width: 0;
   container-type: inline-size;
+  @media (forced-colors: active) { border: 1px solid CanvasText; }
+}
+
+[data-ui="run-match-summary"] {
   position: sticky;
   align-self: start;
   top: var(--nav-height);
   z-index: 3;
   display: grid;
   gap: .4rem;
-  min-width: 0;
-  padding: .5rem;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-lg);
+  [data-variant="secondary"]:hover { background: #574580; }
+  #timer-display-value, #timer-phase-label { color: var(--mint); }
 }
 
 [data-ui="run-recovery"],
@@ -1164,14 +1179,21 @@ h1, h2, h3 {
   --team-color: var(--team-neutral);
   min-width: 0;
   text-align: center;
+  background: var(--column);
+  border-radius: var(--radius-control);
+
   header {
-    display: grid;
-    grid-template-columns: auto minmax(0, auto);
-    justify-content: center;
+    display: flex;
+    flex-direction: column;
     align-items: center;
-    gap: .15rem;
+    justify-content: center;
+    padding-top: .25rem;
+    line-height: 1.2;
+    gap: .1rem;
   }
-  header strong { font-size: .8125rem; overflow-wrap: anywhere; }
+  header strong { font-size: .8125rem; max-width: 100%; overflow-wrap: anywhere; }
+  [data-ui="team-swatch"] { display: flex; }
+  [data-ui="shirt"] { width: 1.8rem; height: 1.7rem; }
   dl, dl > div { display: contents; }
   dt {
     color: var(--ink-soft);
@@ -1182,29 +1204,36 @@ h1, h2, h3 {
     overflow: hidden;
     clip-path: inset(50%);
   }
-  dd { margin: 0; font-size: 1.125rem; font-weight: 750; }
-  dl > div:first-child dd { font-size: 1.85rem; font-weight: 850; line-height: 1.15; }
-
-  [data-ui="team-swatch"] {
-    width: 0.75rem;
-    height: 0.75rem;
-    border-radius: 999px;
-    background: var(--team-color);
-    box-shadow: inset 0 0 0 1px var(--control-line);
+  dd {
+    margin: 0;
+    font: 700 1.16rem/1.2 var(--font-number);
+    letter-spacing: -.03em;
+    justify-self: center;
+  }
+  dl > div:first-child dd { font-size: clamp(2rem, 10cqi, 2.75rem); font-weight: 800; }
+  &[data-decisive="conceded"] dl > div:first-child dd { color: var(--mint); }
+  &[data-decisive="scored"] dl > div:last-child dd {
+    background: var(--mint);
+    color: var(--night);
+    border-radius: .45rem;
+    min-width: 2rem;
+  }
+  @media (forced-colors: active) {
+    &[data-decisive] { outline: 2px solid Highlight; }
   }
 }
 
 :is([data-ui="live-scoreboard"], [data-ui="result-team-list"]) {
   display: grid;
   grid-template-columns: auto repeat(3, minmax(0, 1fr));
-  gap: .2rem;
+  gap: .18rem .35rem;
   > [data-ui="empty-note"] { grid-column: 1 / -1; }
   font-variant-numeric: tabular-nums;
   [data-ui="score-axis"], article {
     grid-row: span 3;
     display: grid;
     grid-template-rows: subgrid;
-    gap: .15rem;
+    padding-bottom: .35rem;
     align-items: center;
   }
   [data-ui="score-axis"] {
@@ -1216,12 +1245,20 @@ h1, h2, h3 {
   p { margin: 0; font-weight: 700; }
 }
 #score-feedback, #scores-stale { margin: 0; font-size: .875rem; }
-[data-page="game"][data-compact-score] {
+/* A browser anchoring to a scorer can push the tabs back past the
+   collapse point and trigger an expand/collapse loop on every frame. */
+#game-mode-run { overflow-anchor: none; }
+
+[data-page="game"][data-compact-score]:not([data-short-score]) {
   [data-ui="game-mode-nav"] { padding-block: 1px; }
   [data-ui="game-mode-tab"] { min-height: 44px; padding-block: .25rem; }
   [data-ui="run-match-summary"] { padding-block: .25rem; gap: .25rem; }
   [data-ui="live-scoreboard"] {
     row-gap: 0;
+    article, [data-ui="score-axis"] { padding-bottom: .15rem; }
+    header { flex-direction: row; padding-top: .15rem; }
+    [data-ui="shirt"] { width: .95rem; height: .95rem; }
+    header strong { font-size: .75rem; }
     dl > div:first-child dd { font-size: 1.5rem; }
     dl > div:last-child dd { font-size: 1rem; line-height: 1.2; }
   }
@@ -1239,21 +1276,17 @@ h1, h2, h3 {
   [data-ui="run-match-summary"], #goal-form [data-ui="goal-footer"] { position: static; }
   [data-page="game"] #game-mode-run [data-ui="run-console"] :is(label, input, button, a) { scroll-margin-block: .5rem; }
 }
+/* Keep complete labels at high zoom when three columns no longer fit. */
 @container (max-width: 16rem) {
   :is([data-ui="live-scoreboard"], [data-ui="result-team-list"]) {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: minmax(0, 1fr);
+    article { padding-block: .35rem; }
     [data-ui="score-axis"] { display: none; }
     dt { position: static; width: auto; height: auto; clip-path: none; overflow-wrap: anywhere; }
     dl > div { display: grid; }
-    header { display: flex; flex-direction: column; }
   }
 }
 
-/* Enlarged type/zoom may leave less room than three readable labelled totals. */
-@container (max-width: 15rem) {
-  [data-ui="result-team-list"] { grid-template-columns: minmax(0, 1fr); }
-  [data-ui="result-team"] { padding-block: .5rem; }
-}
 
 [data-ui="run-primary-scoring"] {
   display: grid;
@@ -1366,14 +1399,9 @@ h1, h2, h3 {
     white-space: nowrap;
     border: 0;
   }
-  [data-ui="team-swatch"] {
-    flex: 0 0 0.375rem;
-    width: 0.375rem;
-    height: 0.375rem;
-    border-radius: 50%;
-    background: var(--team-color);
-    border: 1px solid var(--control-line);
-  }
+  justify-content: center;
+  font-weight: 700;
+  [data-ui="shirt"] { width: 1.2rem; height: 1.2rem; }
   span { min-width: 0; overflow-wrap: break-word; }
   &:has(input:checked) {
     background: var(--accent-soft);
@@ -1384,7 +1412,12 @@ h1, h2, h3 {
     padding: calc(0.5rem - 2px) calc(0.25rem - 2px);
   }
   &:has(input:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }
-  &:has(input:disabled) { color: var(--ink-soft); cursor: default; }
+  &:has(input:disabled) {
+    color: var(--ink-soft);
+    border-style: dashed;
+    cursor: default;
+    [data-ui="shirt"] { opacity: .45; }
+  }
 }
 
 [data-ui="run-secondary-scoring"],
@@ -1465,7 +1498,6 @@ h1, h2, h3 {
   input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
 }
 [data-ui="goal-kind"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-[data-ui="goal-team-choice"] { justify-content: center; }
 #goal-timeline:has(+ [aria-expanded="false"]) > li:nth-child(n+4) { display: none; }
 #game-mode-final a, #goal-timeline a {
   display: inline-flex;
@@ -1549,19 +1581,24 @@ h1, h2, h3 {
   grid-template-columns: minmax(0, 1fr);
   gap: 1rem;
   min-width: 0;
+}
 
-  > h2 {
-    margin: 0;
-    font-family: var(--font-display);
-    font-size: 1.75rem;
-    line-height: 1.2;
+[data-ui="final-score"] {
+  h2 { margin: 0; font-size: clamp(1.65rem, 7cqi, 2.3rem); }
+  > header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: .5rem;
+    margin-bottom: .65rem;
+    border-bottom: 1px solid var(--line);
+    padding: .25rem .3rem .65rem;
+
+    p { margin: .25rem 0 0; font-size: .9rem; color: var(--ink-soft); }
+    [data-ui="shirt"] { width: 3.25rem; height: 3.25rem; transform: rotate(8deg); }
   }
 }
-
-[data-ui="result-team-list"] {
-  padding-block: 1rem;
-  border-block: 1px solid var(--line);
-}
+[data-testid="panel-game-final"] { padding: 0; border: 0; background: transparent; }
 
 
 /* Enlarged text can leave less room than a phone viewport suggests. Preserve
@@ -2655,6 +2692,7 @@ h1, h2, h3 {
     z-index: 4;
   }
   [data-ui="game-mode-tab"] { padding-inline: .3rem; }
+  #setup-error { scroll-margin-block: 1rem; }
   :is(button, input, select, summary, a, [data-ui="contribution-scroll"]) { scroll-margin-block-start: calc(var(--nav-height) + .5rem); }
   &:has(#game-mode-players:not([hidden]) #assignment-bar:not([hidden])) {
     #setup-status { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
