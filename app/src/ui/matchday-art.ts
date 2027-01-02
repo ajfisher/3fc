@@ -38,7 +38,7 @@ export function teamShirt(teamId: string): string {
     <path fill="var(--shadow-kit)" d="M23 4Q32 10 41 4 32 18 23 4Z"/>
     <g transform="translate(37 17)">
     <circle r="4.3" fill="var(--trim)"/>
-    <path d="M0-4V0L3.7 2M0 0-3.7 2" fill="none" stroke="var(--dye)" stroke-width="1.2"/></g></svg>`;
+    <path d="M0-4V0L3.7 2M0 0-3.7 2" fill="none" stroke="var(--dye)" stroke-width="1.2"/></g></svg>`.replace(/>\s+</g, "><");
 }
 
 export const fixtureArt = `<span data-ui="fixture-art" aria-hidden="true">${teamShirt("red")}${teamShirt("blue")}${teamShirt("yellow")}</span>`;
