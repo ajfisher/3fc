@@ -1067,7 +1067,7 @@
     document.body.setAttribute("data-api-base-url", apiBaseUrl);
     document.body.innerHTML = `<main data-ui="app-shell" data-testid="season-shell" data-api-base-url="${safeApiBaseUrl}" data-season-id="${safeSeasonId}" data-league-id="${safeLeagueId}">
       <section data-ui="hero">
-        <div data-ui="site-header"><nav data-ui="site-nav" aria-label="Primary"><a href="/setup">Home</a></nav>
+        <div data-ui="site-header"><nav data-ui="site-nav" aria-label="Primary"><a href="/setup" aria-label="Home">${window.ThreeFcPlayers?.wordmark ?? "Home"}</a><a href="/player">My profile</a></nav>
         <div data-ui="account-actions" id="account-actions" hidden>
           ${renderClientButton("Sign out", "secondary", { type: "button", id: "sign-out", "data-testid": "sign-out", disabled: "" })}
           <p data-ui="status-note" id="sign-out-status" role="status" aria-live="polite" hidden></p>
@@ -1076,33 +1076,33 @@
         <nav data-ui="breadcrumbs" aria-label="Breadcrumb"><ol><li><a href="/setup">Home</a></li><li><a id="season-league-link" href="/leagues/${encodeURIComponent(route.leagueId)}">League</a></li><li><span id="season-breadcrumb-name" aria-current="page">Season</span></li></ol></nav>
         <div data-ui="hero-title-row">
           <h1 id="season-title">Season</h1>
+          <div data-ui="header-actions" role="group" aria-label="Season actions">
+            ${renderClientIconButton({
+              icon: "calendar-plus",
+              label: "Create game",
+              text: "Create game", variant: "primary",
+              attributes: {
+                "data-management-only": "", hidden: "", disabled: "",
+                "data-action": "toggle-create-game",
+                "data-testid": "toggle-create-game",
+                "aria-controls": "season-create-game-region",
+                "aria-expanded": "false",
+              },
+            })}
+            ${renderClientActionMenu("season-actions", "this season", renderClientIconButton({
+              icon: "trash-2",
+              label: "Delete season",
+              text: "Delete season",
+              variant: "danger",
+              attributes: {
+                "data-action": "delete-season",
+                "data-testid": "delete-season",
+                "data-management-only": "", disabled: "",
+              },
+            }), { "data-management-only": "", hidden: "" })}
+          </div>
         </div>
         <details data-ui="reference-details"><summary>Reference ID</summary><small data-ui="reference-id" id="season-reference">Season ID: ${safeSeasonId || "Loading…"}</small></details>
-        <div data-ui="header-actions" role="group" aria-label="Season actions">
-          ${renderClientIconButton({
-            icon: "calendar-plus",
-            label: "Create game",
-            text: "Create game", variant: "primary",
-            attributes: {
-              "data-management-only": "", hidden: "", disabled: "",
-              "data-action": "toggle-create-game",
-              "data-testid": "toggle-create-game",
-              "aria-controls": "season-create-game-region",
-              "aria-expanded": "false",
-            },
-          })}
-          ${renderClientActionMenu("season-actions", "this season", renderClientIconButton({
-            icon: "trash-2",
-            label: "Delete season",
-            text: "Delete season",
-            variant: "danger",
-            attributes: {
-              "data-action": "delete-season",
-              "data-testid": "delete-season",
-              "data-management-only": "", disabled: "",
-            },
-          }), { "data-management-only": "", hidden: "" })}
-        </div>
       </section>
       <section data-ui="setup-flow" id="setup-flow-root" data-testid="setup-flow-root" data-page="season" data-api-base-url="${safeApiBaseUrl}" data-season-id="${safeSeasonId}" data-league-id="${safeLeagueId}">
         <div data-ui="activity-status" id="setup-status" role="status" aria-live="polite" data-activity="loading">${renderClientIcon("loader-circle")}<span data-ui="activity-message" class="sr-only">Loading season data…</span></div>
@@ -1920,7 +1920,7 @@
         if (next) leagueCursors.add(next);
         leagueCursor = next;
         const leagues = [...loadedLeagues.values()].sort((a, b) => a.name.localeCompare(b.name));
-        leaguesBody.innerHTML = leagues.map(league => `<tr><td data-label="League"><a href="/leagues/${encodeURIComponent(league.leagueId)}">${escapeHtml(league.name)}</a></td></tr>`).join("");
+        leaguesBody.innerHTML = leagues.map((league, index) => `<tr><td data-label="League"><a href="/leagues/${encodeURIComponent(league.leagueId)}"><span>${escapeHtml(league.name)}</span>${index === 0 ? `${window.ThreeFcPlayers?.pitch ?? ""}<span data-ui="league-cta">Open league ${renderClientIcon("arrow-right")}</span>` : ""}</a></td></tr>`).join("");
         if (leaguesTableWrap instanceof HTMLElement) leaguesTableWrap.hidden = leagues.length === 0;
         if (leaguesEmpty instanceof HTMLElement) leaguesEmpty.hidden = leagues.length > 0 || Boolean(next);
         if (loadMoreLeagues instanceof HTMLButtonElement) { loadMoreLeagues.hidden = !next; loadMoreLeagues.textContent = "Load more leagues"; }
@@ -2881,11 +2881,11 @@
       }
 
       replaceManagementRows(seasonsBody, seasons
-        .map((season) => {
+        .map((season, index) => {
           const dateRange = formatSeasonDates(season.startsOn, season.endsOn);
           const seasonPath = buildLeagueSeasonPath(leagueId, season.seasonId);
           return `<tr>
-            <td data-label="Season name"><a href="${seasonPath}">${escapeHtml(season.name)}</a></td>
+            <td data-label="Season name"><a href="${seasonPath}"><span>${escapeHtml(season.name)}</span>${index === 0 ? window.ThreeFcPlayers?.fixtureArt ?? "" : ""}</a></td>
             <td data-label="Dates">${escapeHtml(dateRange)}</td>
             <td data-label="Actions">
               ${canManage ? renderManagementDelete(season.name, {
@@ -3278,6 +3278,7 @@
         .filter((game) => game.status === "finished")
         .sort(compareByKickoff(-1));
 
+      const featuredGame = upcomingGames.find(game => game.status === "live") ?? upcomingGames[0];
       const renderRows = (gamesForPanel) => gamesForPanel
         .map((game) => {
           const status = ["scheduled", "live", "finished"].includes(game.status) ? game.status : "scheduled";
@@ -3291,7 +3292,7 @@
             pendingDeletedGameIds.has(game.gameId),
           ) : "";
           return `<tr>
-          <td data-label="Date"><a href="${gamePath}">${escapeHtml(kickoffLabel)}</a></td>
+          <td data-label="Date"><a href="${gamePath}"><span>${escapeHtml(kickoffLabel)}</span>${game === featuredGame ? window.ThreeFcPlayers?.fixtureArt ?? "" : ""}</a></td>
           <td data-label="Status"><span data-ui="status-chip" data-status="${escapeHtml(status)}">${renderClientIcon(statusIcon)}<span>${escapeHtml(statusLabel)}</span></span></td>
           <td data-label="Actions">
             ${deleteAction}

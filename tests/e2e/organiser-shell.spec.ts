@@ -23,7 +23,7 @@ const assets = new Map(["player-proof.js", "player-consolidation.js", "player-pr
 type Role = "admin" | "scorekeeper" | "viewer" | "unknown";
 type FixtureRequest = { method: string; path: string; body: Record<string, unknown> | null; key?: string };
 type FixtureSeason = { leagueId: string; seasonId: string; name: string; slug: string | null; startsOn: string | null; endsOn: string | null };
-type FixtureOptions = { role?: Role; empty?: boolean; delayAuthority?: boolean; parentUnavailable?: boolean; dynamicSeason?: boolean; largeGameList?: boolean };
+type FixtureOptions = { role?: Role; empty?: boolean; delayAuthority?: boolean; parentUnavailable?: boolean; dynamicSeason?: boolean; largeGameList?: boolean; earlierScheduled?: boolean };
 
 function deferred() {
   let release: () => void = () => {};
@@ -51,6 +51,7 @@ async function installFixture(page: Page, options: FixtureOptions = {}) {
     { gameId: "fixture-live", leagueId, seasonId, gameStartTs: "2026-09-05T23:30:00.000Z", status: "live" },
     { gameId: "fixture-finished-newer", leagueId, seasonId, gameStartTs: "2026-08-30T23:30:00.000Z", status: "finished" },
   ];
+  if (options.earlierScheduled) games[0].gameStartTs = "2026-09-01T23:30:00.000Z";
   if (options.largeGameList) games.push(...Array.from({ length: 20 }, (_, index) => ({
     gameId: `fixture-later-game-${index}`, leagueId, seasonId,
     gameStartTs: new Date(Date.UTC(2026, 9, 4 + index * 7, 0, 30)).toISOString(), status: "scheduled",
@@ -231,7 +232,7 @@ for (const colorScheme of ["light", "dark"] as const) {
       await page.goto(`${origin}/setup`);
       await expectSharedShell(page, "Welcome");
       const leagues = page.getByRole("table", { name: "Leagues", exact: true });
-      await expect(leagues.getByRole("link", { name: leagueName, exact: true })).toBeVisible();
+      await expect(leagues.getByRole("link", { name: `${leagueName} Open league`, exact: true })).toBeVisible();
       await expect(leagues.getByRole("columnheader")).toHaveCount(1);
       await expect(leagues.locator("button")).toHaveCount(0);
       const createLeague = page.getByTestId("toggle-create-league");
@@ -263,13 +264,23 @@ for (const colorScheme of ["light", "dark"] as const) {
       await page.keyboard.press("Escape");
       await expect(createLeague).toBeFocused();
 
-      await leagues.getByRole("link", { name: leagueName, exact: true }).click();
+      await leagues.getByRole("link", { name: `${leagueName} Open league`, exact: true }).click();
       await expectSharedShell(page, leagueName);
       const breadcrumbs = page.getByRole("navigation", { name: "Breadcrumb", exact: true });
       await expect(breadcrumbs.locator('[aria-current="page"]')).toHaveText(leagueName);
       const seasons = page.getByRole("table", { name: "Seasons", exact: true });
       const seasonLink = seasons.getByRole("link", { name: seasonName, exact: true });
       await expect(seasonLink).toHaveAttribute("href", seasonPath);
+      const kits = seasonLink.locator('[data-ui="shirt"]');
+      await expect(kits).toHaveCount(3);
+      const [red, blue, yellow] = await kits.evaluateAll(nodes => nodes.map(node => {
+        const { x, y, width, height } = node.getBoundingClientRect();
+        return { x, y, width, height };
+      }));
+      expect(red.width).toBeGreaterThan(20);
+      expect(red.x).toBeLessThan(yellow.x);
+      expect(blue.x).toBeGreaterThan(yellow.x);
+      expect(yellow.y).toBeGreaterThan(red.y);
       const expectedDates = await page.evaluate(() => ["2026-09-06", "2027-02-28"].map(value => new Intl.DateTimeFormat("en-AU", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }).format(new Date(`${value}T00:00:00Z`))).join(" – "));
       await expect(seasons.getByRole("cell", { name: expectedDates, exact: true })).toBeVisible();
       await expect(seasons.getByRole("cell", { name: "Dates not set", exact: true })).toBeVisible();
@@ -287,6 +298,10 @@ for (const colorScheme of ["light", "dark"] as const) {
       await expect(page.getByTestId("toggle-create-season")).toBeFocused();
       await expect(page.locator("#league-actions").getByRole("button")).toHaveText(["Create season", "Invite organiser", "Delete league"]);
       await expectActionSurfaceFits(page, page.locator("#league-actions"));
+      const deleteItem = page.getByTestId("delete-league");
+      const foreground = await deleteItem.evaluate(node => getComputedStyle(node).color);
+      await deleteItem.hover();
+      await expect(deleteItem).toHaveCSS("color", foreground);
       await expectGeometry(page);
       if (shouldCapture) await capture(page, testInfo, `league-actions-${colorScheme}-${width}`);
       await page.keyboard.press("Escape");
@@ -635,7 +650,7 @@ test("empty pages announce real absences without stealing focus or reopening a c
 test("native Enter creates a league and a season once with existing scoped destinations", async ({ page }) => {
   const fixture = await installFixture(page);
   await page.goto(`${origin}/setup`);
-  await expect(page.getByRole("table", { name: "Leagues", exact: true }).getByRole("link", { name: leagueName, exact: true })).toBeVisible();
+  await expect(page.getByRole("table", { name: "Leagues", exact: true }).getByRole("link", { name: `${leagueName} Open league`, exact: true })).toBeVisible();
   await page.getByTestId("toggle-create-league").click();
   await page.getByLabel("League name", { exact: true }).fill("Fictional Sunday League");
   await page.keyboard.press("Enter");
@@ -678,3 +693,12 @@ for (const variant of ["static-nested", "legacy-season"] as const) {
     expect(fixture.unexpected).toEqual([]);
   });
 }
+
+test("a live fixture keeps the shirts without moving ahead of an earlier scheduled game", async ({ page }) => {
+  await installFixture(page, { earlierScheduled: true });
+  await page.goto(origin + seasonPath);
+  const games = page.getByRole("table", { name: "Upcoming games" });
+  await expect(games.locator("tbody a").first()).toHaveAttribute("href", "/games/fixture-scheduled");
+  await expect(games.locator('[data-ui="fixture-art"]')).toHaveCount(1);
+  await expect(games.locator('a[href="/games/fixture-live"] [data-ui="fixture-art"]')).toBeVisible();
+});

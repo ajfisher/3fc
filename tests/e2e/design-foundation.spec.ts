@@ -43,7 +43,8 @@ for (const colorScheme of ["light", "dark"] as const) {
       const dimensions = await page.evaluate(() => ({ width: innerWidth, scroll: document.documentElement.scrollWidth }));
       expect(dimensions.scroll).toBeLessThanOrEqual(dimensions.width);
       await expect(page.locator("body")).toHaveCSS("font-size", "16px");
-      await expect(page.locator("body")).toHaveCSS("background-color", colorScheme === "light" ? "rgb(245, 246, 242)" : "rgb(19, 27, 24)");
+      await expect(page.locator("body")).toHaveCSS("background-color", colorScheme === "light" ? "rgb(251, 249, 255)" : "rgb(22, 18, 36)");
+      await expect(page.locator('[data-ui="panel"]').first()).toHaveCSS("border-radius", "15px");
       for (const hidden of await page.locator("[hidden]").all()) {
         await expect(hidden).toHaveCSS("display", "none");
       }
