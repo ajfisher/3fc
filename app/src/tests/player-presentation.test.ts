@@ -3,11 +3,20 @@ import test from "node:test";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { JSDOM } from "jsdom";
-import { playerInitial, profileHref, renderPlayerIdentity } from "../ui/player-presentation.js";
+import { playerInitial, playerTone, profileHref, renderPlayerIdentity } from "../ui/player-presentation.js";
 
 test("player initials use one safe Unicode grapheme", () => {
   for (const [name, initial] of [[" Xavier", "X"], ["Ari Fisher", "A"], ["  ", "P"], ["éclair", "É"], ["e\u0301clair", "E\u0301"], ["🧑🏽‍⚽ Alex", "🧑🏽‍⚽"], ["ßam", "S"]]) {
     assert.equal(playerInitial(name), initial);
+  }
+});
+
+test("player tones use the display name alone and stay consistent across roles", () => {
+  assert.equal(playerTone(" Éclair "), playerTone("e\u0301clair"));
+  const colors = new Set(["Ari", "Kesh", "Maya", "Alex", "Chris", "Sam"].map(playerTone));
+  assert.ok(colors.size >= 3);
+  for (const linkState of ["unknown", "linked", "unlinked"] as const) {
+    assert.match(renderPlayerIdentity({ name: "Ari", linkState }), new RegExp(`data-tone="${playerTone("Ari")}"`));
   }
 });
 

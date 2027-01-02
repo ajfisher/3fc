@@ -928,6 +928,13 @@ h1, h2, h3 {
   gap: 0.25rem 8px;
   min-width: 0;
 }
+[data-tone="0"] { --tone-ink: light-dark(#863915,#ffdabf); --tone-bg: light-dark(#ffdac3,#653d2d); }
+[data-tone="1"] { --tone-ink: light-dark(#0a5c48,#a8f1d8); --tone-bg: light-dark(#c2eddf,#214e43); }
+[data-tone="2"] { --tone-ink: light-dark(#573993,#e7d6ff); --tone-bg: light-dark(#e9ddff,#4e377a); }
+[data-tone="3"] { --tone-ink: light-dark(#85416a,#ffcee7); --tone-bg: light-dark(#fedbec,#643955); }
+[data-tone="4"] { --tone-ink: light-dark(#324f82,#c7e5ff); --tone-bg: light-dark(#d8e7ff,#304765); }
+[data-tone="5"] { --tone-ink: light-dark(#79580c,#ffe799); --tone-bg: light-dark(#ffedaf,#544529); }
+
 [data-ui="player-initial"] {
   position: relative;
   grid-column: 1;
@@ -937,13 +944,13 @@ h1, h2, h3 {
   justify-content: center;
   width: 40px;
   height: 40px;
-  border: 1px solid var(--control-line);
+  border: 1px solid var(--tone-ink);
   border-radius: 50%;
   background: transparent;
-  color: var(--ink-strong);
-  font-weight: 800;
-  line-height: 1;
-  &[data-link-state="linked"] { background: var(--accent-soft); color: var(--accent-strong); }
+  color: var(--tone-ink);
+  font: 800 min(1rem, 20px)/1 var(--font-display);
+  &[data-link-state="linked"] { background: var(--tone-bg); border-color: transparent; }
+  &[data-link-state="unknown"] { background: var(--accent-soft); border-color: transparent; color: var(--ink-soft); }
 }
 [data-ui="player-linked-tick"] {
   position: absolute;
@@ -951,9 +958,12 @@ h1, h2, h3 {
   bottom: -0.125rem;
   display: inline-flex;
   border-radius: 50%;
-  background: var(--surface);
-  color: var(--accent-strong);
-  [data-ui="icon"] { width: 0.875rem; height: 0.875rem; }
+  background: var(--mint);
+  color: var(--night);
+  [data-ui="icon"] { width: 15px; height: 15px; }
+  @media (forced-colors: active) {
+    [data-ui="icon"] { forced-color-adjust: none; color: CanvasText; }
+  }
 }
 [data-ui="player-identity-copy"] {
   display: contents;
@@ -1791,23 +1801,19 @@ h1, h2, h3 {
   gap: 0.5rem;
 }
 
-[data-ui="roster-player"] {
-  position: relative;
+[data-ui="roster-player"], [data-ui="roster-member"] {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 0.55rem;
   align-items: start;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
-  padding: 0.75rem;
+  gap: .35rem;
+  padding-block: .5rem;
+  border-bottom: 1px solid var(--line);
+}
 
-
-
-  [data-ui="row-action-buttons"] {
-    grid-column: 1 / -1;
-  }
-
+[data-ui="roster-player"] {
+  position: relative;
+  [data-ui="team-chip"] { flex: 1; padding: 0; min-width: min(4.5rem, 100%); }
+  [data-ui="team-chip-visual"] { width: 100%; min-height: 3rem; padding-inline: .1rem; }
 }
 
 [data-ui="roster-grid"] {
@@ -1825,70 +1831,29 @@ h1, h2, h3 {
 }
 
 [data-ui="roster-team"] {
-  --team-color: var(--team-neutral);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
-  overflow: hidden;
+  min-width: 0;
 
   > header {
     display: grid;
     grid-template-columns: auto minmax(0, 1fr) auto;
     align-items: center;
-    gap: 0.45rem;
+    gap: .5rem;
+    padding-block: .5rem;
     border-bottom: 1px solid var(--line);
-    padding: 0.55rem 0.65rem;
-    background: var(--surface);
 
-    h4 {
-      margin: 0;
-      font-size: 0.92rem;
-      overflow-wrap: anywhere;
-    }
-  }
-
-  [data-ui="team-swatch"] {
-    width: 0.85rem;
-    height: 0.85rem;
-    border-radius: 999px;
-    background: var(--team-color);
-    box-shadow: inset 0 0 0 1px var(--control-line);
+    [data-ui="shirt"] { width: 2rem; height: 2rem; }
+    h4 { margin: 0; font: 800 1.25rem/1.2 var(--font-display); overflow-wrap: anywhere; }
   }
 
   [data-ui="roster-count"] {
-    min-width: 1.5rem;
-    border-radius: 999px;
-    padding: 0.1rem 0.42rem;
-    text-align: center;
+    padding: .1rem .55rem;
+    border-radius: var(--radius-control);
     background: var(--accent-soft);
-    color: var(--ink-strong);
-    font-weight: 800;
-    font-size: 0.875rem;
+    color: var(--accent-strong);
+    font-weight: 750;
   }
 
-  ul {
-    display: grid;
-    gap: 0.4rem;
-    margin: 0;
-    padding: 0.55rem;
-    list-style: none;
-  }
-}
-
-[data-ui="roster-member"] {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  align-items: start;
-  gap: 0.35rem;
-  padding: 0.45rem;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
-
-  > span {
-    font-weight: 700;
-    overflow-wrap: anywhere;
-  }
+  ul { margin: 0; padding: 0; list-style: none; }
 }
 
 [data-ui="team-chip"] {
@@ -1914,6 +1879,10 @@ h1, h2, h3 {
 
   > [data-ui="team-chip-visual"] {
     display: inline-flex;
+    [data-ui="shirt"] { width: 1.1rem; height: 1.1rem; }
+    @container (max-width: 19rem) {
+      [data-ui="shirt"] { display: none; }
+    }
     min-height: 2.2rem;
     align-items: center;
     justify-content: center;
@@ -2713,16 +2682,7 @@ h1, h2, h3 {
   font-size: .875rem;
   margin-top: .35rem;
   > span { display: flex; align-items: center; gap: .25rem; }
-  [data-ui="team-swatch"] { width: .7rem; height: .7rem; border-radius: 50%; background: var(--team-color); }
-}
-#player-pool [data-ui="roster-player"] {
-  border: 0;
-  border-radius: 0;
-  border-bottom: 1px solid var(--line);
-  padding: .5rem 0;
-  gap: .35rem;
-  [data-ui="team-chip"] { flex: 1; padding: 0; min-width: min(4.5rem, 100%); }
-  [data-ui="team-chip-visual"] { width: 100%; min-height: 3rem; padding-inline: .1rem; }
+  [data-ui="shirt"] { width: 1.25rem; height: 1.25rem; }
 }
 @media (max-height: 440px) {
   [data-page="game"] [data-ui="game-mode-nav"], #assignment-bar { position: static; }
@@ -2761,7 +2721,7 @@ h1, h2, h3 {
   padding: 0;
   margin: 0;
 
-  > li { padding: 1rem 0; border-bottom: 1px solid var(--line); }
+  > li { padding: .58rem 0; border-bottom: 1px solid var(--line); }
   p { margin: 0.3rem 0 0; color: var(--ink-soft); overflow-wrap: anywhere; }
 }
 
@@ -2782,13 +2742,13 @@ h1, h2, h3 {
 #league-players-region[data-combine-phase="success"] {
   #league-player-more { display: none; }
 }
-[data-ui="consolidation-editor"] { display: grid; gap: 1rem; }
 [aria-label="Combine player profiles"] > [data-ui="button-row"]:not(:empty) { margin-top: 1rem; }
 [data-ui="consolidation-selection-table"] {
   width: 100%;
   table-layout: fixed;
   border-collapse: collapse;
   font-size: 0.875rem;
+  tr:has(:checked) { background: var(--accent-soft); }
   th, td { text-align: left; vertical-align: top; padding: 0.75rem 0.4rem; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
   th:first-child, td:first-child { width: 44px; padding-inline: 0; }
   label { display: flex; align-items: center; justify-content: center; min-height: 44px; min-width: 44px; }
@@ -3155,22 +3115,22 @@ code {
       opacity: 0;
 
       &:checked + span {
-        border-color: var(--accent);
-        color: var(--ink-strong);
+        background: var(--accent-soft);
+        color: var(--accent-strong);
         font-weight: 700;
+        @media (forced-colors: active) { border-bottom: 3px solid Highlight; }
       }
 
       &:focus-visible + span {
         outline: 3px solid var(--focus);
         outline-offset: 2px;
-        border-radius: 3px;
       }
     }
 
     span {
       display: block;
-      padding: 0.8rem 0.85rem;
-      border-bottom: 3px solid transparent;
+      padding: .75rem .85rem;
+      border-radius: var(--radius-control);
       color: var(--ink-soft);
 
       @media (max-width: 25rem) {
@@ -3239,6 +3199,8 @@ code {
 }
 
 #player-invitation-panel {
+  overflow-wrap: anywhere;
+  [data-ui="button-row"] { gap: .5rem; }
   [data-ui="field"] { margin-block-end: 0.75rem; }
   [data-ui="join-qr"] { max-inline-size: 15rem; margin: 1rem auto 0; }
 }
@@ -3278,8 +3240,11 @@ code {
       }
     }
 
-    @media (max-width: 25rem) {
-      gap: 1rem;
+    @media (max-width: 32rem) {
+      flex-direction: column;
+      gap: .55rem;
+      text-align: center;
+      margin-bottom: 1rem;
     }
   }
 
@@ -3291,8 +3256,8 @@ code {
     flex-shrink: 0;
     overflow: hidden;
     border-radius: 50%;
-    background: #251746;
-    color: #f3efdd;
+    background: var(--tone-bg, var(--accent-soft));
+    color: var(--tone-ink, var(--accent-strong));
     font-size: 2.5rem;
     font-weight: 750;
 
@@ -3313,6 +3278,13 @@ code {
     &[data-ui="panel"] {
       margin-block: 0;
       padding: 1.5rem;
+      background: var(--night);
+      color: var(--chalk);
+      --ink-soft: #e0d6f8;
+      --ink-strong: var(--chalk);
+      --accent: var(--mint);
+      --focus: var(--mint);
+      dd { color: var(--mint); }
 
       > header {
         display: flex;
@@ -3366,9 +3338,7 @@ code {
 
     dd {
       margin: 0;
-      font-size: clamp(1.8rem, 4vw, 2.7rem);
-      font-weight: 750;
-      line-height: 1.2;
+      font: 750 clamp(1.8rem, 4vw, 2.7rem)/1.2 var(--font-number);
       letter-spacing: -0.035em;
       font-variant-numeric: tabular-nums;
       overflow-wrap: anywhere;
@@ -3522,30 +3492,35 @@ code {
   }
 }
 
+#achievement-latest button {
+  display: flex;
+  align-items: center;
+  gap: .85rem;
+  width: 100%;
+  margin-bottom: 1rem;
+  padding: .85rem;
+  border-radius: var(--radius-lg);
+  border: 0;
+  font: inherit;
+  background: var(--night);
+  color: var(--chalk);
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+
+  svg { width: min(26%, 5rem); height: auto; flex: none; color: #d9b769; }
+  span { display: grid; gap: .12rem; }
+  small { color: var(--mint); font-weight: 700; }
+  strong { font: 750 1.35rem/1.2 var(--font-display); }
+  time { font-size: .875rem; }
+  &:hover strong { text-decoration: underline; }
+}
+
 #achievements-content {
   > header {
-    display: flex;
-    justify-content: space-between;
-    align-items: baseline;
-    gap: 1rem;
-    flex-wrap: wrap;
-    margin-block: 1.5rem 2rem;
-
-    h1 {
-      font-size: clamp(2.1rem, 5vw, 3.5rem);
-      line-height: 1.05;
-      letter-spacing: -0.045em;
-      margin-block: 0.3rem 1rem;
-      overflow-wrap: anywhere;
-    }
-
-    p {
-      color: var(--ink-soft);
-    }
-    p:first-child {
-      font-size: 0.875rem;
-      margin-block: 0 0.4rem;
-    }
+    margin-block: 1rem;
+    h1 { font-size: clamp(2rem, 5vw, 3rem); margin: .3rem 0 0; }
+    p { color: var(--ink-soft); font-size: .875rem; margin: 0; }
   }
 
   > search {
@@ -3625,8 +3600,9 @@ code {
       padding: 1.5rem;
       border: 0;
       cursor: pointer;
-      background: #251746;
+      background: var(--night);
       color: #d9b769;
+      &:focus-visible { outline-offset: -4px; outline-color: var(--mint); }
 
       @media (prefers-reduced-motion: no-preference) {
         svg {

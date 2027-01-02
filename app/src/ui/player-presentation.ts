@@ -33,6 +33,15 @@ export function playerInitial(name: string): string {
   return firstGrapheme(first.toUpperCase()) ?? "P";
 }
 
+/** Decorative only. Name-based so colour never encodes an account or team. */
+export function playerTone(name: string): string {
+  let tone = 0;
+  for (const letter of name.trim().normalize().toLowerCase()) {
+    tone = (tone * 31 + letter.codePointAt(0)!) % 6;
+  }
+  return String(tone);
+}
+
 /** Presentation only: callers must derive linkState from authorised metadata. */
 export function renderPlayerIdentity({ name, linkState = "unknown", context, profile }: PlayerPresentation): string {
   const state = linkState === "linked" || linkState === "unlinked" ? linkState : "unknown";
@@ -40,7 +49,7 @@ export function renderPlayerIdentity({ name, linkState = "unknown", context, pro
   const href = profile ? profileHref(profile) : null;
   const label = href ? `<a href="${escape(href)}" data-ui="player-profile-link">${escape(name)}</a>` : escape(name);
   return `<span data-ui="player-identity">
-    <span data-ui="player-initial" data-link-state="${state}" aria-hidden="true">${escape(playerInitial(name))}${state === "linked" ? '<span data-ui="player-linked-tick"><span data-ui="icon" data-icon="circle-check" aria-hidden="true"></span></span>' : ""}</span>
+    <span data-ui="player-initial" data-tone="${playerTone(name)}" data-link-state="${state}" aria-hidden="true">${escape(playerInitial(name))}${state === "linked" ? '<span data-ui="player-linked-tick"><span data-ui="icon" data-icon="circle-check" aria-hidden="true"></span></span>' : ""}</span>
     <span data-ui="player-identity-copy"><strong>${label}</strong> ${status ? `<span class="sr-only">${status}</span> ` : ""}${context ? `<span data-ui="player-context">${escape(context)}</span>` : ""}</span>
   </span>`;
 }
