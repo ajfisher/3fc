@@ -3,7 +3,7 @@ import {
   type GetItemCommandOutput, type QueryCommandOutput, type TransactGetItemsCommandOutput, type TransactWriteItem
 } from '@aws-sdk/client-dynamodb';
 import { z } from 'zod';
-import { boundedIdentityTransaction, identityCondition } from './player-identity.js';
+import { boundedIdentityTransaction, identityCondition, retiredPlayerSk, validateRetiredPlayer } from './player-identity.js';
 import { historyBody, historyHash, historyKey, historyRow, type HistoryClient, type HistoryItem } from './player-history-model.js';
 import {
   historyRetirementKeys, historyRetirementPhase, historyRetirementPublication, historyRetirementReasons, historyRetirementSeal,
@@ -282,10 +282,29 @@ export class HistoryRetirementWorker {
     return [remove(this.tableName, snapshot), replace(this.tableName, absent(next), next)];
   }
 
-  private async close(request: z.infer<typeof requested>, saved: Snapshot, now: string): Promise<'sealed' | 'held'> {
+  private async settleDeletedPlayerRequest(target: HistoryRetirementTarget, saved: Snapshot): Promise<boolean> {
+    const keys = historyRetirementKeys(target);
+    const markerKey = historyKey('PLAYER_IDENTITY_TOMBSTONE', retiredPlayerSk(target.playerId));
+    const missing = [keys.publication, keys.generationAudit, keys.metadata, keys.seal, keys.job];
+    const snapshots = await this.snapshots([markerKey, ...missing]);
+    const marker = snapshots.get(id(markerKey))!;
+    if (!marker.item || missing.some(key => snapshots.get(id(key))!.item)) return false;
+    try {
+      const retired = validateRetiredPlayer(body(marker.item, markerKey, 'playerIdentityTombstone'), historyHash(target.playerId));
+      if (retired.ids[0] !== target.playerId || retired.leagueId !== target.leagueId || retired.historyJobKey !== keys.job.sk!.S ||
+        retired.scopeHash !== historyHash('organiser-profile-deletion', target.leagueId, target.playerId)) return false;
+    } catch {
+      return false;
+    }
+    await this.transaction([...Array.from(snapshots.values(), snapshot => assertSnapshot(this.tableName, snapshot)), remove(this.tableName, saved)]);
+    return true;
+  }
+
+  private async close(request: z.infer<typeof requested>, saved: Snapshot, now: string): Promise<'sealed' | 'held' | 'completed'> {
     const target = request.target;
     const lookup = historyRetirementKeys(target);
     const pointer = await this.get(lookup.publication);
+    if (request.reason === 'published' && !pointer && await this.settleDeletedPlayerRequest(target, saved)) return 'completed';
     let active: string | undefined;
     try {
       active = pointer ? historyRetirementPublication(pointer, target).generation : undefined;
@@ -329,6 +348,8 @@ export class HistoryRetirementWorker {
     const target = request.target, keys = historyRetirementKeys(target);
     const snapshots = await this.snapshots([keys.seal, keys.metadata]);
     const marker = snapshots.get(id(keys.seal))!, metadata = snapshots.get(id(keys.metadata))!;
+    if (request.reason === 'published' && request.fence === 'published' && !marker.item && !metadata.item &&
+      await this.settleDeletedPlayerRequest(target, saved)) return { deleted: 0, completed: true };
     try {
       if (!marker.item || historyRetirementSeal(marker.item, target).sealedAt !== request.sealedAt ||
         (request.fence === 'absent' ? metadata.item !== null :

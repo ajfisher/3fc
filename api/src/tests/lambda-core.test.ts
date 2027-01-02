@@ -271,6 +271,7 @@ interface HarnessConfig {
   resumeLeagueDeletion?: (leagueId: string, userIds: readonly string[]) => Promise<boolean>;
   deleteLeagueOverride?: (leagueId: string, userIds: readonly string[]) => Promise<boolean>;
   removeGamePlayerOverride?: ThreeFcRepository["removeGamePlayer"];
+  profileDeletion?: Pick<ThreeFcRepository, "previewLeaguePlayerDeletion" | "confirmLeaguePlayerDeletion">;
   sessionCookieSecure?: boolean;
   sessions?: Record<string, MockSessionRecord>;
   leagueAccess?: Record<string, MockLeagueAccessRecord>;
@@ -1078,6 +1079,9 @@ function createHarness(config: HarnessConfig = {}) {
       async decidePlayerConsolidation() { throw new PlayerIdentityError("consolidation_disabled", 503, "Combining profiles is temporarily unavailable."); },
       async commitPlayerConsolidation() { throw new PlayerIdentityError("consolidation_disabled", 503, "Combining profiles is temporarily unavailable."); },
       async createLeaguePlayer() { throw new Error("Player directory writes require a real repository fixture."); },
+      async previewLeaguePlayerDeletion() { throw new Error("Profile deletion requires a real repository fixture."); },
+      async confirmLeaguePlayerDeletion() { throw new Error("Profile deletion requires a real repository fixture."); },
+      ...config.profileDeletion,
       async addExistingLeaguePlayer() { throw new Error("Player registration requires a real repository fixture."); },
       async removeGamePlayer(input) {
         if (config.removeGamePlayerOverride) return config.removeGamePlayerOverride(input);
@@ -2402,6 +2406,79 @@ test("Lambda player removal enforces session, league role, state, key, and priva
   assert(calls.every(call => call.expectedRegistrationRevision === "registration-revision"));
   assert(calls.some(call => call.userIds.includes("admin") && call.idempotencyKey === "remove-fixture-key"));
   assert(calls.some(call => call.userIds.includes("scorer")));
+});
+
+test("Lambda profile deletion uses the signed-in identity and returns private preview and confirmation", async () => {
+  const stamp = "2026-02-23T00:00:00.000Z";
+  const session = (role: "organiser" | "scorer"): MockSessionRecord => ({
+    sessionId: role, subject: role, email: `${role}@example.com`, createdAt: stamp, expiresAt: "2026-03-03T00:00:00.000Z",
+  });
+  const leagueId = "league/opaque#%";
+  const playerId = "player/opaque#%";
+  const approval = "a".repeat(64);
+  const origin = "https://qa.3fc.football";
+  const calls: string[] = [];
+  const { handler } = createHarness({
+    sessions: { organiser: session("organiser"), scorer: session("scorer") },
+    profileDeletion: {
+      async previewLeaguePlayerDeletion(input) {
+        calls.push("preview");
+        assert.equal(input.leagueId, leagueId);
+        assert.equal(input.playerId, playerId);
+        if (input.userIds[0] === "scorer") {
+          throw new PlayerIdentityError("league_access_required", 403, "League organiser access is required.");
+        }
+        assert.deepEqual(input.userIds, ["organiser", "organiser@example.com"]);
+        return { status: "eligible", player: { playerId, nickname: "Kesh" }, approval };
+      },
+      async confirmLeaguePlayerDeletion(input) {
+        calls.push("confirm");
+        if (input.userIds[0] === "scorer") {
+          throw new PlayerIdentityError("league_access_required", 403, "League organiser access is required.");
+        }
+        assert.deepEqual(input, { leagueId, playerId, approval, userIds: ["organiser", "organiser@example.com"] });
+        return { status: "deleted", playerId };
+      },
+    },
+  });
+  const request = (method: string, role?: "organiser" | "scorer", body?: Record<string, unknown>) => {
+    const event = createEvent({ method, path: "/v1/league-player-deletion", body, headers: { Origin: origin },
+      cookies: role ? [`threefc_session=${role}`] : undefined });
+    event.rawQueryString = new URLSearchParams({ leagueId, playerId }).toString();
+    return event;
+  };
+  const preflight = await handler(request("OPTIONS"));
+  assert.equal(preflight.statusCode, 204);
+  assert.equal(preflight.headers?.["Access-Control-Allow-Origin"], origin);
+  for (const event of [request("GET"), request("POST", undefined, { approval })]) {
+    const response = await handler(event);
+    assert.equal(response.statusCode, 401);
+    assert.equal(response.headers?.["cache-control"], "no-store");
+  }
+  const wrongOrigin = request("POST", "organiser", { approval });
+  wrongOrigin.headers = { Origin: "https://example.com" };
+  assert.equal((await handler(wrongOrigin)).statusCode, 403);
+  const invalidConfirmation = await handler(request("POST", "organiser", { approval, playerId: "another-player" }));
+  assert.equal(invalidConfirmation.statusCode, 400);
+  assert.deepEqual(calls, []);
+  for (const event of [request("GET", "scorer"), request("POST", "scorer", { approval })]) {
+    const response = await handler(event);
+    assert.equal(response.statusCode, 403);
+    assert.equal(JSON.parse(response.body).code, "league_access_required");
+    assert.equal(response.headers?.["cache-control"], "no-store");
+    assert.equal(response.headers?.["referrer-policy"], "no-referrer");
+  }
+  const preview = await handler(request("GET", "organiser"));
+  const confirmation = await handler(request("POST", "organiser", { approval }));
+  for (const response of [preview, confirmation]) {
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.headers?.["cache-control"], "no-store");
+    assert.equal(response.headers?.["referrer-policy"], "no-referrer");
+    assert.equal(response.headers?.["Access-Control-Allow-Origin"], origin);
+  }
+  assert.deepEqual(JSON.parse(preview.body), { status: "eligible", player: { playerId, nickname: "Kesh" }, approval });
+  assert.deepEqual(JSON.parse(confirmation.body), { status: "deleted", playerId });
+  assert.deepEqual(calls, ["preview", "confirm", "preview", "confirm"]);
 });
 
 test("Lambda consolidation routes enter authenticated dispatch and preserve private disabled responses", async () => {

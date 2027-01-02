@@ -181,6 +181,23 @@ test("league player directory and invitation operations have deployed routes and
   assert.doesNotMatch(page, /claimedByUserId|email|gameCount|lastGameAt/);
 });
 
+test("organiser profile deletion has separate deployed preview and confirmation", () => {
+  const path = "/v1/league-player-deletion";
+  for (const method of ["GET", "POST", "OPTIONS"]) assertServerlessRoute(method, path);
+  const contract = readFileSync(resolve(process.cwd(), "../docs/openapi/v1-core-write.yaml"), "utf8");
+  const section = contract.split(`  ${path}:\n`)[1]?.split(/\n  \/v1\//)[0];
+  assert.ok(section);
+  assert.match(section, /operationId: previewLeaguePlayerDeletion/);
+  assert.match(section, /operationId: confirmLeaguePlayerDeletion/);
+  assert.match(section, /League organisers only/);
+  assert.match(section, /no-store and no-referrer/);
+  const approval = contract.split("    LeaguePlayerDeletionConfirmation:\n")[1]?.split(/\n    \w+:\n/)[0];
+  assert.ok(approval);
+  assert.match(approval, /additionalProperties: false/);
+  assert.match(approval, /required: \[approval\]/);
+  assert.match(approval, /pattern: '\^\[a-f0-9\]\{64\}\$'/);
+});
+
 test("scheduled-game player removal has deployed DELETE, preflight, and documented privacy-safe replay contract", () => {
   const path = "/v1/games/{gameId}/player-registration";
   assertServerlessRoute("DELETE", path);

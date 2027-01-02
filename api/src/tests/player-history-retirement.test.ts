@@ -17,6 +17,7 @@ import {
 } from '../data/player-history-retirement.js';
 import { historyStagingOpen } from '../data/player-history-staging.js';
 import { PlayerHistoryStore } from '../data/player-history-store.js';
+import { retiredPlayerSk } from '../data/player-identity.js';
 
 const table = 'fixture';
 const at = '2026-12-15T00:00:00.000Z';
@@ -274,6 +275,75 @@ test('confirmed current publication can lose only its staging while output and a
   assert.deepEqual(f.client.get(keys.publication), evidence.publication);
   assert.deepEqual(f.client.get(keys.generationAudit), audit);
   assert.deepEqual(f.client.get(auditOutsideStaging), auditOutsideStaging);
+});
+
+const organiserTombstone = (overrides: Record<string, unknown> = {}) => historyRow(
+  'PLAYER_IDENTITY_TOMBSTONE', retiredPlayerSk(target.playerId), 'playerIdentityTombstone', {
+    kind: 'player', ids: [target.playerId], leagueId: target.leagueId, retiredAt: at, fingerprint: 'a'.repeat(64),
+    scopeHash: historyHash('organiser-profile-deletion', target.leagueId, target.playerId), historyJobKey: keys.job.sk!.S,
+    ...overrides
+  });
+
+test('an organiser deletion settles only its pending published staging request at either checkpoint', async () => {
+  for (const closeFirst of [false, true]) {
+    const published = publication(target.generation, 'old');
+    const f = fixture(legacyEvidence({ metadata: generation('published'),
+      publication: fromKey(keys.publication, 'playerHistoryPublication', published),
+      publicationAudit: null, generationAudit: fromKey(keys.generationAudit, 'playerHistoryPublicationAudit', published) }));
+    await f.request('published');
+    if (closeFirst) assert.equal((await f.run(3_600_000)).sealed, 1);
+
+    const marker = organiserTombstone();
+    f.client.put(marker);
+    for (const key of [keys.publication, keys.generationAudit, keys.metadata, keys.seal, keys.job]) f.client.items.delete(itemId(key));
+    const [ticket] = f.queued();
+    assert(ticket);
+    const before = [...f.client.items].filter(([key]) => key !== itemId(ticket));
+    const result = await f.run(closeFirst ? 1000 : 3_600_000);
+    assert.equal(result.completed, 1);
+    assert.equal(result.deleted, 0);
+    assert.equal(result.held, 0);
+    assert.deepEqual([...f.client.items], before);
+    assert.deepEqual(f.client.writes.at(-1)!.filter(action => !action.ConditionCheck).map(action => action.Delete?.Key),
+      [historyKey(ticket.pk!.S!, ticket.sk!.S!)]);
+    assert.equal((await f.run()).inspected, 0);
+  }
+});
+
+test('stale published requests need the exact organiser tombstone and no remaining history evidence', async () => {
+  const absentHistory = legacyEvidence({ metadata: null, publication: null, publicationAudit: null });
+  const blockers = [organiserTombstone({ scopeHash: 'b'.repeat(64) }), organiserTombstone({ leagueId: 'other' }),
+    organiserTombstone({ historyJobKey: 'HISTORY_JOB#other' }), job('pending'), generation('published'),
+    fromKey(keys.generationAudit, 'playerHistoryPublicationAudit', publication(target.generation, 'old')),
+    fromKey(keys.seal, 'playerHistoryStagingSeal', { ...target, version: 1, sealedAt: at })];
+  for (const blocker of blockers) {
+    const f = fixture(absentHistory);
+    f.client.put(organiserTombstone());
+    f.client.put(blocker);
+    await f.request('published');
+    const result = await f.run(3_600_000);
+    assert.equal(result.completed, 0);
+    assert.equal(result.held, 1);
+    assert.deepEqual(f.client.get(blocker), blocker);
+    assert.equal(f.queued().length, 1);
+  }
+
+  const legacy = fixture(absentHistory);
+  legacy.client.put(organiserTombstone());
+  await legacy.request();
+  assert.equal((await legacy.run(3_600_000)).held, 1);
+  assert.equal(legacy.queued().length, 1);
+
+  const racing = fixture(absentHistory);
+  const marker = organiserTombstone();
+  racing.client.put(marker);
+  await racing.request('published');
+  const [ticket] = racing.queued();
+  racing.client.beforeNextWrite = () => racing.client.put(job('pending'));
+  assert.equal((await racing.run(3_600_000)).conflicted, 1);
+  assert.deepEqual(racing.queued(), [ticket]);
+  assert.deepEqual(racing.client.get(marker), marker);
+  assert.deepEqual(racing.client.get(keys.job), job('pending'));
 });
 
 test('comparison retirement preserves the saved result and holds unfinished comparisons and malformed staging', async () => {

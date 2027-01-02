@@ -24,6 +24,17 @@ export interface PlayerIdentity {
   writeVersion: string;
   displayName: string;
   formerNames: string[];
+  unusedGameProfile?: UnusedGameProfile & { writeVersion: string };
+}
+// Set only by a new organiser quick-create. Any other identity write drops
+// this proof, including re-adding the player, claiming or issuing an invite.
+export interface UnusedGameProfile {
+  leagueId: string;
+  seasonId: string;
+  gameId: string;
+  registrationRevision: string;
+  receiptPk: string;
+  state: "registered" | "removed";
 }
 export interface RetiredPlayer {
   kind: "player";
@@ -96,6 +107,11 @@ export function validateIdentity(value: unknown, playerId: string): PlayerIdenti
       !text(v.displayName) || !strings(v.formerNames, IDENTITY_MAX_MEMBERS) || !strings(v.members, IDENTITY_MAX_MEMBERS) ||
       !v.members.every(validPlayerIdentityId)) return invalid();
   if (v.rootId === playerId ? !v.members.includes(playerId) : v.members.length !== 0) return invalid();
+  const origin = v.unusedGameProfile;
+  if (origin !== undefined && (!origin ||
+      ![origin.leagueId, origin.seasonId, origin.gameId, origin.registrationRevision, origin.receiptPk, origin.writeVersion].every(text) ||
+      !origin.receiptPk.startsWith("IDEMPOTENCY#") || Buffer.byteLength(origin.receiptPk) > 2048 ||
+      !["registered", "removed"].includes(origin.state))) return invalid();
   return v as PlayerIdentity;
 }
 export function validateRetiredPlayer(value: unknown, playerHash: string): RetiredPlayer {
@@ -257,13 +273,15 @@ export class PlayerIdentityPlanner {
     return matches[0] ?? null;
   }
 
-  async planGameRemoval(identity: ResolvedPlayerIdentity, input: MembershipContext & { registeredPlayerId: string }, now: string): Promise<TransactWriteItem[]> {
+  async planGameRemoval(identity: ResolvedPlayerIdentity, input: MembershipContext & { registeredPlayerId: string },
+    now: string, unusedGameProfile?: UnusedGameProfile): Promise<TransactWriteItem[]> {
     return this.planGameRemovals([{
-      identity, registeredPlayerId: input.registeredPlayerId,
+      identity, registeredPlayerId: input.registeredPlayerId, unusedGameProfile,
     }], input, now);
   }
 
-  async planGameRemovals(removals: readonly { identity: ResolvedPlayerIdentity; registeredPlayerId: string }[],
+  async planGameRemovals(removals: readonly { identity: ResolvedPlayerIdentity; registeredPlayerId: string;
+    unusedGameProfile?: UnusedGameProfile }[],
     input: MembershipContext, now: string): Promise<TransactWriteItem[]> {
     if (!text(input.gameId) || !text(input.leagueId) || !text(input.seasonId) ||
         !date(input.gameStartTs) || removals.length === 0) return invalid();
@@ -271,8 +289,8 @@ export class PlayerIdentityPlanner {
     // Require fenced writers and the exact rows for each registration. Ordinary
     // game deletion can invalidate table-wide coverage independently.
     this.requireDirectory(control);
-    const members = await Promise.all(removals.map(({ identity, registeredPlayerId }) =>
-      this.planGameRemovalMember(identity, { ...input, registeredPlayerId }, now)));
+    const members = await Promise.all(removals.map(({ identity, registeredPlayerId, unusedGameProfile }) =>
+      this.planGameRemovalMember(identity, { ...input, registeredPlayerId }, now, unusedGameProfile)));
     const revision = await this.record(`LEAGUE#${input.leagueId}`, "PLAYER_DIRECTORY", "playerDirectoryRevision", { revision: "legacy" });
     if (!revision.item || !text(revision.value.revision)) return invalid();
     return [this.writableControl(control), ...members.flat(),
@@ -280,7 +298,7 @@ export class PlayerIdentityPlanner {
   }
 
   private async planGameRemovalMember(identity: ResolvedPlayerIdentity, input: MembershipContext & { registeredPlayerId: string },
-    now: string): Promise<TransactWriteItem[]> {
+    now: string, unusedGameProfile?: UnusedGameProfile): Promise<TransactWriteItem[]> {
     if (!identity.root.value.members.includes(input.registeredPlayerId)) return invalid();
     if (!identity.root.item || !identity.original.item) throw new PlayerIdentityError("player_membership_unavailable", 503,
       "This player registration could not be checked. Try again.");
@@ -312,7 +330,7 @@ export class PlayerIdentityPlanner {
         season.value.seasonId !== input.seasonId) {
       throw new PlayerIdentityError("player_membership_unavailable", 503, "This player registration could not be checked. Try again.");
     }
-    return [...this.planRevision(identity, now), identityDelete(this.tableName, marker),
+    return [...this.planRevision(identity, now, false, unusedGameProfile), identityDelete(this.tableName, marker),
       identityCondition(this.tableName, directory), identityCondition(this.tableName, league),
       identityCondition(this.tableName, season)];
   }
@@ -516,7 +534,8 @@ export class PlayerIdentityPlanner {
     }
   }
 
-  planRevision(identity: ResolvedPlayerIdentity, now: string, ownershipChanged = false): TransactWriteItem[] {
+  planRevision(identity: ResolvedPlayerIdentity, now: string, ownershipChanged = false,
+    unusedGameProfile?: UnusedGameProfile): TransactWriteItem[] {
     const version = identity.root.value.identityVersion + (ownershipChanged ? 1 : 0);
     if (!Number.isSafeInteger(version)) return invalid();
     const checks: TransactWriteItem[] = [];
@@ -527,10 +546,13 @@ export class PlayerIdentityPlanner {
         sk: retiredPlayerSk(identity.root.value.playerId), item: null, value: null }));
     }
     if (identity.original.pk !== identity.root.pk) checks.push(identityCondition(this.tableName, identity.original));
+    const { unusedGameProfile: _previousOrigin, ...current } = identity.root.value;
+    const writeVersion = randomUUID();
     return [
       ...checks,
       identityPut(this.tableName, identity.root, "playerIdentity", {
-        ...identity.root.value, identityVersion: version, writeVersion: randomUUID(),
+        ...current, identityVersion: version, writeVersion,
+        ...(unusedGameProfile ? { unusedGameProfile: { ...unusedGameProfile, writeVersion } } : {}),
       }, now),
     ];
   }

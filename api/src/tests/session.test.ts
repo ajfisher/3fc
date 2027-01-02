@@ -107,6 +107,9 @@ test("isAuthenticatedApiRoute marks protected routes only", () => {
   assert.equal(isAuthenticatedApiRoute("POST", "/v1/games/game-1/goals/undo-last"), true);
   assert.equal(isAuthenticatedApiRoute("POST", "/v1/players/player-1/claim"), true);
   assert.equal(isAuthenticatedApiRoute("DELETE", "/v1/games/game-1/player-registration"), true);
+  assert.equal(isAuthenticatedApiRoute("GET", "/v1/league-player-deletion"), true);
+  assert.equal(isAuthenticatedApiRoute("POST", "/v1/league-player-deletion"), true);
+  assert.equal(isAuthenticatedApiRoute("OPTIONS", "/v1/league-player-deletion"), false);
   assert.equal(isAuthenticatedApiRoute("POST", "/v1/leagues/league-1/access"), true);
   assert.equal(isAuthenticatedApiRoute("POST", "/v1/leagues/league-1/organiser-invites"), true);
   assert.equal(isAuthenticatedApiRoute("POST", "/v1/invites/ABCD2345/accept"), true);

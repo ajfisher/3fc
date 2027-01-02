@@ -1,6 +1,7 @@
 import { HomeLeagueRead } from "./home-league-read.js";
 import { homeLeagueLookupPut } from "./home-league-lookup.js";
 import { MyPlayerProfiles } from './my-player-profiles.js';
+import { LeaguePlayerDeletion, type LeaguePlayerDeletionInput } from "./league-player-deletion.js";
 import {
   DeleteItemCommand,
   GetItemCommand,
@@ -29,7 +30,7 @@ import { historyGameMutationItems, historyMutationItems, sendHistoryTransaction 
 import { IdentityReadCache } from "./identity-read-cache.js";
 import { PlayerIdentityPlanner, PlayerIdentityError, boundedIdentityTransaction,
   identityCondition, identityDirectorySk, retiredPlayerSk, validateIdentity, validPlayerIdentityId,
-  type IdentityControl, type IdentitySnapshot, type ResolvedPlayerIdentity } from "./player-identity.js";
+  type IdentityControl, type IdentitySnapshot, type ResolvedPlayerIdentity, type UnusedGameProfile } from "./player-identity.js";
 import { directoryGameSamples, type DirectoryGameSample } from "./player-directory-games.js";
 import {
   createPlayerConfirmation, hashPlayerProofSecret, parsePlayerClaimMode,
@@ -1176,7 +1177,7 @@ export class ThreeFcRepository {
   }
 
   private async planPlayerMembership(game: Pick<GameRecord, "gameId" | "leagueId" | "seasonId" | "gameStartTs">,
-    requestedPlayerId: string, nickname: string, now: string): Promise<{
+    requestedPlayerId: string, nickname: string, now: string, creation?: UnusedGameProfile): Promise<{
       playerId: string; identity: ResolvedPlayerIdentity; actions: TransactWriteItem[];
     }> {
     const control = await this.identities.readControl();
@@ -1188,7 +1189,8 @@ export class ThreeFcRepository {
       "This legacy player profile cannot be added to a game. Ask the organiser for help.");
     const requireExisting = control.value.mode === "fenced" && original === null &&
       await this.getPlayer(identity.root.value.playerId, { consistentRead: true }) !== null;
-    return { playerId, identity, actions: [fence, ...this.identities.planRevision(identity, now),
+    const origin = control.value.mode === "fenced" && !identity.root.item && !requireExisting ? creation : undefined;
+    return { playerId, identity, actions: [fence, ...this.identities.planRevision(identity, now, false, origin),
       await this.identities.liveScope("game", [game.gameId]), await this.identities.liveScope("league", [game.leagueId]),
       await this.identities.liveScope("season", [game.leagueId, game.seasonId]),
       ...await this.identities.planDirectory(identity, game.leagueId, now, { ...game, registeredPlayerId: playerId }, requireExisting)] };
@@ -3788,6 +3790,20 @@ export class ThreeFcRepository {
     return { playerId: input.playerId, nickname: input.nickname };
   }
 
+  async previewLeaguePlayerDeletion(input: LeaguePlayerDeletionInput & { userIds: readonly string[] }) {
+    const authority = await this.leaguePlayerAuthority(input.leagueId, input.userIds, true);
+    return new LeaguePlayerDeletion(this.client, this.tableName).preview(input, [
+      this.buildConditionalCheckFromStoredEntity(authority.league)!, this.buildConditionalCheckFromStoredEntity(authority.acl)!,
+    ]);
+  }
+
+  async confirmLeaguePlayerDeletion(input: LeaguePlayerDeletionInput & { userIds: readonly string[]; approval: string }) {
+    const authority = await this.leaguePlayerAuthority(input.leagueId, input.userIds, true);
+    return new LeaguePlayerDeletion(this.client, this.tableName).confirm(input, [
+      this.buildConditionalCheckFromStoredEntity(authority.league)!, this.buildConditionalCheckFromStoredEntity(authority.acl)!,
+    ], this.clock.now());
+  }
+
   async addExistingLeaguePlayer(input: { gameId: string; playerId: string; userIds: readonly string[]; teamId?: TeamId | null;
     allowFinished?: boolean }): Promise<{ playerId: string; alreadyInGame: boolean }> {
     if (input.teamId != null && !TEAM_IDS.includes(input.teamId)) throw new PlayerIdentityError("invalid_team", 400, "Choose a team.");
@@ -3956,8 +3972,14 @@ export class ThreeFcRepository {
       ? this.buildConditionalDeleteFromStoredEntity(assignments[index]!)
       : { Delete: { TableName: this.tableName, Key: { pk: { S: gamePk(input.gameId) }, sk: { S: candidate.sk } },
         ConditionExpression: "attribute_not_exists(pk) AND attribute_not_exists(sk)" } });
+    const origin = identity.root.value.unusedGameProfile;
+    const unusedGameProfile: UnusedGameProfile | undefined = origin?.state === "registered" && teamId === null &&
+      origin.writeVersion === identity.root.value.writeVersion &&
+      identity.root.value.playerId === input.playerId && identity.root.value.members.length === 1 && identity.root.value.identityVersion === 0 &&
+      origin.leagueId === leagueId && origin.seasonId === game.seasonId && origin.gameId === game.gameId &&
+      origin.registrationRevision === input.expectedRegistrationRevision ? { ...origin, state: "removed" } : undefined;
     const identityActions = await this.identities.planGameRemoval(identity, { gameId: game.gameId, leagueId: game.leagueId,
-      seasonId: game.seasonId, gameStartTs: game.gameStartTs, registeredPlayerId: input.playerId }, now);
+      seasonId: game.seasonId, gameStartTs: game.gameStartTs, registeredPlayerId: input.playerId }, now, unusedGameProfile);
     const goalStateFence: TransactWriteItem = goalState
       ? this.buildConditionalCheckFromStoredEntity(goalState)
       : { ConditionCheck: { TableName: this.tableName,
@@ -4571,11 +4593,20 @@ export class ThreeFcRepository {
     });
     const now = this.clock.now();
     const requestedPlayer = await this.getPlayer(input.playerId, { consistentRead: true });
-    const membership = await this.planPlayerMembership(normalizeGamePayload(gameItem.data), input.playerId, requestedPlayer?.nickname ?? input.nickname, now);
+    const game = normalizeGamePayload(gameItem.data);
+    const registrationRevision = randomUUID();
+    const creation: UnusedGameProfile | undefined = !requestedPlayer && input.claimedByUserId == null &&
+      game.status === "scheduled" && input.creationReceiptPk && Buffer.byteLength(input.creationReceiptPk) <= 2048
+      ? { leagueId: game.leagueId, seasonId: game.seasonId, gameId: game.gameId, registrationRevision,
+        receiptPk: input.creationReceiptPk, state: "registered" } : undefined;
+    const membership = await this.planPlayerMembership(game, input.playerId, requestedPlayer?.nickname ?? input.nickname, now, creation);
     input = { ...input, playerId: membership.playerId };
     const existingPlayerItem = await this.getEntity(playerPk(input.playerId), profileSk(), {
       consistentRead: true,
     });
+    if (creation && existingPlayerItem) {
+      throw new GameMutationStateError("game_state_changed", "The player changed before it could be added. Reload and try again.");
+    }
     const existingPlayer =
       existingPlayerItem?.entityType === ENTITY_TYPE.player
         ? withTimestamps(
@@ -4603,7 +4634,7 @@ export class ThreeFcRepository {
     const linkPayload = {
       gameId: input.gameId,
       playerId: input.playerId,
-      registrationRevision: randomUUID(),
+      registrationRevision,
     };
 
     try {
